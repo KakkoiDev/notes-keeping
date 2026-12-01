@@ -103,6 +103,7 @@ bin/fm-inbox.sh takes the notes; without it the checkout is the parent of this f
 config/notes-keeping-bridge symlink to this file needs neither. fleet keeps the backlog read in
 NOTES_KEEPING_FLEET_CACHE (default a folder under the system temporary directory), never under state/.
 """
+import argparse
 import hashlib
 import json
 import os
@@ -185,7 +186,8 @@ WORD = {'needs-decision': 'decision'}
 ASKS = ('needs-decision', 'blocked', 'failed')
 USAGE = ('usage: notes-keeping-bridge status <notes-file> | notify <notes-file> | link <task-id> <item> [--by <name>] | unlink <item>'
          ' | block <task-id> --reason <text> [--by <name>] | pause <task-id> --reason <text> [--by <name>] | pending <notes-file> | answer <request> | update <notes-file> <text> --by <name> --task <task-id> | open <notes-file> | active'
-         ' | fleet <notes-file> | waiting <task-id> <text> | crew <task-id> | call-answer <task-id> [--release] | picked <request>...')
+         ' | fleet <notes-file> | waiting <task-id> <text> | crew <task-id> | call-answer <task-id> [--release] | picked <request>...'
+         ' | trim <notes-file> --keep-logs <count> --by <name> [--dry-run] [--revision <hash>]')
 
 
 def die(text, code=2):
@@ -502,6 +504,45 @@ def active():
     if time.time() - record.get('at', 0) > ACTIVE_S:
         die(f'no notes-keeping session has asked for pending updates in the last {ACTIVE_S} s', 1)
     print(record['file'])
+
+
+def trim(args):
+    parser = argparse.ArgumentParser(prog='notes-keeping-bridge trim', allow_abbrev=False)
+    parser.add_argument('notes_file')
+    parser.add_argument('--keep-logs', type=int, required=True)
+    parser.add_argument('--by', required=True)
+    parser.add_argument('--dry-run', action='store_true')
+    parser.add_argument('--revision')
+    options = parser.parse_args(args)
+
+    sibling = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'notes-keeping-engine')
+    engine = [sibling] if os.path.isfile(sibling) else ['notes-keeping', 'engine']
+
+    def request(dry_run, revision):
+        payload = {
+            'version': 1, 'kind': 'trim', 'actor': 'unknown', 'transport': 'bridge',
+            'eventId': secrets.token_hex(16), 'at': int(time.time() * 1000),
+            'keepLogs': options.keep_logs, 'by': options.by, 'dryRun': dry_run,
+        }
+        if revision is not None:
+            payload['expectedRevision'] = revision
+        try:
+            done = subprocess.run([*engine, '--file', options.notes_file], input=json.dumps(payload),
+                                  capture_output=True, text=True, check=False)
+        except OSError as error:
+            die(f'could not run the notes engine: {error}', 1)
+        if done.returncode != 0:
+            die(done.stderr.strip() or f'notes engine exited {done.returncode}', 1)
+        return json.loads(done.stdout)
+
+    if options.dry_run:
+        result = request(True, options.revision)
+    else:
+        revision = options.revision
+        if revision is None:
+            revision = request(True, None)['trim']['revision']
+        result = request(False, revision)
+    print(json.dumps({**result['trim'], 'saved': result['saved'], 'warnings': result['warnings']}))
 
 
 def toon_row(line):
@@ -1006,6 +1047,8 @@ def main(argv):
         if text == '':
             die('empty update text')
         update(args[0], text, by, task)
+    elif verb == 'trim':
+        trim(args)
     elif verb == 'open' and len(args) == 1:
         open_items(args[0])
     elif verb == 'active' and not args:

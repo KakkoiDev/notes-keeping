@@ -76,6 +76,42 @@ export function importLegacy(log: string, file: string, list: readonly Item[]): 
 export const PICKUP_MS = 5 * 60_000
 const REQUEST = /^(nk-[0-9a-f]{16}) (.*)$/
 
+// Work on the original lines so CRLF, blank lines, and hand-written content survive the trim.
+export function trimLogRows(body: string, keep: number) {
+  const lines = body.match(/[^\n]*\n|[^\n]+$/g) ?? []
+  const rows: { index: number; at: number; action: string; request?: string }[] = []
+  for (const [index, line] of lines.entries()) {
+    const trimmed = line.trimEnd()
+    if (trimmed === '') continue
+    const row = ROW.exec(trimmed)
+    if (row === null || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(row[1]!)) break
+    const at = Date.parse(row[1]!)
+    if (!Number.isFinite(at)) break
+    const action = row[3]!
+    const request = ['recorded', 'picked-up'].includes(action) ? REQUEST.exec(row[6] ?? '')?.[1] : undefined
+    rows.push({ index, at, action, request })
+  }
+
+  const oldest = rows.slice().sort((a, b) => a.at - b.at || a.index - b.index)
+  const selected = new Set(oldest.slice(0, Math.max(0, rows.length - keep)).map(row => row.index))
+  const picked = new Set(rows.filter(row => row.action === 'picked-up').map(row => row.request))
+  const keepRequests = new Set(rows.filter(row => row.request !== undefined && (
+    !selected.has(row.index) || !picked.has(row.request)
+  )).map(row => row.request))
+  for (const row of rows) {
+    if (row.request !== undefined && keepRequests.has(row.request)) selected.delete(row.index)
+  }
+
+  const moving = oldest.filter(row => selected.has(row.index))
+  return {
+    kept: lines.filter((_, index) => !selected.has(index)).join(''),
+    removed: lines.filter((_, index) => selected.has(index)).join(''),
+    moved: moving.length,
+    oldest: moving[0] === undefined ? undefined : utc(moving[0].at),
+    newest: moving.length === 0 ? undefined : utc(moving[moving.length - 1]!.at),
+  }
+}
+
 export type Unpicked = { request: string; summary: string; at: number }
 
 export function recordedEntry(at: number, actor: ActorId, request: string, summary: string): Entry {

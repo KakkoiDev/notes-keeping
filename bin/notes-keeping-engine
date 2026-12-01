@@ -21,8 +21,8 @@ import { spawnSync } from 'node:child_process'
 
 import { applyMutation, revisionOf, type MutationRequest } from '../hooks/mutation'
 import type { ActorId } from '../hooks/actors'
-import { addLogs, addQueued, carriedGoals, carryOver, isNotesFile, nameParts, newestFirst, queuedBlocks, sections, summary } from '../hooks/notes'
-import { historyOf, logRow, readRows } from '../hooks/logs'
+import { addLogs, addQueued, carriedGoals, carryOver, isNotesFile, nameParts, newestFirst, queuedBlocks, sections, summary, withoutLogs } from '../hooks/notes'
+import { historyOf, logRow, readRows, trimLogRows, unpicked } from '../hooks/logs'
 import { STATUSES, changeLine, items, keyOf, sourceOf, withoutIds, type Status } from '../hooks/todo'
 import { actorLabel } from '../hooks/actors'
 import type { Pair } from '../types'
@@ -44,6 +44,9 @@ type Input = {
   source?: unknown
   sessionId?: unknown
   pairs?: unknown
+  keepLogs?: unknown
+  dryRun?: unknown
+  by?: unknown
 }
 
 function structuredNote(markdown: string) {
@@ -75,9 +78,10 @@ type Result = {
   preview?: ReturnType<typeof structuredNote>
   document?: { text: string; revision: string }
   prompt?: string
+  trim?: { path: string; revision: string; moved: number; beforeBytes: number; afterBytes: number; oldest?: string; newest?: string }
 }
 
-const MAX_BODY = 64 * 1024
+const MAX_BODY = 256 * 1024
 const actors = new Set<ActorId>(['captain', 'firstmate', 'codex', 'laya', 'plugin', 'unknown'])
 
 function fail(message: string, code = 2): never {
@@ -150,18 +154,19 @@ function writeReceipt(eventId: string, requestHash: string, target: string, resu
   atomicWrite(receiptPath(eventId), `${JSON.stringify({ version: 1, eventId, requestHash, target, result })}\n`)
 }
 
-function commit(path: string, subject: string): { committed: boolean; warning?: string } {
+function commit(path: string, subject: string, ...morePaths: string[]): { committed: boolean; warning?: string } {
   const dir = notesDir()
   if (!existsSync(join(dir, '.git'))) {
     const initialized = spawnSync('git', ['-C', dir, 'init', '-q'], { encoding: 'utf8' })
     if (initialized.status !== 0) return { committed: false, warning: `local history init failed: ${(initialized.stderr || initialized.error || initialized.status).toString().trim()}` }
   }
-  const added = spawnSync('git', ['-C', dir, 'add', '--', path], { encoding: 'utf8' })
+  const paths = [path, ...morePaths]
+  const added = spawnSync('git', ['-C', dir, 'add', '--', ...paths], { encoding: 'utf8' })
   if (added.status !== 0) return { committed: false, warning: `local history stage failed: ${(added.stderr || added.error || added.status).toString().trim()}` }
-  const done = spawnSync('git', ['-C', dir, 'commit', '-q', '-m', `${subject}: ${basename(path)}`, '--', path], { encoding: 'utf8' })
+  const done = spawnSync('git', ['-C', dir, 'commit', '-q', '-m', `${subject}: ${basename(path)}`, '--', ...paths], { encoding: 'utf8' })
   if (done.status === 0) return { committed: true }
-  const said = `${done.stdout || ''}\n${done.stderr || ''}`
-  if (/nothing to commit|no changes added/i.test(said)) return { committed: true }
+  const unchanged = spawnSync('git', ['-C', dir, 'diff', '--quiet', 'HEAD', '--', ...paths])
+  if (unchanged.status === 0) return { committed: true }
   return { committed: false, warning: `local history commit failed: ${(done.stderr || done.stdout || done.error || done.status).toString().trim().split('\n').pop()}` }
 }
 
@@ -226,6 +231,79 @@ function queuePairs(input: unknown): Pair[] {
   })
 }
 
+function trimLogs(path: string, input: Input): Result {
+  if (typeof input.keepLogs !== 'number' || !Number.isSafeInteger(input.keepLogs) || input.keepLogs < 0) {
+    fail('trim needs a non-negative keepLogs count')
+  }
+  if (typeof input.by !== 'string' || !/^[a-z0-9][a-z0-9._-]{0,63}$/i.test(input.by)) fail('trim needs a valid operator name')
+  if (input.dryRun !== undefined && typeof input.dryRun !== 'boolean') fail('trim has an invalid dryRun flag')
+  if (input.dryRun !== true && typeof input.expectedRevision !== 'string') fail('trim needs the revision that was read')
+  if (!existsSync(path)) fail('notes file does not exist')
+  const bytes = readFileSync(path)
+  const before = bytes.toString('utf8')
+  if (!Buffer.from(before).equals(bytes)) fail('trim needs a valid UTF-8 note')
+  const revision = hash(before)
+  const changed = 'note changed after it was read; preview the trim again'
+  if (input.expectedRevision !== undefined && input.expectedRevision !== revision) fail(changed)
+  const original = sections(before)
+  if (typeof input.sessionId === 'string' && !original.sessions.includes(input.sessionId)) {
+    fail('note no longer belongs to the mapped session')
+  }
+
+  const prefix = withoutLogs(before)
+  const headingEnd = before.indexOf('\n', prefix.length)
+  const bodyAt = headingEnd === -1 ? before.length : headingEnd + 1
+  const plan = trimLogRows(before.slice(bodyAt), input.keepLogs)
+  const after = before.slice(0, bodyAt) + plan.kept
+  const archivePath = `${path}.archive.md`
+  const result: Result = {
+    ok: true, saved: false, committed: false, notified: true, replayed: false, warnings: [],
+    message: plan.moved === 0 ? 'No eligible log rows to archive' : 'Trim preview',
+    trim: {
+      path: archivePath, revision, moved: plan.moved, beforeBytes: bytes.length, afterBytes: Buffer.byteLength(after),
+      oldest: plan.oldest, newest: plan.newest,
+    },
+  }
+  if (plan.moved === 0) return result
+
+  const reduced = sections(after)
+  const open = (todo: string) => items(todo).filter(item => item.status !== 'done' && item.status !== 'declined')
+  if (JSON.stringify(open(original.todo)) !== JSON.stringify(open(reduced.todo))) fail('trim would change open todo items')
+  if (JSON.stringify(unpicked(original.logs)) !== JSON.stringify(unpicked(reduced.logs))) {
+    fail('trim would change pending log acknowledgments')
+  }
+
+  const archiveHeader = '# Archived logs\n'
+  const archiveFile = lstatSync(archivePath, { throwIfNoEntry: false })
+  if (archiveFile !== undefined && !archiveFile.isFile()) fail('log archive is not a regular file')
+  const archiveBytes = archiveFile === undefined ? undefined : readFileSync(archivePath)
+  const archive = archiveBytes?.toString('utf8') ?? archiveHeader
+  if (!archive.startsWith(archiveHeader) || (archiveBytes !== undefined && !Buffer.from(archive).equals(archiveBytes))) {
+    fail('existing sibling file is not a log archive')
+  }
+  if (input.dryRun === true) return result
+
+  const snapshot = commit(path, 'before log trim')
+  if (!snapshot.committed) fail(snapshot.warning ?? 'could not record pre-trim history', 1)
+  if (!readFileSync(path).equals(bytes)) fail(changed)
+
+  // Write the archive first. A retry after interruption recognizes the same complete batch.
+  const batch = `<!-- trim ${revision} ${hash(plan.removed)} -->\n${plan.removed}`
+  if (!archive.includes(batch)) atomicWrite(archivePath, `${archive}\nArchived by ${input.by}\n\n${batch}\n`)
+  if (!readFileSync(path).equals(bytes)) fail(changed)
+  atomicWrite(path, after)
+  const git = commit(path, 'archive logs', archivePath)
+  if (!git.committed) {
+    const error = git.warning ?? 'could not record post-trim history'
+    if (readFileSync(path, 'utf8') !== after) fail(`${error}; the note changed during the history commit`, 1)
+    atomicWrite(path, before)
+    fail(`${error}; live note restored, archive retained for retry`, 1)
+  }
+  return {
+    ...result, saved: true, committed: true, message: 'Log rows archived',
+  }
+}
+
 function execute(path: string, raw: string): Result {
   let input: Input
   try { input = JSON.parse(raw) as Input } catch { fail('request is not valid JSON') }
@@ -234,6 +312,12 @@ function execute(path: string, raw: string): Result {
   const requestHash = hash(canonical)
   const prior = readReceipt(input.eventId, requestHash, path)
   if (prior !== undefined) return prior
+
+  if (input.kind === 'trim') {
+    const result = trimLogs(path, input)
+    if (result.saved) writeReceipt(input.eventId, requestHash, path, result)
+    return result
+  }
 
   const before = existsSync(path) ? readFileSync(path, 'utf8') : ''
   if (typeof input.sessionId === 'string' && !sections(before).sessions.includes(input.sessionId)) {

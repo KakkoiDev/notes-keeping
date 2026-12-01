@@ -71,5 +71,107 @@ check 'repeated session start reuses the binding' 1 "$same"
 printf '{"session_id":"never-started","cwd":"/work/sample","hook_event_name":"SessionEnd"}\n' | "$ADAPTER" hook >/dev/null
 check 'session end never creates an orphan note or binding' no "$([ -e "$H/state/sessions/never-started.json" ] && echo yes || echo no)"
 
+trim_test() {
+  python3 - "${ADAPTER%/*}" <<'PY'
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+bin_dir = Path(sys.argv[1])
+root = Path(os.environ['NOTES_KEEPING_DIR'])
+note = root / 'trim.md'
+archive = note.with_name(note.name + '.archive.md')
+prefix = (
+    b'# Objectives\r\n\r\nSessions: sample\r\n\r\nKeep objective\r\n\r\n'
+    b'## Updates\r\n\r\n# Todo\r\n\r\n- [ ] Keep open\r\n- [/] Keep paused\r\n- [x] Keep done\r\n\r\n'
+    b'# Important\r\n\r\n# Chat\r\n\r\n# Calls\r\n\r\nKeep call\r\n\r\n# Logs\r\n\r\n'
+)
+old = b'- 2025-01-01T00:00:00Z | unknown | update | - | - | ' + b'a' * (260 * 1024) + b'\r\n'
+middle = b'- 2025-01-02T00:00:00Z | unknown | update | - | - | middle\r\n'
+pending = b'- 2025-01-03T00:00:00Z | unknown | recorded | - | - | nk-0123456789abcdef pending\r\n'
+new = b'- 2025-01-04T00:00:00Z | unknown | update | - | - | newest\r\n'
+tail = b'# Other\r\n' + old[:80] + b'\r\n'
+before = prefix + old + pending + new + middle + tail
+note.write_bytes(before)
+
+def run(*flags):
+    return subprocess.run(
+        [bin_dir / 'notes-keeping-bridge', 'trim', note, '--by', 'operator', *flags],
+        capture_output=True, text=True,
+    )
+
+def trim(*flags):
+    done = run(*flags)
+    assert done.returncode == 0, done.stderr
+    return json.loads(done.stdout)
+
+def git(*args):
+    return subprocess.check_output(['git', '-C', root, *args])
+
+head = git('rev-parse', 'HEAD')
+preview = trim('--keep-logs', '1', '--dry-run')
+assert preview['moved'] == 2 and preview['afterBytes'] == len(prefix + pending + new + tail), preview
+assert note.read_bytes() == before and not archive.exists() and git('rev-parse', 'HEAD') == head
+
+note.write_bytes(before + b'newer change\r\n')
+conflict = run('--keep-logs', '1', '--revision', preview['revision'])
+assert conflict.returncode != 0 and 'note changed' in conflict.stderr, conflict
+assert note.read_bytes() == before + b'newer change\r\n' and not archive.exists()
+assert git('rev-parse', 'HEAD') == head
+note.write_bytes(before)
+
+archive.symlink_to(note)
+refused = run('--keep-logs', '1')
+assert refused.returncode != 0 and note.read_bytes() == before and archive.is_symlink(), refused
+archive.unlink()
+
+# Force the post-trim commit to fail after archiving, then retry with the same revision.
+hooks = root / '.git' / 'trim-test-hooks'
+hooks.mkdir()
+subprocess.run(['git', '-C', root, 'config', 'core.hooksPath', hooks], check=True)
+hook = hooks / 'pre-commit'
+hook.write_text('#!/bin/sh\ntest ! -s trim.md.archive.md\n')
+hook.chmod(0o700)
+refused = run('--keep-logs', '1', '--revision', preview['revision'])
+assert refused.returncode != 0 and 'live note restored' in refused.stderr, refused
+assert note.read_bytes() == before
+archived = archive.read_bytes()
+assert old + middle in archived
+hook.unlink()
+
+result = trim('--keep-logs', '1', '--revision', preview['revision'])
+assert result['moved'] == 2 and result['afterBytes'] == preview['afterBytes'], result
+assert note.read_bytes() == prefix + pending + new + tail
+assert archive.read_bytes() == archived and pending not in archived
+assert git('show', 'HEAD~:trim.md') == before
+assert git('show', 'HEAD:trim.md') == note.read_bytes()
+assert git('show', 'HEAD:trim.md.archive.md') == archive.read_bytes()
+
+again = trim('--keep-logs', '0')
+assert again['moved'] == 1 and note.read_bytes() == prefix + pending + tail, again
+archive_after = archive.read_bytes()
+assert old + middle in archive_after and new in archive_after
+assert trim('--keep-logs', '0')['moved'] == 0 and archive.read_bytes() == archive_after
+
+large = '# Objectives\n\n' + 'x' * (256 * 1024 - len('# Objectives\n\n'))
+request = {
+    'version': 1, 'kind': 'replace', 'actor': 'unknown', 'transport': 'test',
+    'eventId': '0' * 32, 'at': 0, 'text': large, 'commit': False,
+}
+large_note = root / 'large.md'
+done = subprocess.run([bin_dir / 'notes-keeping-engine', '--file', large_note],
+                      input=json.dumps(request), capture_output=True, text=True)
+assert done.returncode == 0 and large_note.read_text() == large, done.stderr
+request['text'] += 'x'
+done = subprocess.run([bin_dir / 'notes-keeping-engine', '--file', root / 'too-large.md'],
+                      input=json.dumps(request), capture_output=True, text=True)
+assert done.returncode != 0 and 'text is invalid or too large' in done.stderr, done.stderr
+PY
+}
+
+check 'bridge trim previews, checks revisions, and archives only old log rows with local history' 0 "$(trim_test; echo $?)"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

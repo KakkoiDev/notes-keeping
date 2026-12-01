@@ -439,6 +439,13 @@ history of actions or who changed a status. Only content in the objectives and u
 gets bring along its rows from the old `~/.notes-keeping/todo-changes.log`, which is no longer written and is left as
 it was. The `l` view shows the newest 200 rows.
 
+To shrink a live note, preview a trim with
+`notes-keeping-bridge trim "$note" --keep-logs 200 --by operator --dry-run`.
+The JSON reports the row count, time range, archive path, and live size before and after in bytes.
+Remove `--dry-run` to apply. Pass `--revision <hash>` from the preview to apply only to that revision.
+The engine archives older log rows to the sibling `<notes-file>.archive.md` and records local Git history
+before and after trimming. Todo items, other note sections, and pending log acknowledgments stay in the live note.
+
 ### In the pane
 
 The list is the Todos view of the panel (`TodoSlot` in `hooks/todos.tsx`), read from the notes file on every draw. Each
