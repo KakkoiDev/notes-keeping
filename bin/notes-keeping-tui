@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 MAX_HEADER = 16 * 1024
-MAX_BODY = 64 * 1024
+MAX_BODY = 256 * 1024
 MAX_RESPONSE = 8 * 1024 * 1024
 STAMP_SECONDS = 30
 EVENT_SECONDS = 60
