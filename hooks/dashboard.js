@@ -46,6 +46,28 @@ function span(className, text) {
   return element
 }
 
+const SYNC_LABELS = { pending: 'Pending', synced: 'Synced', 'needs-attention': 'Needs attention' }
+
+function syncCell(task) {
+  const cell = span('sync', task.sync === null ? '' : SYNC_LABELS[task.sync.state])
+  if (task.sync !== null) cell.dataset.sync = task.sync.state
+  if (task.sync?.error) cell.title = task.sync.error
+  return cell
+}
+
+function notionLink(task) {
+  const url = task.sync?.state === 'synced' ? task.sync.url : null
+  if (url === null || !url.startsWith('https://')) return span('notion-link', '')
+  const link = document.createElement('a')
+  link.className = 'notion-link'
+  link.href = url
+  link.target = '_blank'
+  link.rel = 'noopener noreferrer'
+  link.textContent = 'Open'
+  link.setAttribute('aria-label', `Open ${task.title} in Notion`)
+  return link
+}
+
 function drawTasks(tasks) {
   const rows = tasks.map(task => {
     const row = document.createElement('li')
@@ -59,9 +81,10 @@ function drawTasks(tasks) {
     marker.setAttribute('aria-label', task.status)
     marker.title = task.reason ?? task.status
     name.append(marker, span('task-title', task.title))
-    button.append(name, span('destination', task.destination), span('date', task.date ?? '—'))
+    button.append(name, span('destination', task.destination), span('date', task.date ?? '—'), syncCell(task))
     button.addEventListener('click', () => openEditor(task, button))
-    row.append(button)
+    row.className = 'row'
+    row.append(button, notionLink(task))
     return row
   })
   if (rows.length === 0) {

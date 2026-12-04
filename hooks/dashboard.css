@@ -35,14 +35,16 @@ h2 { font-size: 1.6rem; }
 .list { flex: 1; min-width: 0; overflow: hidden; }
 .columns, .task {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 6rem 7.25rem;
+  grid-template-columns: minmax(0, 1fr) 6rem 7.25rem 8rem;
   align-items: center;
   gap: .75rem;
   padding: 1rem;
 }
-.columns { background: #f9faf6; color: var(--muted); font-size: .8rem; font-weight: 650; }
+.columns { background: #f9faf6; color: var(--muted); font-size: .8rem; font-weight: 650; padding-right: 5.75rem; }
+.row { display: flex; align-items: center; border-top: 1px solid var(--border); }
+.notion-link { flex: 0 0 4rem; margin-right: .75rem; font-size: .85rem; color: var(--accent); }
 ul { margin: 0; padding: 0; list-style: none; }
-.task { width: 100%; text-align: left; color: inherit; border: 0; border-top: 1px solid var(--border); background: #fff; }
+.task { flex: 1; min-width: 0; text-align: left; color: inherit; border: 0; background: #fff; }
 .task:hover, .task:focus-visible { background: #f0f5ee; }
 .task:focus-visible { outline-offset: -4px; }
 .task-name { display: flex; align-items: flex-start; gap: .65rem; }
@@ -52,7 +54,9 @@ ul { margin: 0; padding: 0; list-style: none; }
 [data-status="blocked"] .marker { color: #a03c22; }
 [data-status="paused"] .marker { color: #805120; }
 [data-status="done"] .task-title, [data-status="declined"] .task-title { color: var(--muted); }
-.destination, .date { font-size: .85rem; color: var(--muted); }
+.destination, .date, .sync { font-size: .85rem; color: var(--muted); }
+[data-sync="synced"] { color: var(--accent); }
+[data-sync="needs-attention"] { color: #a03c22; font-weight: 650; }
 .destination { text-transform: capitalize; }
 .empty { padding: 1.75rem 1rem; border-top: 1px solid var(--border); color: var(--muted); }
 
@@ -70,9 +74,13 @@ input, select { width: 100%; min-width: 0; padding: .55rem .65rem; border: 1px s
   main { padding-top: 2.25rem; }
   .workspace { flex-direction: column-reverse; align-items: stretch; }
   .editor { flex: auto; }
+  .columns, .task { grid-template-columns: minmax(0, 1fr) 4.5rem 6.5rem 6.5rem; }
 }
-@media (max-width: 29rem) {
-  .columns, .task { grid-template-columns: minmax(0, 1fr) 4.5rem 5.5rem; gap: .3rem; padding: .7rem; }
+@media (max-width: 36rem) {
+  .columns, .task { grid-template-columns: minmax(0, 1fr) 5.5rem 4.5rem; gap: .3rem; padding: .7rem; }
+  .columns { padding-right: 4.2rem; }
+  .destination, .destination-heading { display: none; }
+  .notion-link { flex-basis: 3rem; margin-right: .5rem; }
   .task-name { gap: .4rem; }
-  .destination, .date { font-size: .75rem; }
+  .date, .sync { font-size: .75rem; }
 }

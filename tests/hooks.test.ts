@@ -159,7 +159,7 @@ function engine(
       let result: Task | Task[] = worklist.tasks
       if (request.kind === 'edit') result = Object.assign(worklist.tasks.find(task => task.id === request.id)!, request.fields)
       if (request.kind === 'create') {
-        result = { id: 'def456', reason: null, ...request.fields }
+        result = { id: 'def456', reason: null, assignee: null, sync: null, ...request.fields }
         worklist.tasks.push(result)
       }
       return { value: { exitCode: 0, stdout: JSON.stringify(result), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -314,6 +314,7 @@ test('a new Claude session reads the shared worklist before its first prompt, ev
   const { worklist } = engine(on, fs)
   worklist.tasks.push({
     id: 'abc123', title: 'Review the draft', status: 'blocked', date: '2027-03-01', destination: 'team', reason: null,
+    assignee: null, sync: { state: 'synced', url: 'https://notion.invalid/page-1', error: null },
   })
 
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
@@ -321,7 +322,7 @@ test('a new Claude session reads the shared worklist before its first prompt, ev
   await submit($, 'What is open?')
   expect(sent[0]?.context?.join('\n') ?? '').not.toContain('abc123')
   expect(sent[1]?.context?.join('\n')).toContain('[!] abc123')
-  expect(sent[1]?.context?.join('\n')).toContain('Review the draft')
+  expect(sent[1]?.context?.join('\n')).toContain('"Review the draft" (team, 2027-03-01) [synced https://notion.invalid/page-1]')
   expect(worklist.requests).toEqual([{ kind: 'list', openOnly: true }])
   expect(fs).toEqual({})
 
