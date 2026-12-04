@@ -39,7 +39,7 @@ PY
 Usage: notes-keeping version | update | start | stop | manual
        notes-keeping codex [Codex arguments]
        notes-keeping tmux install|uninstall
-       notes-keeping tasks list|create|edit [arguments]
+       notes-keeping tasks list|create|edit|sync|resolve|recap [arguments]
        notes-keeping dashboard [--port PORT]
        notes-keeping --file PATH show|status|add|objective|update|important [arguments]
 HELP

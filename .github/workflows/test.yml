@@ -45,7 +45,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - name: Shared task and dashboard tests
-        run: bun test bin/notes-keeping-tasks.test.mts
+        run: bun test bin/notes-keeping-tasks.test.mts bin/notes-keeping-sync.test.mts
       - name: Codex adapter tests
         run: bin/notes-keeping-codex.test.sh
       - name: Standalone install and update tests
