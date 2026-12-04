@@ -1,0 +1,85 @@
+#!/usr/bin/env bun
+import { spawnSync } from 'node:child_process'
+import { readFileSync, existsSync } from 'node:fs'
+import { join, resolve } from 'node:path'
+import { parseArgs } from 'node:util'
+import { serveDashboard } from '../hooks/dashboard'
+import { createTask, editTask, notesDirectory, runTask, TaskError, type Operation } from '../hooks/worklist'
+
+const usage = `Usage:
+  notes-keeping tasks list
+  notes-keeping tasks create TITLE [--status STATUS] [--date YYYY-MM-DD] [--destination private|team]
+  notes-keeping tasks edit ID [--title TITLE] [--status STATUS] [--date YYYY-MM-DD|none] [--destination private|team]
+  notes-keeping dashboard [--port PORT]`
+
+function configuredBridge(): string | undefined {
+  if (process.env.NOTES_KEEPING_BRIDGE !== undefined) {
+    return process.env.NOTES_KEEPING_BRIDGE === '' ? undefined : resolve(process.env.NOTES_KEEPING_BRIDGE)
+  }
+  const git = spawnSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' })
+  const candidate = join(git.status === 0 ? git.stdout.trim() : process.cwd(), 'config', 'notes-keeping-bridge')
+  return existsSync(candidate) ? candidate : undefined
+}
+
+const root = notesDirectory()
+const path = configuredBridge()
+const bridge = path === undefined ? undefined : {
+  path,
+  read(command: string, todo: string) {
+    const result = spawnSync(command, ['status', '-'], { input: todo, timeout: 3500, encoding: 'utf8' })
+    if (result.status !== 0) {
+      console.error(`notes-keeping tasks: bridge status unavailable: ${(result.stderr || result.error?.message || result.status).toString().trim()}`)
+      return undefined
+    }
+    try {
+      const report = JSON.parse(result.stdout)
+      if (report !== null && typeof report === 'object' && !Array.isArray(report)) return report
+    } catch {}
+    console.error('notes-keeping tasks: invalid bridge status response')
+    return undefined
+  },
+}
+
+function command(kind: string | undefined, args: string[]): Operation {
+  if (kind === 'list' && args.length === 0) return { kind }
+  if (kind !== 'create' && kind !== 'edit') throw new TaskError(usage)
+  const { values, positionals } = parseArgs({
+    args, allowPositionals: true,
+    options: {
+      title: { type: 'string' }, status: { type: 'string' },
+      date: { type: 'string' }, destination: { type: 'string' },
+    },
+  })
+  if (positionals.length !== 1 || (kind === 'create' && values.title !== undefined)) throw new TaskError(usage)
+  const [target] = positionals as [string]
+  const fields = values.date === 'none' ? { ...values, date: null } : values
+  return kind === 'create' ? createTask({ ...fields, title: target }) : editTask(target, fields)
+}
+
+function fromHook(): Operation {
+  const input = JSON.parse(readFileSync(0, 'utf8'))
+  if (input?.kind === 'list') return { kind: 'list', openOnly: input.openOnly === true }
+  if (input?.kind === 'create') return createTask(input.fields)
+  if (input?.kind === 'edit' && typeof input.id === 'string') return editTask(input.id, input.fields)
+  throw new TaskError('Unknown worklist operation.')
+}
+
+const [kind, ...args] = process.argv.slice(2)
+try {
+  if (kind === 'serve') {
+    const { values } = parseArgs({ args, options: { port: { type: 'string', default: '4370' } } })
+    const port = Number(values.port)
+    if (!/^\d+$/.test(values.port) || port > 65535) throw new TaskError('Port must be an integer from 0 to 65535.')
+    const server = serveDashboard(port, operation => runTask(root, operation, 'dashboard', bridge))
+    console.log(`Notes-keeping dashboard at http://127.0.0.1:${server.port}/`)
+  } else if (kind === '--help' || kind === '-h') {
+    console.log(usage)
+  } else {
+    const operation = kind === '--hook' ? fromHook() : command(kind, args)
+    const result = runTask(root, operation, kind === '--hook' ? 'claude' : 'cli', bridge)
+    console.log(JSON.stringify(result, null, kind === '--hook' ? undefined : 2))
+  }
+} catch (error) {
+  console.error(`notes-keeping tasks: ${error instanceof Error ? error.message : String(error)}`)
+  process.exit(error instanceof TaskError ? 2 : 1)
+}

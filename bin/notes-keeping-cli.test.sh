@@ -45,6 +45,9 @@ notes-keeping start --quiet
 note="$NOTES_KEEPING_DIR/2026-11-26-12-00-test-abcd1234.md"
 printf '# Objectives\n\nSessions: abcdef\n\n## Updates\n\n# Important\n\n# Chat\n' > "$note"
 notes-keeping --file "$note" add 'keep the installed notes' >/dev/null
+notes-keeping tasks list | grep -F '"title": "keep the installed notes"'
+shared_id="$(notes-keeping tasks create 'Check the shared worklist' | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])')"
+notes-keeping tasks edit "$shared_id" --status done | grep -F '"status": "done"'
 cp "$note" "$scratch/saved-note"
 printf 'user config\n' > "$scratch/config"
 cp "$scratch/config" "$scratch/saved-config"
@@ -57,6 +60,7 @@ notes-keeping update
 [ "$(cat "$runtime/service.pid")" = "$before" ]
 cmp "$note" "$scratch/saved-note"
 cmp "$scratch/config" "$scratch/saved-config"
+notes-keeping tasks list | grep -F '"title": "Check the shared worklist"'
 
 if NOTES_KEEPING_RELEASE_SOURCE="$scratch/unavailable" notes-keeping update >/dev/null 2>&1; then
   echo 'unexpected successful update from missing source' >&2

@@ -5,6 +5,7 @@ import { actorLabel } from '../hooks/actors'
 import { nextStatus } from '../hooks/todos'
 import { context, idFor, items, pausedContext, withoutIds } from '../hooks/todo'
 import { isNotesFile, projectName, sections, stamp } from '../hooks/notes'
+import type { Operation, Task } from '../hooks/worklist'
 
 const HOME = '/home/me'
 const ROOT = '/work/firstmate'
@@ -125,6 +126,7 @@ function engine(
   mock.env(on, { HOME, ...shell.vars })
   shell.vars = {}
   const git: Git = { calls: [], remotes: '' }
+  const worklist: { tasks: Task[]; requests: Operation[] } = { tasks: [], requests: [] }
   const ui: Ui = { panes: new Map(), shown: undefined, opened: [], closed: [], status: [], toasts: [], isPlaced: true, isFocusable: true, fills: [], isFillable: true, draft: '', notices: [], copied: [], copyRefused: undefined, rows: {} }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
@@ -151,6 +153,17 @@ function engine(
       .map(name => ({ name, kind: 'file' as const, size: 0, mtimeMs: 0, isLink: false })),
   }))
   on('process.run', async (_$, e) => {
+    if (e.argv.at(-1) === '--hook') {
+      const request = JSON.parse(e.init?.stdin ?? '{}') as Operation
+      worklist.requests.push(request)
+      let result: Task | Task[] = worklist.tasks
+      if (request.kind === 'edit') result = Object.assign(worklist.tasks.find(task => task.id === request.id)!, request.fields)
+      if (request.kind === 'create') {
+        result = { id: 'def456', reason: null, ...request.fields }
+        worklist.tasks.push(result)
+      }
+      return { value: { exitCode: 0, stdout: JSON.stringify(result), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    }
     if (e.argv[0] === PYTHON) {
       const ask = JSON.parse(e.init?.stdin ?? '{}') as Ask
       laya.asks.push(ask)
@@ -266,7 +279,7 @@ function engine(
     ui.toasts.push(e.text)
     return { value: undefined }
   })
-  return { clock, git, ui }
+  return { clock, git, ui, worklist }
 }
 
 function run($: Engine, args: string) {
@@ -294,6 +307,32 @@ function submitting(on: On) {
 function submit($: Engine, text: string, origin: 'composer' | 'sdk' = 'composer') {
   return $.prompt.submit({ text, wait: false, origin: { kind: origin } })
 }
+
+test('a new Claude session reads the shared worklist before its first prompt, even without a note', async ($, on) => {
+  const fs: Fs = {}
+  const sent = submitting(on)
+  const { worklist } = engine(on, fs)
+  worklist.tasks.push({
+    id: 'abc123', title: 'Review the draft', status: 'blocked', date: '2027-03-01', destination: 'team', reason: null,
+  })
+
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
+  await $.prompt.submit({ text: 'meta', wait: false, isMeta: true, origin: { kind: 'composer' } })
+  await submit($, 'What is open?')
+  expect(sent[0]?.context?.join('\n') ?? '').not.toContain('abc123')
+  expect(sent[1]?.context?.join('\n')).toContain('[!] abc123')
+  expect(sent[1]?.context?.join('\n')).toContain('Review the draft')
+  expect(worklist.requests).toEqual([{ kind: 'list', openOnly: true }])
+  expect(fs).toEqual({})
+
+  expect((await run($, 'tasks edit abc123 {"status":"done"}')).text).toContain('[x] abc123')
+  expect((await run($, 'tasks list')).text).toContain('[x] abc123')
+  const fields = { title: 'Archive the draft', status: 'todo', date: null, destination: 'private' }
+  expect((await run($, `tasks create ${JSON.stringify(fields)}`)).text).toContain('[ ] def456')
+  expect(worklist.requests.slice(1)).toEqual([
+    { kind: 'edit', id: 'abc123', fields: { status: 'done' } }, { kind: 'list' }, { kind: 'create', fields },
+  ])
+})
 
 test('init, objectives, update and important write the session notes file and commit each write', async ($, on) => {
   const fs: Fs = {}
