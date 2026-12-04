@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite'
-import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { newestFirst, sections } from './notes'
@@ -8,13 +8,19 @@ import { EMPTY, STATUSES, bridgeMoves, format, idFor, keyOf, parse, withIds, typ
 const DESTINATIONS = ['private', 'team'] as const
 type Destination = typeof DESTINATIONS[number]
 type Fields = { title: string; status: Status; date: string | null; destination: Destination }
-export type Task = Fields & { id: string; reason: string | null }
+// assignee is read from Notion only. reason stays local.
+export type Row = Fields & { id: string; reason: string | null; assignee: string | null }
+export type SyncState = { state: 'pending' | 'synced' | 'needs-attention'; url: string | null; error: string | null }
+export type Task = Row & { sync: SyncState | null }
 type NoteTask = Pick<Task, 'id' | 'title' | 'status' | 'reason'>
-type Source = 'cli' | 'claude' | 'dashboard' | 'notes' | 'bridge'
+export type Source = 'cli' | 'claude' | 'dashboard' | 'notes' | 'bridge' | 'notion'
 export type Operation =
   | { kind: 'list'; openOnly?: boolean }
   | { kind: 'create'; fields: Fields }
   | { kind: 'edit'; id: string; fields: Partial<Fields> }
+// The fields published to a team data source. Everything else on a task stays local.
+export const SHARED = ['title', 'status', 'date'] as const
+export type Shared = Pick<Fields, typeof SHARED[number]>
 
 export class TaskError extends Error {
   constructor(message: string, readonly status = 400) { super(message) }
@@ -75,7 +81,15 @@ function taskItems(todo: string): NoteTask[] {
   }] : [])
 }
 
-function openStore(root: string): Database {
+export function shared(task: Shared): Shared {
+  return { title: task.title, status: task.status, date: task.date }
+}
+
+export function sharingConfigured(root: string): boolean {
+  return existsSync(join(root, '.worklist', 'notion.json'))
+}
+
+export function openStore(root: string): Database {
   const dir = join(root, '.worklist')
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   chmodSync(dir, 0o700)
@@ -99,7 +113,16 @@ function openStore(root: string): Database {
         bridge TEXT NOT NULL, task_id TEXT NOT NULL, report TEXT NOT NULL,
         PRIMARY KEY (bridge, task_id)
       );
+      CREATE TABLE IF NOT EXISTS links (
+        task_id TEXT PRIMARY KEY, page_id TEXT UNIQUE, url TEXT, confirmed TEXT,
+        attention TEXT, remote TEXT, error TEXT
+      );
+      CREATE TABLE IF NOT EXISTS outbox (task_id TEXT PRIMARY KEY, rev INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     `)
+    if (!db.query<{ name: string }, []>('PRAGMA table_info(tasks)').all().some(column => column.name === 'assignee')) {
+      db.exec('ALTER TABLE tasks ADD COLUMN assignee TEXT')
+    }
     return db
   } catch (error) {
     db.close()
@@ -107,28 +130,51 @@ function openStore(root: string): Database {
   }
 }
 
-function allTasks(db: Database, openOnly = false): Task[] {
+const COLUMNS = 'id, title, status, date, destination, reason, assignee'
+
+export function allTasks(db: Database, openOnly = false): Row[] {
   const filter = openOnly ? "WHERE status NOT IN ('done', 'declined')" : ''
-  return db.query<Task, []>(`SELECT * FROM tasks ${filter} ORDER BY rowid`).all()
+  return db.query<Row, []>(`SELECT ${COLUMNS} FROM tasks ${filter} ORDER BY rowid`).all()
 }
 
-function findTask(db: Database, id: string): Task | null {
-  return db.query<Task, [string]>('SELECT * FROM tasks WHERE id = ?').get(id)
+export function findTask(db: Database, id: string): Row | null {
+  return db.query<Row, [string]>(`SELECT ${COLUMNS} FROM tasks WHERE id = ?`).get(id)
 }
 
-function saveTask(db: Database, task: Task, before: Task | null, source: Source): Task {
-  if (before !== null && task.title === before.title && task.status === before.status &&
-      task.date === before.date && task.destination === before.destination && task.reason === before.reason) return before
-  db.run(`INSERT INTO tasks (id, title, status, date, destination, reason) VALUES (?, ?, ?, ?, ?, ?)
-    ON CONFLICT (id) DO UPDATE SET title = excluded.title, status = excluded.status,
-    date = excluded.date, destination = excluded.destination, reason = excluded.reason`,
-  [task.id, task.title, task.status, task.date, task.destination, task.reason])
+export function enqueue(db: Database, id: string): void {
+  db.run('INSERT INTO outbox (task_id, rev) VALUES (?, 1) ON CONFLICT (task_id) DO UPDATE SET rev = rev + 1', [id])
+  db.run('INSERT INTO links (task_id) VALUES (?) ON CONFLICT (task_id) DO NOTHING', [id])
+}
+
+// A team task's shared edit is queued for Notion in the same transaction as the change.
+export function saveTask(db: Database, task: Row, before: Row | null, source: Source, sharing = false): Row {
+  if (before !== null && task.title === before.title && task.status === before.status && task.date === before.date &&
+      task.destination === before.destination && task.reason === before.reason && task.assignee === before.assignee) return before
+  db.run(`INSERT INTO tasks (id, title, status, date, destination, reason, assignee) VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (id) DO UPDATE SET title = excluded.title, status = excluded.status, date = excluded.date,
+    destination = excluded.destination, reason = excluded.reason, assignee = excluded.assignee`,
+  [task.id, task.title, task.status, task.date, task.destination, task.reason, task.assignee])
   db.run('INSERT INTO journal (at, action, task_id, source, before, after) VALUES (?, ?, ?, ?, ?, ?)',
     [Date.now(), before === null ? 'create' : 'edit', task.id, source, before === null ? null : JSON.stringify(before), JSON.stringify(task)])
+  if (sharing && source !== 'notion' && task.destination === 'team' && (before === null || before.destination !== 'team' ||
+      SHARED.some(field => task[field] !== before[field]))) enqueue(db, task.id)
   return task
 }
 
-function applyNote(db: Database, path: string): void {
+function syncState(db: Database, id: string): SyncState | null {
+  const link = db.query<{ page_id: string | null; url: string | null; attention: string | null; error: string | null; queued: number }, [string]>(
+    'SELECT page_id, url, attention, error, EXISTS (SELECT 1 FROM outbox WHERE outbox.task_id = links.task_id) AS queued FROM links WHERE task_id = ?').get(id)
+  if (link === null) return null
+  if (link.attention !== null) return { state: 'needs-attention', url: link.url, error: link.attention }
+  if (link.queued === 1 || link.page_id === null) return { state: 'pending', url: link.url, error: link.error }
+  return { state: 'synced', url: link.url, error: null }
+}
+
+export function withSync(db: Database, row: Row): Task {
+  return { ...row, sync: syncState(db, row.id) }
+}
+
+function applyNote(db: Database, path: string, sharing: boolean): void {
   let stat
   try { stat = statSync(path, { bigint: true }) } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
@@ -150,7 +196,7 @@ function applyNote(db: Database, path: string): void {
     const existing = findTask(db, item.id)
     const old = prior.get(item.id)
     if (existing === null) {
-      saveTask(db, { ...item, date: null, destination: 'private' }, null, 'notes')
+      saveTask(db, { ...item, date: null, destination: 'private', assignee: null }, null, 'notes')
     } else if (old !== undefined) {
       // Session notes stay independent. Merge only fields that actually changed in this note.
       const status = item.status === old.status ? existing.status : item.status
@@ -159,7 +205,7 @@ function applyNote(db: Database, path: string): void {
         title: item.title === old.title ? existing.title : item.title,
         status,
         reason: status !== 'paused' ? null : item.reason === old.reason ? existing.reason : item.reason,
-      }, existing, 'notes')
+      }, existing, 'notes', sharing)
     }
   }
   db.run(`INSERT INTO notes (path, version, snapshot) VALUES (?, ?, ?)
@@ -167,11 +213,12 @@ function applyNote(db: Database, path: string): void {
 }
 
 function syncNotes(db: Database, root: string, written?: string): void {
+  const sharing = sharingConfigured(root)
   const named = newestFirst(readdirSync(root, { withFileTypes: true }).filter(entry => entry.isFile()).map(entry => entry.name))
   const known = db.query<{ path: string }, []>('SELECT path FROM notes').all()
   const paths = new Set([...named.map(name => join(root, name)), ...known.map(note => note.path)])
   if (written !== undefined) paths.add(written)
-  for (const path of paths) applyNote(db, path)
+  for (const path of paths) applyNote(db, path, sharing)
 }
 
 export function recordNoteTasks(root: string, path: string, write: () => void): void {
@@ -180,14 +227,14 @@ export function recordNoteTasks(root: string, path: string, write: () => void): 
   db.transaction(() => syncNotes(db, root, path)).immediate()
   db.transaction(() => {
     write()
-    applyNote(db, path)
+    applyNote(db, path, sharingConfigured(root))
   }).immediate()
 }
 
 type BridgeReport = { task?: string; status?: Status | null; reason?: string | null }
 type BridgeReader = { path: string; read: (path: string, todo: string) => Record<string, BridgeReport> | undefined }
 
-function syncBridge(db: Database, bridge: BridgeReader): void {
+function syncBridge(db: Database, bridge: BridgeReader, sharing: boolean): void {
   const list = allTasks(db)
   if (list.length === 0) return
   const todo = format(list.map(task => ({ item: {
@@ -219,7 +266,7 @@ function syncBridge(db: Database, bridge: BridgeReader): void {
       const item = { id: task.id, text: task.title, status: task.status }
       const move = bridgeMoves([item], { [task.id]: status }, EMPTY)[task.id]
       if (move !== undefined || (status === 'paused' && task.status === status)) {
-        saveTask(db, { ...task, status, reason: status === 'paused' && typeof reason === 'string' ? reason : null }, task, 'bridge')
+        saveTask(db, { ...task, status, reason: status === 'paused' && typeof reason === 'string' ? reason : null }, task, 'bridge', sharing)
       }
     }
     db.run(`INSERT INTO bridge_reports (bridge, task_id, report) VALUES (?, ?, ?)
@@ -227,20 +274,24 @@ function syncBridge(db: Database, bridge: BridgeReader): void {
   }
 }
 
+export function newId(db: Database, title: string): string {
+  return idFor(title, new Set(db.query<{ id: string }, []>('SELECT id FROM tasks').all().map(task => task.id)))
+}
+
 export function runTask(root: string, operation: Operation, source: Source, bridge?: BridgeReader): Task | Task[] {
   using db = openStore(root)
+  const sharing = sharingConfigured(root)
   return db.transaction(() => {
     syncNotes(db, root)
-    if (bridge !== undefined) syncBridge(db, bridge)
-    if (operation.kind === 'list') return allTasks(db, operation.openOnly)
+    if (bridge !== undefined) syncBridge(db, bridge, sharing)
+    if (operation.kind === 'list') return allTasks(db, operation.openOnly).map(row => withSync(db, row))
     if (operation.kind === 'create') {
-      const taken = new Set(db.query<{ id: string }, []>('SELECT id FROM tasks').all().map(task => task.id))
-      const id = idFor(operation.fields.title, taken)
-      return saveTask(db, { id, ...operation.fields, reason: null }, null, source)
+      const id = newId(db, operation.fields.title)
+      return withSync(db, saveTask(db, { id, ...operation.fields, reason: null, assignee: null }, null, source, sharing))
     }
     const before = findTask(db, operation.id)
     if (before === null) throw new TaskError('Task not found.', 404)
     const task = { ...before, ...operation.fields }
-    return saveTask(db, { ...task, reason: task.status === 'paused' ? before.reason : null }, before, source)
+    return withSync(db, saveTask(db, { ...task, reason: task.status === 'paused' ? before.reason : null }, before, source, sharing))
   }).immediate()
 }

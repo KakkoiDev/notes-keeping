@@ -899,7 +899,8 @@ async function sharedTasks($: EngineInterface, operation: object): Promise<Task[
 function sharedRow(task: Task): string {
   const date = task.date === null ? '' : `, ${task.date}`
   const reason = task.reason === null ? '' : ` • ${task.reason}`
-  return `${markOf(task.status)} ${task.id} ${JSON.stringify(task.title)} (${task.destination}${date})${reason}`
+  const sync = task.sync === null ? '' : ` [${task.sync.state}${task.sync.state === 'synced' && task.sync.url !== null ? ` ${task.sync.url}` : ''}]`
+  return `${markOf(task.status)} ${task.id} ${JSON.stringify(task.title)} (${task.destination}${date})${sync}${reason}`
 }
 
 async function worklistCommand($: EngineInterface, args: string): Promise<string> {
