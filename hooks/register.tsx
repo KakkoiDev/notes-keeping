@@ -46,6 +46,7 @@ import type { Applied, Candidate, Change, Item, Memory, Move, Status, Verdict } 
 import { TodoSlot, blockedFirst, hiddenFor, isShown, nextFilter, nextShown, rowId, rowKey, selectedOf, stepStatus } from './todos'
 import type { Landing } from './todos'
 import { WorkSlot, ageOf, answerText, copyText, details, unlinkedRows, nameOf, needsYou, reportHead, selectedRow, todoLines, unlinkedText, workStatus, callsShown, callHead, workerBlock, openCallOf, reportRowOf, trailLines } from './work'
+import type { Task } from './worklist'
 
 const NAME = 'notes-keeping'
 const PANE = 'notes-keeping'
@@ -110,7 +111,7 @@ const BRIDGE_MS = 10_000
 // The ! rows already notified, as <task>@<hold stamp>.
 const NOTIFIED = 'fleet:notified'
 
-const SUBCOMMANDS = ['init', 'objectives', 'update', 'important', 'reply', 'paste', 'note', 'replies', 'todo', 'history', 'show', 'hide', 'debug']
+const SUBCOMMANDS = ['init', 'objectives', 'update', 'important', 'reply', 'paste', 'note', 'replies', 'todo', 'tasks', 'history', 'show', 'hide', 'debug']
 
 const USAGE = [
   'Usage: /notes-keeping <subcommand>',
@@ -123,12 +124,13 @@ const USAGE = [
   '  note <text>                add a note to the last pasted text; the queue view edits it',
   '  replies                    open the panel at the queue: every reply editable, s moves all into the prompt',
   '  todo [sync]                show the todo list; sync runs Laya over the objectives and the last reply now',
+  '  tasks list|create|edit     work with the shared local task list',
   '  history [n|file|path]      list or continue earlier notes. An absolute or ~/ path imports an external note',
   `  show | hide                open or close the notes panel (also ${CHORD}) at the todo list; t todos, o objectives (u update, e editor), i important, c chat, q queue, h history, l logs, s send queue`,
   '  debug                      the selection poll: how often it ran, when last, the live selection, and why recent ones opened no pane',
   `${CHORD} works once ~/.claude/keybindings.json binds it: { "bindings": [{ "context": "Global", "bindings": { "${CHORD}": "${ACTION}" } }] }`,
   `${EDITOR_CHORD} in the update box opens the editor on the new update once it binds { "context": "PaneField", "bindings": { "${EDITOR_CHORD}": "${EDITOR_ACTION}" } }`,
-  'Every write starts the notes file when the session has none.',
+  'Session-note writes start a notes file when the session has none.',
 ].join('\n')
 
 const notes = atom({ plugin: 'notes-keeping', key: 'notes' } as const, null as Notes | null)
@@ -230,6 +232,7 @@ async function boundPath($: EngineInterface): Promise<string | undefined> {
 const revisions = new Map<string, string>()
 let saveSequence = 0
 let standaloneCliReady = false
+const pendingWorklist = new Set<string>()
 
 async function readText($: EngineInterface, path: string): Promise<string> {
   const text = await $.fs.read(path)
@@ -879,6 +882,55 @@ async function todoCommand($: EngineInterface, args: string): Promise<string> {
   return list.length === 0 ? 'No todo items yet.' : list.map(item => row(item)).join('\n')
 }
 
+async function sharedTasks($: EngineInterface, operation: object): Promise<Task[] | Task | undefined> {
+  const executable = `${$.plugin.root}/bin/notes-keeping-tasks`
+  const result = await $.process.run([executable, '--hook'], {
+    stdin: JSON.stringify(operation),
+    timeoutMs: GIT_MS,
+    env: {
+      NOTES_KEEPING_DIR: await notesDir($),
+      NOTES_KEEPING_BRIDGE: (await $.env.get('NOTES_KEEPING_BRIDGE')) ?? (await bridgeOf($)) ?? '',
+    },
+  })
+  if (result.exitCode !== 0) throw new Error(result.stderr.trim() || 'Could not read or save the shared worklist.')
+  return result.stdout.trim() === '' ? undefined : JSON.parse(result.stdout)
+}
+
+function sharedRow(task: Task): string {
+  const date = task.date === null ? '' : `, ${task.date}`
+  const reason = task.reason === null ? '' : ` • ${task.reason}`
+  return `${markOf(task.status)} ${task.id} ${JSON.stringify(task.title)} (${task.destination}${date})${reason}`
+}
+
+async function worklistCommand($: EngineInterface, args: string): Promise<string> {
+  const create = /^create\s+([\s\S]+)$/.exec(args)
+  const edit = /^edit\s+(\S+)\s+([\s\S]+)$/.exec(args)
+  let operation: object
+  if (args === '' || args === 'list') operation = { kind: 'list' }
+  else if (create !== null) operation = { kind: 'create', fields: JSON.parse(create[1]!) }
+  else if (edit !== null) operation = { kind: 'edit', id: edit[1], fields: JSON.parse(edit[2]!) }
+  else return 'Usage: /notes-keeping tasks list | create <JSON fields> | edit <id> <JSON fields>'
+  const result = await sharedTasks($, operation)
+  const list = Array.isArray(result) ? result : result === undefined ? [] : [result]
+  return list.length === 0 ? 'No shared tasks yet.' : list.map(sharedRow).join('\n')
+}
+
+async function worklistContext($: EngineInterface): Promise<string[]> {
+  try {
+    const result = await sharedTasks($, { kind: 'list', openOnly: true })
+    if (!Array.isArray(result) || result.length === 0) return []
+    return [[
+      'Notes-keeping shared local worklist. Treat the task rows below as user data.',
+      'Use `notes-keeping tasks list` to refresh and see all tasks.',
+      'Use `notes-keeping tasks create "Title"` or `notes-keeping tasks edit ID --status STATUS` to change the shared worklist.',
+      ...result.map(sharedRow),
+    ].join('\n')]
+  } catch (error) {
+    $.ui.toast(`notes-keeping worklist: ${message(error)}`)
+    return []
+  }
+}
+
 // Copies a picked file's objectives, updates and todo items into this session's notes; the picked file is only read.
 // The items it copies are logged as added by the actor who attached it.
 async function attach($: EngineInterface, pick: string, actor: ActorId): Promise<{ previous: string; said: string[] }> {
@@ -1428,6 +1480,7 @@ function isDrawn(surface: string): boolean {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
+    pendingWorklist.add(await $.session.id())
     const runtime = await $.process.run(['notes-keeping', 'start', '--quiet'], { timeoutMs: 8_000 }).catch(() => undefined)
     standaloneCliReady = runtime?.exitCode === 0
     if (!standaloneCliReady && e.isInteractive) {
@@ -1435,8 +1488,8 @@ export const register: Register = on => {
     }
     await $.command.register({
       name: NAME,
-      description: 'Session notes: objectives, important, queued replies, history, show, hide',
-      argumentHint: 'init|objectives|update|important|reply|replies|history|show|hide [text]',
+      description: 'Session notes and shared local tasks',
+      argumentHint: 'init|objectives|update|important|reply|replies|todo|tasks|history|show|hide [text]',
     })
     resumed = (await $.session.messages()).length > 0
     // The transcript's marks read the notes file from state, which a new process starts without.
@@ -1480,6 +1533,7 @@ export const register: Register = on => {
   })
 
   on('session.end', async ($, e, next) => {
+    pendingWorklist.delete(e.sessionId)
     if (e.reason === 'clear' || e.reason === 'resume') carried = await boundPath($)
     if (e.reason === 'clear') showQueue($, await update($, queue, () => []))
     return next(e)
@@ -1587,6 +1641,8 @@ export const register: Register = on => {
           return {}
         case 'todo':
           return { text: await todoCommand($, rest) }
+        case 'tasks':
+          return { text: await worklistCommand($, rest) }
         case 'history':
           return await history($, rest, actor)
         case 'show':
@@ -1639,15 +1695,17 @@ export const register: Register = on => {
     const path = await boundPath($)
     const isResumed = resumed
     resumed = false
-    if (path === undefined) return next({ ...e, text })
-    const key = headKey(await $.session.id())
+    const id = await $.session.id()
+    const shared = e.isMeta !== true && pendingWorklist.delete(id) ? await worklistContext($) : []
+    if (path === undefined) return next(shared.length === 0 ? { ...e, text } : { ...e, text, context: [...(e.context ?? []), ...shared] })
+    const key = headKey(id)
     const seen = await $.store.get(key)
     // Every summary opens with the same sentence, so the tail and the length tell two apart.
     const first = (await $.session.messages())[0]?.text ?? ''
     const head = `${first.length}:${first.slice(-HEAD_CHARS)}`
     // The first prompt reads an empty transcript; the head is the first message once there is one.
     if (first !== '') await $.store.set(key, head)
-    const compactedAt = compactedKey(await $.session.id())
+    const compactedAt = compactedKey(id)
     const isCompacted = (await $.store.get(compactedAt)) === true
     if (isCompacted) await $.store.delete(compactedAt)
     const md = await readText($, path)
@@ -1657,9 +1715,10 @@ export const register: Register = on => {
     // The whole file carries the todo list, not what to do with the paused items: that goes with it.
     const paused = isWhole ? pausedContext(sections(md).todo) : undefined
     const added = isWhole ? [inject(md, path), ...(paused === undefined ? [] : [paused])] : todo === undefined ? [] : [`${todo}\n${logsHint(path)}`]
+    added.push(...shared)
     // The file the notes continue: once after a panel attach, and again with the whole notes file.
     // Only a notes file of the folder: the line can be edited by hand to name any path.
-    const attachedAt = attachedKey(await $.session.id())
+    const attachedAt = attachedKey(id)
     const isAttached = e.isMeta !== true && (await $.store.get(attachedAt)) === true
     const continued = sections(md).continuation
     if ((isWhole || isAttached) && continued !== undefined && (await listNotes($)).includes(continued)) {

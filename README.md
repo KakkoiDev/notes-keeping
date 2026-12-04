@@ -81,7 +81,7 @@ Session notes in `~/.notes-keeping/<date>-<time>-<project>-<session>.md`, commit
 
 ## Commands
 
-`/notes-keeping <subcommand>`; every write starts the notes file when the session has none.
+`/notes-keeping <subcommand>`. Session-note writes start a notes file when the session has none.
 
 | Command | Does |
 | --- | --- |
@@ -93,6 +93,7 @@ Session notes in `~/.notes-keeping/<date>-<time>-<project>-<session>.md`, commit
 | `note <text>` | add a note to the last pasted text; each note is one more line |
 | `replies` | open the panel at the queue view |
 | `todo [sync]` | show the todo list; `sync` runs Laya over the objectives and the last reply now |
+| `tasks list`, `tasks create <JSON>`, `tasks edit <id> <JSON>` | read and edit the shared local worklist |
 | `history [n\|file\|path]` | list earlier notes or continue one by number, filename, or external path. Copies its objectives, updates, and open todo items with their statuses under a `Continuation of:` line. Objectives with only done or declined items stay behind |
 | `show`, `hide` | open or close the panel |
 | `debug` | the selection poll: its tick count, when it last ran, the live selection, and its last ten outcomes, each one saying why a selection opened the pane or did not |
@@ -211,7 +212,43 @@ Limits:
 
 ## Todo list
 
-The list lives in the notes file under `# Todo`, between `## Updates` and `# Important`. A file without the section
+### Shared local worklist
+
+Claude Code, the installed CLI and the browser dashboard share one worklist under `NOTES_KEEPING_DIR`
+(`~/.notes-keeping` by default). Use the same directory in each surface.
+
+```sh
+notes-keeping tasks list
+notes-keeping tasks create 'Review the draft' --destination private --date 2027-03-01
+notes-keeping tasks edit ID --title 'Review the final draft' --status in-progress --destination team
+notes-keeping tasks edit ID --date none
+notes-keeping dashboard
+```
+
+The CLI prints JSON with the stable task ID. Open the dashboard URL printed by the command (port 4370 by default).
+Choose **New task** or select a task row to edit the title, destination, status and date. Reload to pick up edits
+from another surface. `team` is a local destination label in this release.
+
+In Claude Code, use `/notes-keeping tasks list`,
+`/notes-keeping tasks create {"title":"Review the draft"}`, or
+`/notes-keeping tasks edit ID {"status":"done","date":null}`. The first prompt of a new session includes
+the current open shared tasks with their IDs. The existing session Todo pane and `/notes-keeping todo` still work
+with the session note.
+
+On first use, the worklist imports Todo rows from recognized notes files, retaining existing IDs. If several
+notes carry the same ID, the newest note supplies its initial fields. A row without an ID receives the same ID
+the Todo writer would assign. Imports and shared edits leave the source Markdown intact. New and changed Todo
+rows from session notes enter the worklist. Removing an item from a session note leaves its shared task available.
+Each task change adds a journal entry in the same transaction as the task update. Both are stored in
+`.worklist/tasks.sqlite` under the configured notes directory.
+
+When starting the dashboard or CLI outside the checkout that configures the Firstmate bridge, set
+`NOTES_KEEPING_BRIDGE` to the same bridge executable used by the session. The worklist reads Firstmate status
+by task ID so a shared title edit keeps the link and a recorded done outcome can close the task.
+
+### Session notes
+
+The session list lives in the notes file under `# Todo`, between `## Updates` and `# Important`. A file without the section
 gets it on the first todo write; the heading layout of older and hand-edited files is read as before.
 
 ```

@@ -16,7 +16,6 @@ import {
 } from 'node:fs'
 import { createHash, randomBytes } from 'node:crypto'
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path'
-import { homedir } from 'node:os'
 import { spawnSync } from 'node:child_process'
 
 import { applyMutation, revisionOf, type MutationRequest } from '../hooks/mutation'
@@ -25,6 +24,7 @@ import { addLogs, addQueued, carriedGoals, carryOver, isNotesFile, nameParts, ne
 import { historyOf, logRow, readRows, trimLogRows, unpicked } from '../hooks/logs'
 import { STATUSES, changeLine, items, keyOf, sourceOf, withoutIds, type Status } from '../hooks/todo'
 import { actorLabel } from '../hooks/actors'
+import { notesDirectory, recordNoteTasks } from '../hooks/worklist'
 import type { Pair } from '../types'
 
 type Input = {
@@ -90,7 +90,7 @@ function fail(message: string, code = 2): never {
 }
 
 function notesDir(): string {
-  return resolve(process.env.NOTES_KEEPING_DIR || join(homedir(), '.notes-keeping'))
+  return notesDirectory()
 }
 
 function stateDir(): string {
@@ -127,6 +127,27 @@ function atomicWrite(path: string, text: string): void {
     const parent = openSync(dirname(path), 'r')
     try { fsyncSync(parent) } finally { closeSync(parent) }
   } catch {}
+}
+
+function writeNote(path: string, before: string, after: string): string | undefined {
+  if (sections(before).todo === sections(after).todo) {
+    atomicWrite(path, after)
+    return undefined
+  }
+  let started = false
+  let saved = false
+  try {
+    recordNoteTasks(notesDir(), path, () => {
+      started = true
+      atomicWrite(path, after)
+      saved = true
+    })
+  } catch (error) {
+    if (started && !saved) throw error
+    if (!started) atomicWrite(path, after)
+    return `Worklist update will retry on the next read: ${error instanceof Error ? error.message : String(error)}`
+  }
+  return undefined
 }
 
 function hash(value: string): string {
@@ -342,9 +363,9 @@ function execute(path: string, raw: string): Result {
     if (typeof input.sessionId === 'string' && !sections(input.text).sessions.includes(input.sessionId)) {
       fail('editing cannot remove the mapped Codex session from the note')
     }
-    atomicWrite(path, input.text)
+    const worklistWarning = writeNote(path, before, input.text)
     const git = input.commit === false ? { committed: false } : commit(path, typeof input.subject === 'string' ? input.subject : 'notes')
-    const warnings = git.warning ? [git.warning] : []
+    const warnings = [git.warning, worklistWarning].filter((value): value is string => value !== undefined)
     return { ok: true, saved: true, committed: git.committed, notified: true, replayed: false, message: 'Notes saved', warnings }
   }
 
@@ -386,9 +407,9 @@ function execute(path: string, raw: string): Result {
       ...carriedGoals(before, previous).map(goal => logRow({ at: input.at, actor: input.actor, action: 'objective', note: `copied from ${input.source}: ${withoutIds(goal)}` })),
       ...afterItems.filter(item => !had.has(keyOf(item.text))).map(item => logRow({ at: input.at, actor: input.actor, action: 'added', item, to: item.status, note: `copied from ${input.source}` })),
     ]
-    atomicWrite(path, addLogs(carried, rows))
+    const worklistWarning = writeNote(path, before, addLogs(carried, rows))
     const git = commit(path, 'continue')
-    const warnings = git.warning ? [git.warning] : []
+    const warnings = [git.warning, worklistWarning].filter((value): value is string => value !== undefined)
     const result: Result = { ok: true, saved: true, committed: git.committed, notified: true, replayed: false, message: `Attached ${input.source}; original unchanged`, warnings }
     writeReceipt(input.eventId, requestHash, path, result)
     return result
@@ -425,8 +446,9 @@ function execute(path: string, raw: string): Result {
     at: input.at,
   }
   const applied = applyMutation(before, request)
-  if (applied.saved) atomicWrite(path, applied.markdown)
+  const worklistWarning = applied.saved ? writeNote(path, before, applied.markdown) : undefined
   const warnings: string[] = []
+  if (worklistWarning) warnings.push(worklistWarning)
   const git = applied.saved ? commit(path, applied.subject) : { committed: true }
   if (git.warning) warnings.push(git.warning)
   const notification = notify(path, applied.changes.map(change => changeLine(change, request.actor)))
