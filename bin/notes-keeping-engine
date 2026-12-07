@@ -82,6 +82,12 @@ type Result = {
 }
 
 const MAX_BODY = 256 * 1024
+// Leave space for request metadata, JSON escaping and the next write.
+const ACTIVE_TARGET = 192 * 1024
+// Legacy full-note replacements can be over the old cap; bound their input
+// independently of the active-note budget so they can be compacted under lock.
+const MAX_REPLACE = 4 * 1024 * 1024
+let rotatedArchive: string | undefined
 const actors = new Set<ActorId>(['captain', 'firstmate', 'codex', 'laya', 'plugin', 'unknown'])
 
 function fail(message: string, code = 2): never {
@@ -129,7 +135,8 @@ function atomicWrite(path: string, text: string): void {
   } catch {}
 }
 
-function writeNote(path: string, before: string, after: string): string | undefined {
+function writeNote(path: string, before: string, after: string, marker?: string): string | undefined {
+  after = rotate(path, after, marker)
   if (sections(before).todo === sections(after).todo) {
     atomicWrite(path, after)
     return undefined
@@ -181,7 +188,7 @@ function commit(path: string, subject: string, ...morePaths: string[]): { commit
     const initialized = spawnSync('git', ['-C', dir, 'init', '-q'], { encoding: 'utf8' })
     if (initialized.status !== 0) return { committed: false, warning: `local history init failed: ${(initialized.stderr || initialized.error || initialized.status).toString().trim()}` }
   }
-  const paths = [path, ...morePaths]
+  const paths = [...new Set([path, ...morePaths, ...(rotatedArchive === undefined ? [] : [rotatedArchive])])]
   const added = spawnSync('git', ['-C', dir, 'add', '--', ...paths], { encoding: 'utf8' })
   if (added.status !== 0) return { committed: false, warning: `local history stage failed: ${(added.stderr || added.error || added.status).toString().trim()}` }
   const done = spawnSync('git', ['-C', dir, 'commit', '-q', '-m', `${subject}: ${basename(path)}`, '--', ...paths], { encoding: 'utf8' })
@@ -234,7 +241,7 @@ function validateInput(input: Input): asserts input is Input & { kind: string; a
   if (typeof input.transport !== 'string' || !/^[a-z0-9./_-]{1,64}$/i.test(input.transport)) fail('request has invalid transport')
   if (typeof input.eventId !== 'string' || !/^[a-f0-9-]{16,64}$/i.test(input.eventId)) fail('request has invalid event ID')
   if (typeof input.at !== 'number' || !Number.isFinite(input.at)) fail('request has invalid time')
-  if (input.text !== undefined && (typeof input.text !== 'string' || Buffer.byteLength(input.text) > MAX_BODY || input.text.includes('\0'))) fail('request text is invalid or too large')
+  if (input.text !== undefined && (typeof input.text !== 'string' || Buffer.byteLength(input.text) > (input.kind === 'replace' ? MAX_REPLACE : MAX_BODY) || input.text.includes('\0'))) fail('request text is invalid or too large')
   if (input.source !== undefined && (typeof input.source !== 'string' || basename(input.source) !== input.source || !isNotesFile(input.source))) fail('request source is invalid')
   if (input.sessionId !== undefined && typeof input.sessionId !== 'string') fail('invalid session ID')
 }
@@ -250,6 +257,91 @@ function queuePairs(input: unknown): Pair[] {
       pasted: pair.pasted === true ? { whole: typeof pair.whole === 'string' ? pair.whole : undefined } : undefined,
     }
   })
+}
+
+function readArchive(archivePath: string): string {
+  const archiveHeader = '# Archived logs\n'
+  const archiveFile = lstatSync(archivePath, { throwIfNoEntry: false })
+  if (archiveFile !== undefined && !archiveFile.isFile()) fail('log archive is not a regular file')
+  const archiveBytes = archiveFile === undefined ? undefined : readFileSync(archivePath)
+  const archive = archiveBytes?.toString('utf8') ?? archiveHeader
+  if (!archive.startsWith(archiveHeader) || (archiveBytes !== undefined && !Buffer.from(archive).equals(archiveBytes))) {
+    fail('existing sibling file is not a log archive')
+  }
+  return archive
+}
+
+function appendArchive(archivePath: string, archive: string, by: string, batch: string): void {
+  // Archive first: a failed live write cannot lose any moved material.
+  // Repeating the same candidate after an interruption does not append it twice.
+  if (!archive.includes(batch)) atomicWrite(archivePath, `${archive}\nArchived by ${by}\n\n${batch}\n`)
+}
+
+function rotate(path: string, candidate: string, marker?: string): string {
+  if (Buffer.byteLength(candidate) <= ACTIVE_TARGET) return candidate
+  const original = sections(candidate)
+  const logsAt = withoutLogs(candidate).length
+  const logsEnd = candidate.indexOf('\n', logsAt)
+  const bodyAt = logsEnd === -1 ? candidate.length : logsEnd + 1
+  const logBody = candidate.slice(bodyAt)
+  let logPlan = trimLogRows(logBody, 20, marker)
+  // A small number of exceptionally long rows can still exceed the budget.
+  if (Buffer.byteLength(candidate.slice(0, bodyAt) + logPlan.kept) > ACTIVE_TARGET) {
+    logPlan = trimLogRows(logBody, 1, marker)
+  }
+  let after = candidate.slice(0, bodyAt) + logPlan.kept
+
+  // Only cut at a complete chat block boundary. Quoted text inside a pasted
+  // payload is not a pair; keep that payload together with its replies.
+  const chatStart = /^# Chat[ \t\r]*$/m.exec(after)
+  const chatEnd = withoutLogs(after).length
+  let removedChat = ''
+  if (chatStart !== null && Buffer.byteLength(after) > ACTIVE_TARGET) {
+    const start = chatStart.index + chatStart[0].length
+    const body = after.slice(start, chatEnd)
+    let inPaste = false
+    const starts: number[] = []
+    for (const match of body.matchAll(/^\[PASTED TEXT\][ \t\r]*$|^\[END PASTED TEXT\][ \t\r]*$|^\[AI_AGENT\] |^\[PASTED(?: from [^\]\n]+)?\][ \t\r]*$/gm)) {
+      if (match[0].startsWith('[END PASTED TEXT]')) { inPaste = false; continue }
+      if (inPaste) continue
+      if (match[0].startsWith('[PASTED TEXT]')) inPaste = true
+      // A pasted reply may depend on an earlier payload; never cut there.
+      if (!match[0].startsWith('[PASTED') || inPaste) starts.push(match.index!)
+    }
+    const excess = Buffer.byteLength(after) - ACTIVE_TARGET
+    // Retain the newest complete block, even if it's unusually large.
+    let cut = 0
+    let removedBytes = 0
+    for (const next of starts.slice(1)) {
+      removedBytes += Buffer.byteLength(body.slice(cut, next))
+      cut = next
+      if (removedBytes >= excess) break
+    }
+    if (cut > 0) {
+      removedChat = body.slice(0, cut)
+      after = after.slice(0, start) + '\n\n' + body.slice(cut) + after.slice(chatEnd)
+    }
+  }
+
+  if (Buffer.byteLength(after) >= MAX_BODY) {
+    fail('active note is too large even after archiving old chat and logs; shorten retained content')
+  }
+  const reduced = sections(after)
+  if (original.todo !== reduced.todo || original.objectives !== reduced.objectives ||
+      original.updates !== reduced.updates || original.important !== reduced.important ||
+      JSON.stringify(unpicked(original.logs)) !== JSON.stringify(unpicked(reduced.logs))) {
+    fail('automatic rotation would change retained note content')
+  }
+  if (logPlan.moved === 0 && removedChat === '') return candidate
+  const archivePath = `${path}.archive.md`
+  const removed = [
+    removedChat === '' ? '' : `# Chat\n${removedChat}`,
+    logPlan.moved === 0 ? '' : `# Logs\n${logPlan.removed}`,
+  ].filter(Boolean).join('\n')
+  const batch = `<!-- trim ${hash(candidate)} ${hash(removed)} -->\n${removed}`
+  appendArchive(archivePath, readArchive(archivePath), 'automatic', batch)
+  rotatedArchive = archivePath
+  return after
 }
 
 function trimLogs(path: string, input: Input): Result {
@@ -294,14 +386,7 @@ function trimLogs(path: string, input: Input): Result {
     fail('trim would change pending log acknowledgments')
   }
 
-  const archiveHeader = '# Archived logs\n'
-  const archiveFile = lstatSync(archivePath, { throwIfNoEntry: false })
-  if (archiveFile !== undefined && !archiveFile.isFile()) fail('log archive is not a regular file')
-  const archiveBytes = archiveFile === undefined ? undefined : readFileSync(archivePath)
-  const archive = archiveBytes?.toString('utf8') ?? archiveHeader
-  if (!archive.startsWith(archiveHeader) || (archiveBytes !== undefined && !Buffer.from(archive).equals(archiveBytes))) {
-    fail('existing sibling file is not a log archive')
-  }
+  const archive = readArchive(archivePath)
   if (input.dryRun === true) return result
 
   const snapshot = commit(path, 'before log trim')
@@ -310,7 +395,7 @@ function trimLogs(path: string, input: Input): Result {
 
   // Write the archive first. A retry after interruption recognizes the same complete batch.
   const batch = `<!-- trim ${revision} ${hash(plan.removed)} -->\n${plan.removed}`
-  if (!archive.includes(batch)) atomicWrite(archivePath, `${archive}\nArchived by ${input.by}\n\n${batch}\n`)
+  appendArchive(archivePath, archive, input.by, batch)
   if (!readFileSync(path).equals(bytes)) fail(changed)
   atomicWrite(path, after)
   const git = commit(path, 'archive logs', archivePath)
@@ -329,6 +414,7 @@ function execute(path: string, raw: string): Result {
   let input: Input
   try { input = JSON.parse(raw) as Input } catch { fail('request is not valid JSON') }
   validateInput(input)
+  if (input.kind !== 'replace' && Buffer.byteLength(raw) > MAX_BODY + 16 * 1024) fail('request is too large')
   const canonical = JSON.stringify({ ...input, eventId: undefined })
   const requestHash = hash(canonical)
   const prior = readReceipt(input.eventId, requestHash, path)
@@ -356,6 +442,7 @@ function execute(path: string, raw: string): Result {
 
   if (input.kind === 'replace') {
     if (typeof input.text !== 'string') fail('replace needs text')
+    if (!existsSync(path) && Buffer.byteLength(input.text) > MAX_BODY) fail('request text is invalid or too large')
     if (existsSync(path)) {
       if (typeof input.expectedRevision !== 'string') fail('replace needs the revision that was read')
       if (revisionOf(before) !== input.expectedRevision) fail('note changed after it was read; retry without overwriting the newer change')
@@ -407,7 +494,7 @@ function execute(path: string, raw: string): Result {
       ...carriedGoals(before, previous).map(goal => logRow({ at: input.at, actor: input.actor, action: 'objective', note: `copied from ${input.source}: ${withoutIds(goal)}` })),
       ...afterItems.filter(item => !had.has(keyOf(item.text))).map(item => logRow({ at: input.at, actor: input.actor, action: 'added', item, to: item.status, note: `copied from ${input.source}` })),
     ]
-    const worklistWarning = writeNote(path, before, addLogs(carried, rows))
+    const worklistWarning = writeNote(path, before, addLogs(carried, rows), marker)
     const git = commit(path, 'continue')
     const warnings = [git.warning, worklistWarning].filter((value): value is string => value !== undefined)
     const result: Result = { ok: true, saved: true, committed: git.committed, notified: true, replayed: false, message: `Attached ${input.source}; original unchanged`, warnings }
@@ -422,9 +509,9 @@ function execute(path: string, raw: string): Result {
       return { ok: true, saved: false, committed: false, notified: true, replayed: false, message: 'Queue formatted', warnings: [], prompt: queuedBlocks(pairs, false).join('\n\n') }
     }
     const marked = addLogs(addQueued(before, pairs), [logRow({ at: input.at, actor: input.actor, action: 'reply', note: `transport=${input.transport} ${marker}` })])
-    atomicWrite(path, marked)
+    const worklistWarning = writeNote(path, before, marked, marker)
     const git = commit(path, 'reply')
-    const result: Result = { ok: true, saved: true, committed: git.committed, notified: true, replayed: false, message: 'Queued replies recorded', warnings: git.warning ? [git.warning] : [] }
+    const result: Result = { ok: true, saved: true, committed: git.committed, notified: true, replayed: false, message: 'Queued replies recorded', warnings: [git.warning, worklistWarning].filter((value): value is string => value !== undefined) }
     writeReceipt(input.eventId, requestHash, path, result)
     return result
   }
@@ -446,16 +533,17 @@ function execute(path: string, raw: string): Result {
     at: input.at,
   }
   const applied = applyMutation(before, request)
-  const worklistWarning = applied.saved ? writeNote(path, before, applied.markdown) : undefined
+  const shouldSave = applied.saved || Buffer.byteLength(before) > ACTIVE_TARGET
+  const worklistWarning = shouldSave ? writeNote(path, before, applied.markdown, marker) : undefined
   const warnings: string[] = []
   if (worklistWarning) warnings.push(worklistWarning)
-  const git = applied.saved ? commit(path, applied.subject) : { committed: true }
+  const git = shouldSave ? commit(path, applied.subject) : { committed: true }
   if (git.warning) warnings.push(git.warning)
   const notification = notify(path, applied.changes.map(change => changeLine(change, request.actor)))
   if (notification.warning) warnings.push(notification.warning)
   const result: Result = {
     ok: true,
-    saved: applied.saved,
+    saved: shouldSave,
     committed: git.committed,
     notified: notification.notified,
     replayed: false,
@@ -474,7 +562,7 @@ const fileAt = args.indexOf('--file')
 if (fileAt < 0 || args[fileAt + 1] === undefined) fail('--file is required')
 const rawFile = args[fileAt + 1]!
 const raw = readFileSync(0, 'utf8')
-if (Buffer.byteLength(raw) > MAX_BODY + 16 * 1024) fail('request is too large')
+if (Buffer.byteLength(raw) > MAX_REPLACE + 16 * 1024) fail('request is too large')
 
 mkdirSync(notesDir(), { recursive: true, mode: 0o700 })
 mkdirSync(stateDir(), { recursive: true, mode: 0o700 })

@@ -476,6 +476,12 @@ history of actions or who changed a status. Only content in the objectives and u
 gets bring along its rows from the old `~/.notes-keeping/todo-changes.log`, which is no longer written and is left as
 it was. The `l` view shows the newest 200 rows.
 
+Automatic rotation runs under the mutation lock before saving a note above 192 KiB. It moves older eligible
+log rows and oldest chat blocks to the same sibling archive, keeping recent chat, pending log acknowledgments,
+objectives, updates, important notes and all todos in the live note. The archive is written before the live note
+is atomically replaced, so an interrupted save cannot lose archived content. A write that cannot fit below
+256 KiB without removing retained content is refused with an explicit error rather than silently dropping it.
+
 To shrink a live note, preview a trim with
 `notes-keeping-bridge trim "$note" --keep-logs 200 --by operator --dry-run`.
 The JSON reports the row count, time range, archive path, and live size before and after in bytes.
