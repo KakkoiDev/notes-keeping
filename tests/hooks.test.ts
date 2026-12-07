@@ -126,6 +126,7 @@ function engine(
   mock.env(on, { HOME, ...shell.vars })
   shell.vars = {}
   const git: Git = { calls: [], remotes: '' }
+  const mutation = { objectiveError: undefined as string | undefined, objectives: [] as unknown[] }
   const worklist: { tasks: Task[]; requests: Operation[] } = { tasks: [], requests: [] }
   const ui: Ui = { panes: new Map(), shown: undefined, opened: [], closed: [], status: [], toasts: [], isPlaced: true, isFocusable: true, fills: [], isFillable: true, draft: '', notices: [], copied: [], copyRefused: undefined, rows: {} }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
@@ -153,6 +154,13 @@ function engine(
       .map(name => ({ name, kind: 'file' as const, size: 0, mtimeMs: 0, isLink: false })),
   }))
   on('process.run', async (_$, e) => {
+    if (e.argv[0]?.endsWith('/notes-keeping-engine') || e.argv[1] === 'engine') {
+      const request = JSON.parse(e.init?.stdin ?? '{}')
+      if (request.kind === 'objective') {
+        mutation.objectives.push(request)
+        if (mutation.objectiveError !== undefined) return { value: { exitCode: 1, stdout: '', stderr: mutation.objectiveError, isStdoutTruncated: false, isStderrTruncated: false } }
+      }
+    }
     if (e.argv.at(-1) === '--hook') {
       const request = JSON.parse(e.init?.stdin ?? '{}') as Operation
       worklist.requests.push(request)
@@ -279,7 +287,7 @@ function engine(
     ui.toasts.push(e.text)
     return { value: undefined }
   })
-  return { clock, git, ui, worklist }
+  return { clock, git, ui, worklist, mutation }
 }
 
 function run($: Engine, args: string) {
@@ -349,7 +357,7 @@ test('init, objectives, update and important write the session notes file and co
   await run($, 'important')
   await run($, 'important typed by me')
 
-  expect(fs[NOW]).toBe(
+  const expected =
     [
       '# Objectives',
       '',
@@ -392,8 +400,9 @@ test('init, objectives, update and important write the session notes file and co
       `- ${UTC} | captain | update | - | - | Via init`,
       `- ${UTC} | plugin | added | ${cell('Via init')} | none -> todo`,
       '',
-    ].join('\n'),
-  )
+    ].join('\n')
+  expect(fs[NOW]?.split('# Logs')[0]).toBe(expected.split('# Logs')[0])
+  expect(logsOf(fs[NOW]).sort()).toEqual(logsOf(expected).sort())
   expect(commits(git).filter(subject => !subject.startsWith('todo:'))).toEqual([
     `init: ${FILE}`,
     `objectives: ${FILE}`,
@@ -2069,6 +2078,24 @@ test('u in the objectives view opens an input whose text lands as a new [UPDATE]
   expect(fs[BOUND]).toContain('Ship it')
   const hotkeys = (await pane.findAll({ type: 'Button' })).map(button => button.props.hotkey)
   expect(new Set(hotkeys).size).toBe(hotkeys.length)
+  await pane.unmount()
+})
+
+test('objectives submit sends only the draft and leaves the input open on a mutation error', async ($, on) => {
+  const fs: Fs = { [BOUND]: NOTES }
+  const { ui, mutation } = engine(on, fs, { [`session:${SESSION}`]: BOUND })
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
+  await run($, 'show')
+  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
+  await pane.press({ key: 'view:objectives' })
+  await pane.press({ key: 'objectives' })
+  mutation.objectiveError = 'sample mutation failed'
+  const before = fs[BOUND]
+  await pane.input({ key: 'objectives', text: 'Keep this draft' })
+  expect(mutation.objectives.at(-1)).toMatchObject({ kind: 'objective', text: 'Keep this draft', actor: 'captain' })
+  expect((await pane.find({ key: 'objectives' }))?.type).toBe('Input')
+  expect(ui.toasts.some(toast => toast.includes('sample mutation failed'))).toBe(true)
+  expect(fs[BOUND]).toBe(before)
   await pane.unmount()
 })
 

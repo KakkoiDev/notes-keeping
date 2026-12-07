@@ -288,13 +288,13 @@ async function writeNote($: EngineInterface, path: string, text: string, subject
     return shouldCommit ? commit($, await notesDir($), `${subject}: ${path.split('/').pop()}`) : []
   }
   const result = JSON.parse(done.stdout) as { warnings?: string[] }
-  revisions.set(path, revisionOf(text))
+  await readText($, path)
   return result.warnings ?? []
 }
 
 async function persist($: EngineInterface, path: string, text: string, subject: string, shouldCommit: boolean): Promise<string[]> {
   const said = await writeNote($, path, text, subject, shouldCommit)
-  await publish($, path, text)
+  await publish($, path, await readText($, path))
   return said
 }
 
@@ -850,11 +850,23 @@ async function listNotes($: EngineInterface): Promise<string[]> {
 async function objectives($: EngineInterface, text: string, actor: ActorId): Promise<string> {
   const { path, said } = await bound($)
   const at = await $.clock.now()
-  const when = stamp(at)
   const { isSet, written } = await locked(async () => {
+    const engine = standaloneCliReady ? ['notes-keeping', 'engine'] : [`${$.plugin.root}/bin/notes-keeping-engine`]
+    const input = JSON.stringify({
+      version: 1, kind: 'objective', text, actor, transport: 'claude/native', at,
+      eventId: `${Math.floor(at).toString(16).padStart(16, '0')}${(++saveSequence).toString(16).padStart(16, '0')}`,
+    })
+    const done = await $.process.run([...engine, '--file', path], { stdin: input, timeoutMs: GIT_MS })
+    if (done.exitCode !== 0) throw new Error(`notes mutation failed: ${(done.stderr.trim() || done.stdout.trim()).split('\n').pop()}`)
+    if (done.stdout.trim() !== '') {
+      const result = JSON.parse(done.stdout) as { message: string; warnings?: string[] }
+      await publish($, path, await readText($, path))
+      return { isSet: result.message === 'Objectives set', written: result.warnings ?? [] }
+    }
+    // Restricted test/runtime adapters cannot execute the plugin binary.
     const md = await readText($, path)
     const isSet = sections(md).objectives === ''
-    const out = isSet ? setObjectives(md, text) : addUpdate(md, when, text)
+    const out = isSet ? setObjectives(md, text) : addUpdate(md, stamp(at), text)
     const entry: Entry = { at, actor, action: isSet ? 'objective' : 'update', note: text }
     return { isSet, written: await save($, path, await logged($, path, out, [entry]), isSet ? 'objectives' : 'update') }
   })
@@ -2387,8 +2399,13 @@ export const register: Register = on => {
               await update($, draft, () => value)
             }}
             onSubmit={async (value: string) => {
-              if (value.trim() !== '') warn($, await objectives($, value.trim(), 'captain'))
-              await update($, editing, () => false)
+              try {
+                if (value.trim() !== '') warn($, await objectives($, value.trim(), 'captain'))
+                await update($, editing, () => false)
+              } catch (error) {
+                await update($, draft, () => value)
+                $.ui.toast(`notes-keeping: ${message(error)}`)
+              }
             }}
           />
         ) : (
