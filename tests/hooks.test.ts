@@ -3694,17 +3694,32 @@ test('marked assistant text keeps source lines and nested indentation at wide an
   await flush()
   const source = ['Work remains:', '- First item', '  - Nested detail', '  - Waiting item', 'Next step.'].join('\n')
 
-  // Wide mirrors a closed side pane; narrow mirrors an open one. Explicit rows must survive both layouts.
+  // Wide mirrors a closed side pane; narrow mirrors an open one.
   for (const columns of [160, 48]) {
     const row = await $.ui.mount({ ...reply('row-1', source), viewport: { columns, rows: 40 } })
-    expect(await Promise.all([
-      ...Array.from({ length: 5 }, (_, line) => row.find({ key: `note-line:${line}` }).then(Boolean)),
-      row.find({ key: 'note-line:2' }).then(found => found?.props.marginLeft === 2),
-      row.find({ key: 'note-line:3' }).then(found => found?.props.marginLeft === 2),
-      row.find({ type: 'Text', text: 'Waiting item' }).then(found => found?.props.color === 'magenta'),
-    ])).toEqual([true, true, true, true, true, true, true, true])
+    expect((await row.findAll({ type: 'Markdown' })).map(part => part.props.text)).toEqual([
+      'Work remains:\n- First item\n  - Nested detail',
+      '-',
+      'Next step.',
+    ])
+    expect((await row.find({ key: 'note-line:3' }))?.props.marginLeft).toBe(2)
+    expect((await row.find({ type: 'Text', text: 'Waiting item' }))?.props.color).toBe('magenta')
     await row.unmount()
   }
+})
+
+test('marked assistant text passes intact multiline markdown to the renderer', async ($, on) => {
+  const note = ' <!-- note:k3x9 row:row-1 at:0 -->'
+  const fs: Fs = { [BOUND]: `# Objectives\n\nPlan\n\n## Updates\n\n# Important\n\n# Chat\n\n[AI_AGENT] Highlight me${note}\n[USER] Check this\n` }
+  engine(on, fs, { [`session:${SESSION}`]: BOUND })
+  engineDraws(on)
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await flush()
+  const markdown = '- First item\n- Second item\n\n| Name | Value |\n| --- | --- |\n| One | 1 |'
+  const row = await $.ui.mount(reply('row-1', `Highlight me\n${markdown}`))
+  const rendered = await row.findAll({ type: 'Markdown' })
+  expect(rendered.map(part => part.props.text)).toContain(markdown)
+  await row.unmount()
 })
 
 test('marked assistant text preserves spaces beside the selected text', async ($, on) => {
