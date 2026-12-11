@@ -84,8 +84,7 @@ const NEAR = 2
 
 type DrawnPart = { text: string; note?: string; index: number }
 
-// Flex wrapping lays separate Markdown and marker components out as one continuous row, so source newlines disappear.
-// Split them first: each source line gets its own row, and leading spaces stay literal instead of being parsed away.
+// Split at source newlines so lines holding note buttons keep their own rows and indentation.
 function markedLines(parts: readonly { text: string; note?: string }[]): DrawnPart[][] {
   const lines: DrawnPart[][] = [[]]
   for (const [index, part] of parts.entries()) {
@@ -95,6 +94,22 @@ function markedLines(parts: readonly { text: string; note?: string }[]): DrawnPa
     }
   }
   return lines
+}
+
+// Keep untouched lines together so Markdown receives their newlines and can parse blocks such as tables.
+function markedRuns(parts: readonly { text: string; note?: string }[]): ({ start: number; text: string } | { start: number; line: DrawnPart[] })[] {
+  const runs: ({ start: number; text: string } | { start: number; line: DrawnPart[] })[] = []
+  for (const [start, line] of markedLines(parts).entries()) {
+    if (line.some(part => part.note !== undefined)) {
+      runs.push({ start, line })
+      continue
+    }
+    const text = line.map(part => part.text).join('')
+    const last = runs.at(-1)
+    if (last !== undefined && 'text' in last) last.text += `\n${text}`
+    else runs.push({ start, text })
+  }
+  return runs
 }
 
 const LAYA_PYTHON = '.laya-venv/bin/python'
@@ -288,13 +303,13 @@ async function writeNote($: EngineInterface, path: string, text: string, subject
     return shouldCommit ? commit($, await notesDir($), `${subject}: ${path.split('/').pop()}`) : []
   }
   const result = JSON.parse(done.stdout) as { warnings?: string[] }
-  revisions.set(path, revisionOf(text))
+  await readText($, path)
   return result.warnings ?? []
 }
 
 async function persist($: EngineInterface, path: string, text: string, subject: string, shouldCommit: boolean): Promise<string[]> {
   const said = await writeNote($, path, text, subject, shouldCommit)
-  await publish($, path, text)
+  await publish($, path, await readText($, path))
   return said
 }
 
@@ -850,11 +865,23 @@ async function listNotes($: EngineInterface): Promise<string[]> {
 async function objectives($: EngineInterface, text: string, actor: ActorId): Promise<string> {
   const { path, said } = await bound($)
   const at = await $.clock.now()
-  const when = stamp(at)
   const { isSet, written } = await locked(async () => {
+    const engine = standaloneCliReady ? ['notes-keeping', 'engine'] : [`${$.plugin.root}/bin/notes-keeping-engine`]
+    const input = JSON.stringify({
+      version: 1, kind: 'objective', text, actor, transport: 'claude/native', at,
+      eventId: `${Math.floor(at).toString(16).padStart(16, '0')}${(++saveSequence).toString(16).padStart(16, '0')}`,
+    })
+    const done = await $.process.run([...engine, '--file', path], { stdin: input, timeoutMs: GIT_MS })
+    if (done.exitCode !== 0) throw new Error(`notes mutation failed: ${(done.stderr.trim() || done.stdout.trim()).split('\n').pop()}`)
+    if (done.stdout.trim() !== '') {
+      const result = JSON.parse(done.stdout) as { message: string; warnings?: string[] }
+      await publish($, path, await readText($, path))
+      return { isSet: result.message === 'Objectives set', written: result.warnings ?? [] }
+    }
+    // Restricted test/runtime adapters cannot execute the plugin binary.
     const md = await readText($, path)
     const isSet = sections(md).objectives === ''
-    const out = isSet ? setObjectives(md, text) : addUpdate(md, when, text)
+    const out = isSet ? setObjectives(md, text) : addUpdate(md, stamp(at), text)
     const entry: Entry = { at, actor, action: isSet ? 'objective' : 'update', note: text }
     return { isSet, written: await save($, path, await logged($, path, out, [entry]), isSet ? 'objectives' : 'update') }
   })
@@ -1769,7 +1796,10 @@ export const register: Register = on => {
       <Box flexDirection="row">
         <Text color="text">{e.props.isFirstOfReply ? BULLET : '  '}</Text>
         <Box flexGrow={1} flexDirection="column">
-          {markedLines(parts).map((line, lineIndex) => {
+          {markedRuns(parts).map(run => {
+            if ('text' in run) return <Markdown key={`note-text:${run.start}`} text={run.text} />
+            const lineIndex = run.start
+            const line = run.line
             const indent = /^ */.exec(line.map(part => part.text).join(''))?.[0] ?? ''
             const [first, ...rest] = line
             const drawn = indent === '' || first === undefined || first.note !== undefined ? line : [{ ...first, text: first.text.slice(indent.length) }, ...rest]
@@ -2388,8 +2418,13 @@ export const register: Register = on => {
               await update($, draft, () => value)
             }}
             onSubmit={async (value: string) => {
-              if (value.trim() !== '') warn($, await objectives($, value.trim(), 'captain'))
-              await update($, editing, () => false)
+              try {
+                if (value.trim() !== '') warn($, await objectives($, value.trim(), 'captain'))
+                await update($, editing, () => false)
+              } catch (error) {
+                await update($, draft, () => value)
+                $.ui.toast(`notes-keeping: ${message(error)}`)
+              }
             }}
           />
         ) : (

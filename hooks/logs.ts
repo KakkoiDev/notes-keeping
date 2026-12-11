@@ -77,7 +77,7 @@ export const PICKUP_MS = 5 * 60_000
 const REQUEST = /^(nk-[0-9a-f]{16}) (.*)$/
 
 // Work on the original lines so CRLF, blank lines, and hand-written content survive the trim.
-export function trimLogRows(body: string, keep: number) {
+export function trimLogRows(body: string, keep: number, preserve?: string) {
   const lines = body.match(/[^\n]*\n|[^\n]+$/g) ?? []
   const rows: { index: number; at: number; action: string; request?: string }[] = []
   for (const [index, line] of lines.entries()) {
@@ -94,6 +94,10 @@ export function trimLogRows(body: string, keep: number) {
 
   const oldest = rows.slice().sort((a, b) => a.at - b.at || a.index - b.index)
   const selected = new Set(oldest.slice(0, Math.max(0, rows.length - keep)).map(row => row.index))
+  // Retain the current mutation marker for interrupted-acknowledgment recovery.
+  if (preserve !== undefined) for (const row of rows) {
+    if (lines[row.index]!.includes(preserve)) selected.delete(row.index)
+  }
   const picked = new Set(rows.filter(row => row.action === 'picked-up').map(row => row.request))
   const keepRequests = new Set(rows.filter(row => row.request !== undefined && (
     !selected.has(row.index) || !picked.has(row.request)

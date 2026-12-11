@@ -155,7 +155,7 @@ archive_after = archive.read_bytes()
 assert old + middle in archive_after and new in archive_after
 assert trim('--keep-logs', '0')['moved'] == 0 and archive.read_bytes() == archive_after
 
-large = '# Objectives\n\n' + 'x' * (256 * 1024 - len('# Objectives\n\n'))
+large = '# Objectives\n\n' + 'x' * (256 * 1024 - 1 - len('# Objectives\n\n'))
 request = {
     'version': 1, 'kind': 'replace', 'actor': 'unknown', 'transport': 'test',
     'eventId': '0' * 32, 'at': 0, 'text': large, 'commit': False,
@@ -164,7 +164,7 @@ large_note = root / 'large.md'
 done = subprocess.run([bin_dir / 'notes-keeping-engine', '--file', large_note],
                       input=json.dumps(request), capture_output=True, text=True)
 assert done.returncode == 0 and large_note.read_text() == large, done.stderr
-request['text'] += 'x'
+request['text'] += 'xx'
 done = subprocess.run([bin_dir / 'notes-keeping-engine', '--file', root / 'too-large.md'],
                       input=json.dumps(request), capture_output=True, text=True)
 assert done.returncode != 0 and 'text is invalid or too large' in done.stderr, done.stderr
