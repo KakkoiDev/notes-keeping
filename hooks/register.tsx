@@ -84,8 +84,7 @@ const NEAR = 2
 
 type DrawnPart = { text: string; note?: string; index: number }
 
-// Flex wrapping lays separate Markdown and marker components out as one continuous row, so source newlines disappear.
-// Split them first: each source line gets its own row, and leading spaces stay literal instead of being parsed away.
+// Split at source newlines so lines holding note buttons keep their own rows and indentation.
 function markedLines(parts: readonly { text: string; note?: string }[]): DrawnPart[][] {
   const lines: DrawnPart[][] = [[]]
   for (const [index, part] of parts.entries()) {
@@ -95,6 +94,22 @@ function markedLines(parts: readonly { text: string; note?: string }[]): DrawnPa
     }
   }
   return lines
+}
+
+// Keep untouched lines together so Markdown receives their newlines and can parse blocks such as tables.
+function markedRuns(parts: readonly { text: string; note?: string }[]): ({ start: number; text: string } | { start: number; line: DrawnPart[] })[] {
+  const runs: ({ start: number; text: string } | { start: number; line: DrawnPart[] })[] = []
+  for (const [start, line] of markedLines(parts).entries()) {
+    if (line.some(part => part.note !== undefined)) {
+      runs.push({ start, line })
+      continue
+    }
+    const text = line.map(part => part.text).join('')
+    const last = runs.at(-1)
+    if (last !== undefined && 'text' in last) last.text += `\n${text}`
+    else runs.push({ start, text })
+  }
+  return runs
 }
 
 const LAYA_PYTHON = '.laya-venv/bin/python'
@@ -1780,7 +1795,10 @@ export const register: Register = on => {
       <Box flexDirection="row">
         <Text color="text">{e.props.isFirstOfReply ? BULLET : '  '}</Text>
         <Box flexGrow={1} flexDirection="column">
-          {markedLines(parts).map((line, lineIndex) => {
+          {markedRuns(parts).map(run => {
+            if ('text' in run) return <Markdown key={`note-text:${run.start}`} text={run.text} />
+            const lineIndex = run.start
+            const line = run.line
             const indent = /^ */.exec(line.map(part => part.text).join(''))?.[0] ?? ''
             const [first, ...rest] = line
             const drawn = indent === '' || first === undefined || first.note !== undefined ? line : [{ ...first, text: first.text.slice(indent.length) }, ...rest]
