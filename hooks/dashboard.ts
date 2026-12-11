@@ -29,7 +29,7 @@ const page = `<!doctype html>
     <div class="workspace">
       <section class="list" aria-label="Tasks">
         <div class="columns" aria-hidden="true">
-          <span>Task</span><span>Destination</span><span>Date</span>
+          <span>Task</span><span class="destination-heading">Destination</span><span>Date</span><span>Notion</span>
         </div>
         <ul id="tasks" data-markers='${markers}'></ul>
       </section>

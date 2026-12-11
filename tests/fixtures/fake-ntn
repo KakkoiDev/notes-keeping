@@ -1,0 +1,64 @@
+#!/usr/bin/env bun
+// Stands in for `ntn api PATH -X METHOD` with a JSON body on stdin. State lives in FAKE_NTN_STATE; each call is logged.
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs'
+
+type Page = { id: string; url: string; properties: Record<string, any> }
+type State = { me: object; pages: Page[]; down?: boolean; crashAfterCreate?: boolean }
+
+const file = process.env.FAKE_NTN_STATE!
+const state: State = JSON.parse(readFileSync(file, 'utf8'))
+const [command, path, flag, method = 'GET'] = process.argv.slice(2)
+if (command !== 'api' || path === undefined || (flag !== undefined && flag !== '-X')) {
+  console.error(`fake-ntn: unsupported arguments ${process.argv.slice(2).join(' ')}`)
+  process.exit(2)
+}
+const input = method === 'GET' ? '' : readFileSync(0, 'utf8')
+const body = input === '' ? null : JSON.parse(input)
+appendFileSync(`${file}.log`, `${JSON.stringify({ method, path, body })}\n`)
+
+function save() { writeFileSync(file, JSON.stringify(state)) }
+function fail(status: number, message: string): never {
+  console.error(`HTTP ${status}: ${message}`)
+  process.exit(1)
+}
+function text(items: any[]) { return items.map(item => ({ plain_text: item.text.content, text: item.text })) }
+function normalize(properties: Record<string, any>) {
+  return Object.fromEntries(Object.entries(properties).map(([name, value]) => [name,
+    value.title !== undefined ? { title: text(value.title) }
+      : value.rich_text !== undefined ? { rich_text: text(value.rich_text) }
+        : value]))
+}
+
+if (state.down) fail(503, 'service unavailable')
+let match
+if (method === 'GET' && path === 'v1/users/me') {
+  console.log(JSON.stringify(state.me))
+} else if (method === 'POST' && path === 'v1/pages') {
+  const id = `page-${state.pages.length + 1}`
+  state.pages.push({ id, url: `https://notion.invalid/${id}`, parent: body.parent, properties: normalize(body.properties) } as Page)
+  const crash = state.crashAfterCreate === true
+  state.crashAfterCreate = false
+  save()
+  if (crash) fail(502, 'connection reset after create')
+  console.log(JSON.stringify(state.pages.at(-1)))
+} else if ((match = /^v1\/pages\/([\w-]+)$/.exec(path)) !== null && (method === 'GET' || method === 'PATCH')) {
+  const page = state.pages.find(item => item.id === match![1])
+  if (page === undefined) fail(404, 'object_not_found')
+  if (method === 'PATCH') {
+    Object.assign(page.properties, normalize(body.properties))
+    save()
+  }
+  console.log(JSON.stringify(page))
+} else if (method === 'POST' && (match = /^v1\/data_sources\/([\w-]+)\/query$/.exec(path)) !== null) {
+  const filter = body?.filter
+  const results = state.pages.filter(page => {
+    if (filter === undefined) return true
+    const value = page.properties[filter.property]
+    if (filter.rich_text !== undefined) return (value?.rich_text ?? []).map((item: any) => item.plain_text).join('') === filter.rich_text.equals
+    if (filter.people !== undefined) return (value?.people ?? []).some((person: any) => person.id === filter.people.contains)
+    fail(400, 'unsupported filter')
+  })
+  console.log(JSON.stringify({ object: 'list', results, has_more: false, next_cursor: null }))
+} else {
+  fail(400, `unsupported request ${method} ${path}`)
+}

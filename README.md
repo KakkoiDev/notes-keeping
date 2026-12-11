@@ -231,7 +231,7 @@ notes-keeping dashboard
 
 The CLI prints JSON with the stable task ID. Open the dashboard URL printed by the command (port 4370 by default).
 Choose **New task** or select a task row to edit the title, destination, status and date. Reload to pick up edits
-from another surface. `team` is a local destination label in this release.
+from another surface. Without Notion sync, `team` is only a local destination label.
 
 In Claude Code, use `/notes-keeping tasks list`,
 `/notes-keeping tasks create {"title":"Review the draft"}`, or
@@ -249,6 +249,54 @@ Each task change adds a journal entry in the same transaction as the task update
 When starting the dashboard or CLI outside the checkout that configures the Firstmate bridge, set
 `NOTES_KEEPING_BRIDGE` to the same bridge executable used by the session. The worklist reads Firstmate status
 by task ID so a shared title edit keeps the link and a recorded done outcome can close the task.
+
+### Notion sync for team tasks
+
+Team tasks can be published to one Notion data source through the official Notion CLI, `ntn`. Sign in with
+`ntn login` (or set `NOTION_API_TOKEN`), then write `.worklist/notion.json` under the notes directory. It holds real
+identifiers, so it stays on your machine:
+
+```json
+{
+  "dataSource": "<data source ID>",
+  "identity": { "user": "<your Notion user ID>", "workspace": "<workspace ID, optional>" },
+  "properties": { "title": "Name", "status": "Status", "date": "Due", "assignee": "Assignee", "localId": "Local ID" },
+  "statuses": { "todo": "Not started", "in-progress": "In progress", "done": "Done" }
+}
+```
+
+`properties` names the data source's title, status, date, people and text properties. `statuses` maps each local
+status you use to a Notion status option; a task in an unmapped status needs attention instead of being sent.
+
+```sh
+notes-keeping tasks sync              # one pass: check identity, import, then send queued changes
+notes-keeping tasks sync --watch 60   # keep syncing every 60 seconds
+notes-keeping tasks resolve ID --keep local|remote
+```
+
+- Local edits apply at once. A shared edit to a team task (title, status, date) is queued in the same transaction,
+  so the queue survives a crash or restart. Private tasks, pause reasons and session notes are never sent.
+- Each pass first reads `v1/users/me` and stops before any other request when the user or workspace differs from
+  `identity`. `--watch` exits on a mismatch.
+- A new page carries the task ID in the `localId` property. A retry looks the ID up before creating, so a create
+  interrupted after Notion stored it links that page instead of making a second one. Every write is read back.
+- Notion changes to linked pages, and pages assigned to `identity.user`, are imported: status, due date and
+  assignee. Each is merged against the last state both sides confirmed. A field changed on both sides marks the task
+  **Needs attention** and changes neither side until `tasks resolve` keeps one of them.
+- The CLI JSON, the Claude Code rows and the dashboard's Notion column show each team task as Pending, Synced (with
+  the page link) or Needs attention.
+
+### Previous working day recap
+
+```sh
+notes-keeping tasks recap                     # tasks completed on the previous working day
+notes-keeping tasks recap --today 2027-03-01
+```
+
+The recap reads the journal: tasks moved to done on the previous working date, in local time, and not reopened
+since. `.worklist/calendar.json` sets the work calendar, for example
+`{ "workdays": [1, 2, 3, 4, 5], "holidays": ["2027-01-01"] }` (0 is Sunday). Without it, Monday to Friday are
+working days.
 
 ### Session notes
 
