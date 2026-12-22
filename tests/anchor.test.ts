@@ -23,8 +23,10 @@ describe('locate: the selected text, as the terminal copies it, found in the mar
     expect(source.slice(span?.start, span?.end)).toBe('see [the docs](https://x.y) now\n> quoted\n  line')
   })
 
-  test('text inside a fenced code block is not found: a link cannot be drawn there', () => {
-    expect(locate('```ts\nconst a = 1\n```', 'const a = 1')).toEqual([])
+  test('a selection running through a fenced code block is found; only the text outside the block is marked', () => {
+    const source = 'run this:\n```sh\nmake all\n```\nand wait'
+    expect(locate(source, 'this:\nmake all\nand')).toHaveLength(1)
+    expect(marked(source, [{ id: 'n1', at: 0, agent: 'this:\nmake all\nand' }])).toBe(`run [this:](${h})\n\`\`\`sh\nmake all\n\`\`\`\n[and](${h}) wait`)
   })
 
   test('a selection of markup or whitespace alone finds nothing', () => {
@@ -37,9 +39,9 @@ describe('marked: each noted span drawn as a link to its note', () => {
     expect(marked('The quick brown fox jumps.', [{ id: 'n1', at: 0, agent: 'brown fox' }])).toBe(`The quick [brown fox](${h}) jumps.`)
   })
 
-  test('at picks the occurrence; one that is not there marks nothing', () => {
+  test('at picks the occurrence; past the last one, the last is marked', () => {
     expect(marked('a cat and a cat', [{ id: 'n1', at: 1, agent: 'cat' }])).toBe(`a cat and a [cat](${h})`)
-    expect(marked('a cat and a cat', [{ id: 'n1', at: 2, agent: 'cat' }])).toBe('a cat and a cat')
+    expect(marked('a cat and a cat', [{ id: 'n1', at: 2, agent: 'cat' }])).toBe(`a cat and a [cat](${h})`)
     expect(marked('a cat', [{ id: 'n1', at: 0, agent: 'dog' }])).toBe('a cat')
   })
 
@@ -57,13 +59,13 @@ describe('marked: each noted span drawn as a link to its note', () => {
     expect(marked('see [the docs](https://x.y) now', [{ id: 'n1', at: 0, agent: 'docs now' }])).toBe(`see [the docs now](${h})`)
   })
 
-  test('two notes on one block each get their own link; an overlapping second one is dropped', () => {
+  test('two notes on one block each get their own link; an overlapping second one marks only what is left', () => {
     const notes = [
       { id: 'n1', at: 0, agent: 'quick' },
       { id: 'n2', at: 0, agent: 'fox' },
     ]
     expect(marked('The quick brown fox.', notes)).toBe(`The [quick](${h}) brown [fox](${g}).`)
-    expect(marked('The quick brown fox.', [notes[0]!, { id: 'n2', at: 0, agent: 'quick brown' }])).toBe(`The [quick](${h}) brown fox.`)
+    expect(marked('The quick brown fox.', [notes[0]!, { id: 'n2', at: 0, agent: 'quick brown' }])).toBe(`The [quick](${h}) [brown](${g}) fox.`)
   })
 
   test('the href names the note and reads back; any other href names none', () => {

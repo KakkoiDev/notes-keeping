@@ -2,7 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
 import type { ChatNote, Fleet, FleetRow, Notes, Opened, Pair, Select, SubLine, Todo, View, WorkShown } from '../types'
-import { markedParts } from './anchor'
+import { inline, markedParts } from './anchor'
+import type { MarkedPart } from './anchor'
 import type { ActorId } from './actors'
 import { actorLabel } from './actors'
 import type { Entry } from './logs'
@@ -82,10 +83,10 @@ const BULLET = '⏺ '
 const HEAD_CHARS = 200
 const NEAR = 2
 
-type DrawnPart = { text: string; note?: string; index: number }
+type DrawnPart = MarkedPart & { index: number }
 
 // Split at source newlines so lines holding note buttons keep their own rows and indentation.
-function markedLines(parts: readonly { text: string; note?: string }[]): DrawnPart[][] {
+function markedLines(parts: readonly MarkedPart[]): DrawnPart[][] {
   const lines: DrawnPart[][] = [[]]
   for (const [index, part] of parts.entries()) {
     for (const [at, text] of part.text.split('\n').entries()) {
@@ -97,7 +98,7 @@ function markedLines(parts: readonly { text: string; note?: string }[]): DrawnPa
 }
 
 // Keep untouched lines together so Markdown receives their newlines and can parse blocks such as tables.
-function markedRuns(parts: readonly { text: string; note?: string }[]): ({ start: number; text: string } | { start: number; line: DrawnPart[] })[] {
+function markedRuns(parts: readonly MarkedPart[]): ({ start: number; text: string } | { start: number; line: DrawnPart[] })[] {
   const runs: ({ start: number; text: string } | { start: number; line: DrawnPart[] })[] = []
   for (const [start, line] of markedLines(parts).entries()) {
     if (line.some(part => part.note !== undefined)) {
@@ -1796,33 +1797,40 @@ export const register: Register = on => {
       <Box flexDirection="row">
         <Text color="text">{e.props.isFirstOfReply ? BULLET : '  '}</Text>
         <Box flexGrow={1} flexDirection="column">
-          {markedRuns(parts).map(run => {
-            if ('text' in run) return <Markdown key={`note-text:${run.start}`} text={run.text} />
-            const lineIndex = run.start
-            const line = run.line
-            const indent = /^ */.exec(line.map(part => part.text).join(''))?.[0] ?? ''
-            const [first, ...rest] = line
-            const drawn = indent === '' || first === undefined || first.note !== undefined ? line : [{ ...first, text: first.text.slice(indent.length) }, ...rest]
+          {markedRuns(parts).map((run, at, runs) => {
+            if ('text' in run) {
+              // Markdown drops the blank lines around its text: each side that had some gets one back, but not at the reply's ends.
+              const gap = (side: string) => <Text key={`note-gap:${run.start}:${side}`}> </Text>
+              if (run.text.trim() === '') return gap('only')
+              return [
+                at > 0 && /^[ \t]*\n/.test(run.text) ? gap('above') : null,
+                <Markdown key={`note-text:${run.start}`} text={run.text} />,
+                at < runs.length - 1 && /\n[ \t]*$/.test(run.text) ? gap('below') : null,
+              ]
+            }
+            // One Button holds the whole line, so the engine wraps it as one run of text: separate elements in a row
+            // wrap as columns and space themselves apart.
+            const text = run.line.map(part => part.text).join('')
+            const indent = /^ */.exec(text)?.[0] ?? ''
+            const heading = /^ *#{1,6}[ \t]+/.exec(run.line[0]?.note === undefined ? (run.line[0]?.text ?? '') : '')?.[0]
+            const ids = [...new Set(run.line.flatMap(part => (part.note === undefined ? [] : [part.note, ...(part.also ?? [])])))]
+            const [opens = '', ...others] = ids
+            const index = run.line.find(part => part.note !== undefined)?.index ?? 0
             return (
-              <Box key={`note-line:${lineIndex}`} flexDirection="row" flexWrap="wrap" marginLeft={indent.length}>
-                {drawn.flatMap(part => {
-                  if (part.text === '') return []
-                  if (part.note !== undefined) return [
-                    <Button key={`note:${part.note}:${part.index}`} plain label={part.text} onPress={() => openNote($, part.note ?? '')}>
-                      <Text color="magenta">{part.text}</Text>
-                    </Button>,
-                  ]
-                  // Markdown drops whitespace at a component boundary. Draw both sides literally when a note splits a line.
-                  const leading = /^[ \t]+/.exec(part.text)?.[0] ?? ''
-                  const rest = part.text.slice(leading.length)
-                  const trailing = /[ \t]+$/.exec(rest)?.[0] ?? ''
-                  const body = rest.slice(0, rest.length - trailing.length)
-                  return [
-                    leading === '' ? null : <Text key={`note-space:${lineIndex}:${part.index}:leading`}>{leading}</Text>,
-                    body === '' ? null : <Markdown key={`note-text:${lineIndex}:${part.index}`} text={body} />,
-                    trailing === '' ? null : <Text key={`note-space:${lineIndex}:${part.index}:trailing`}>{trailing}</Text>,
-                  ]
-                })}
+              <Box key={`note-line:${run.start}`} flexDirection="column" marginLeft={indent.length}>
+                <Button key={`note:${opens}:${index}`} plain onPress={() => openNote($, opens)}>
+                  {run.line.flatMap((part, i) => {
+                    const shown = i === 0 && part.note === undefined ? part.text.slice((heading ?? indent).length) : part.text
+                    const pieces = inline(shown, heading === undefined ? {} : { weight: 'bold' }).map(({ text: piece, ...style }) =>
+                      Object.keys(style).length === 0 ? piece : <Text {...style}>{piece}</Text>,
+                    )
+                    if (part.note === undefined) return pieces
+                    return [<Text color="magenta">{pieces}</Text>]
+                  })}
+                </Button>
+                {others.map(id => (
+                  <Button key={`also:${id}:${run.start}`} plain dimColor label={`also: ${(here.find(note => note.id === id)?.agent ?? '').split('\n')[0]?.slice(0, 40)}`} onPress={() => openNote($, id)} />
+                ))}
               </Box>
             )
           })}

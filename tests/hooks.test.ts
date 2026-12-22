@@ -3700,13 +3700,88 @@ test('marked assistant text keeps source lines and nested indentation at wide an
     const row = await $.ui.mount({ ...reply('row-1', source), viewport: { columns, rows: 40 } })
     expect((await row.findAll({ type: 'Markdown' })).map(part => part.props.text)).toEqual([
       'Work remains:\n- First item\n  - Nested detail',
-      '-',
       'Next step.',
     ])
     expect((await row.find({ key: 'note-line:3' }))?.props.marginLeft).toBe(2)
     expect((await row.find({ type: 'Text', text: 'Waiting item' }))?.props.color).toBe('magenta')
     await row.unmount()
   }
+})
+
+// The row as the terminal lays it out: a column stacks its children, a row joins them, Markdown drops the
+// blank lines around its text.
+function screen(node: unknown): string {
+  if (typeof node === 'string') return node
+  const { type, props = {}, children = [] } = node as { type: string; props?: Record<string, unknown>; children?: unknown[] }
+  if (type === 'Markdown') return String(props.text).replace(/^\n+|\n+$/g, '')
+  if (children.length === 0) return String(props.label ?? '')
+  const text = children.map(screen).join(type === 'Box' && props.flexDirection === 'column' ? '\n' : '')
+  return ' '.repeat(Number(props.marginLeft ?? 0)) + text
+}
+
+test('a noted multi-line selection keeps its exact text: one run per line, no added space, line breaks kept', async ($, on) => {
+  const note = ' <!-- note:k3x9 row:row-1 at:0 -->'
+  const fs: Fs = { [BOUND]: `# Objectives\n\nPlan\n\n## Updates\n\n# Important\n\n# Chat\n\n[AI_AGENT] line of my_var here.\n- second item${note}\n[USER] Check this\n` }
+  engine(on, fs, { [`session:${SESSION}`]: BOUND })
+  engineDraws(on)
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await flush()
+  const source = ['Intro.', '', 'First line of my_var here.', '- second item', '', 'Outro.'].join('\n')
+
+  const row = await $.ui.mount(reply('row-1', source))
+  const drawn = await row.drawn()
+  const body = (drawn as unknown as { children: unknown[] }).children[1]
+  expect(screen(body).replace(/^ +$/gm, '')).toBe(source)
+  // A noted line is one Button, so the engine wraps it as one run of text.
+  expect((await row.findAll({ type: 'Button' })).map(button => button.text)).toEqual(['First line of my_var here.', '- second item'])
+  expect((await row.findAll({ type: 'Text', text: /my_var|second item/ })).filter(text => text.props.color === 'magenta').map(text => text.text)).toEqual([
+    'line of my_var here.',
+    'second item',
+  ])
+  await row.unmount()
+})
+
+test('with many notes on one reply, every one, multi-line included, is drawn red or listed, and a click opens it', async ($, on) => {
+  const source = [
+    'Check the [config] file first.',
+    'Then restart it.',
+    '',
+    'The quick brown fox jumps.',
+    '',
+    'Run this:',
+    '```sh',
+    'make all',
+    '```',
+    'and wait.',
+  ].join('\n')
+  const noted: [id: string, at: number, agent: string][] = [
+    ['aaaa', 0, 'the [config] file first.\nThen restart'],
+    ['bbbb', 0, 'brown fox'],
+    ['cccc', 1, 'brown fox'],
+    ['dddd', 0, 'quick brown'],
+    ['eeee', 0, 'this:\nmake all\nand wait'],
+  ]
+  const chat = noted.map(([id, at, agent]) => `[AI_AGENT] ${agent} <!-- note:${id} row:row-1 at:${at} -->\n[USER] on ${id}`).join('\n\n')
+  const fs: Fs = { [BOUND]: `# Objectives\n\nPlan\n\n## Updates\n\n# Important\n\n# Chat\n\n${chat}\n` }
+  engine(on, fs, { [`session:${SESSION}`]: BOUND })
+  engineDraws(on)
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await flush()
+
+  const row = await $.ui.mount(reply('row-1', source))
+  const buttons = await row.findAll({ type: 'Button' })
+  const opens = buttons.map(button => String(button.key).split(':')[1])
+  expect([...new Set(opens)].sort()).toEqual(['aaaa', 'bbbb', 'cccc', 'dddd', 'eeee'])
+  const red = (await row.findAll({ type: 'Text' })).filter(text => text.props.color === 'magenta').map(text => text.text)
+  expect(red).toEqual(['the [config] file first.', 'Then restart', 'quick', 'brown fox', 'this:', 'and wait'])
+  // A line opens its first note; each other note on it has its own button below.
+  const also = buttons.filter(button => String(button.key).startsWith('also:'))
+  expect(also.map(button => button.text)).toEqual(['also: brown fox', 'also: brown fox'])
+  await row.press({ key: String(also[1]?.key) })
+  await row.unmount()
+  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
+  expect(await pane.find({ type: 'Text', text: '[USER] on cccc' })).toBeDefined()
+  await pane.unmount()
 })
 
 test('marked assistant text passes intact multiline markdown to the renderer', async ($, on) => {
@@ -3732,8 +3807,7 @@ test('marked assistant text preserves spaces beside the selected text', async ($
   await flush()
 
   const row = await $.ui.mount(reply('row-1', 'The quick brown fox jumps.'))
-  const spaces = await row.findAll({ type: 'Text', text: ' ' })
-  expect(spaces.filter(space => Object.keys(space.props).length === 0)).toHaveLength(2)
+  expect((await row.findAll({ type: 'Button' })).map(button => button.text)).toEqual(['The quick brown fox jumps.'])
   await row.unmount()
 })
 
