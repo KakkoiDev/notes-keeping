@@ -507,7 +507,8 @@ export type Plan = {
 export type Applied = { key: string; text: string; from: Status; to: Status; isHandSet: boolean }
 
 // Applies new items and status moves to the todo section as it is now. A move lands only on an item still in the
-// status Laya read; one the captain changed meanwhile is left. A move on a hand-set item is reported so it can be logged.
+// status Laya read; one the captain changed meanwhile is left, and the bridge report behind the move is not remembered, so
+// the next run judges it against the new status. A move on a hand-set item is reported so it can be logged.
 // A pause reason the bridge reports is written on its paused item when the item moves to paused or the reason changed
 // since the last report. A body that changes gives every item an id; every id written is seen.
 export function reconcile(body: string, memory: Memory, plan: Plan): { body: string; memory: Memory; applied: Applied[] } {
@@ -515,6 +516,7 @@ export function reconcile(body: string, memory: Memory, plan: Plan): { body: str
   const ai = { ...settled.ai }
   const pins = new Set(settled.pins)
   const applied: Applied[] = []
+  const missed = new Set<string>()
   const lines = parse(body).map(line => {
     if (!('item' in line)) return line
     const key = idOf(line.item)
@@ -523,6 +525,7 @@ export function reconcile(body: string, memory: Memory, plan: Plan): { body: str
     const move = pick(plan.set, item)
     const reason = pick(plan.reasons ?? {}, item)
     if (move === undefined || move.from !== item.status) {
+      if (move !== undefined && move.to !== item.status) for (const one of [key, keyOf(item.text)]) missed.add(one)
       const isFresh = item.status === 'paused' && reason !== undefined && reason !== pick(settled.pauses ?? {}, item)
       return { item: isFresh ? withStatus(item, 'paused', reason) : item }
     }
@@ -549,7 +552,8 @@ export function reconcile(body: string, memory: Memory, plan: Plan): { body: str
     const reason = 'item' in line ? pick(plan.reasons ?? {}, line.item) : undefined
     if ('item' in line && reason !== undefined) pauses[idOf(line.item)] = reason
   }
-  return { body: format(out), memory: { seen, ai, pins: [...pins], labeled, bridge: { ...settled.bridge, ...plan.bridge }, pauses }, applied }
+  const reported = Object.fromEntries(Object.entries(plan.bridge ?? {}).filter(([key]) => !missed.has(key)))
+  return { body: format(out), memory: { seen, ai, pins: [...pins], labeled, bridge: { ...settled.bridge, ...reported }, pauses }, applied }
 }
 
 // The moves the bridge's reported statuses make: forward only, and only when the report changed since the last run,

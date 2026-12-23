@@ -420,12 +420,17 @@ function linkOf(links: Record<string, Link>, item: Item): Link | undefined {
   return links[idOf(item)] ?? links[keyOf(item.text)]
 }
 
-// Diffs the list against the last snapshot and stores the new one; called inside `locked` with the list as read and as written.
-async function snapshot($: EngineInterface, path: string, before: readonly Item[], after: readonly Item[]): Promise<Change[]> {
+// Diffs the list as read and as it will be written against the last snapshot; called inside `locked`.
+async function changesSince($: EngineInterface, path: string, before: readonly Item[], after: readonly Item[]): Promise<Change[]> {
   const saved = await $.store.get(snapshotKey(path))
-  const changes = diffSnapshot(typeof saved === 'object' && saved !== null ? (saved as Record<string, Status>) : undefined, before, after)
-  await $.store.set(snapshotKey(path), snapshotOf(after))
-  return changes
+  return diffSnapshot(typeof saved === 'object' && saved !== null ? (saved as Record<string, Status>) : undefined, before, after)
+}
+
+// Stores what the notes file now holds: the list's snapshot, and the memory when it changed. Called inside `locked` after
+// the write, so a write that fails leaves both as they were and the next run finds the same work to do.
+async function remember($: EngineInterface, path: string, list: readonly Item[], memory?: Memory): Promise<void> {
+  if (memory !== undefined) await $.store.set(memoryKey(path), memory)
+  await $.store.set(snapshotKey(path), snapshotOf(list))
 }
 
 // A change found in the file was written outside the plugin: its writer is unknown.
@@ -513,6 +518,8 @@ async function keptPath($: EngineInterface): Promise<string | undefined> {
 }
 
 // A todo change made in the file outside the plugin while no todo run happens is noticed here, logged, and sent on.
+// A log write that fails is told once and tried again on the next refresh; the rest of the refresh goes on.
+let isToldNoWatch = false
 async function watchTodo($: EngineInterface): Promise<void> {
   const path = await keptPath($)
   if (path === undefined) return
@@ -520,9 +527,16 @@ async function watchTodo($: EngineInterface): Promise<void> {
   const changes = await locked(async () => {
     const md = await readText($, path)
     const list = items(sections(md).todo)
-    const found = await snapshot($, path, list, list)
+    const found = await changesSince($, path, list, list)
     const entries = foundEntries(found, await $.clock.now())
-    if (entries.length > 0) warn($, told('', await save($, path, await logged($, path, md, entries), 'log')))
+    try {
+      if (entries.length > 0) warn($, told('', await save($, path, await logged($, path, md, entries), 'log')))
+    } catch (error) {
+      if (!isToldNoWatch) $.ui.toast(`notes-keeping todo: a change made in the file is not logged yet: ${message(error)}`)
+      isToldNoWatch = true
+      return []
+    }
+    await remember($, path, list)
     return foundLines(found)
   })
   if (bridge !== undefined) await notify($, bridge, path, changes)
@@ -699,9 +713,8 @@ async function applyTodo($: EngineInterface, path: string, bridge: string | unde
     const latest = await readText($, path)
     const body = sections(latest).todo
     const out = reconcile(body, await readMemory($, path), { add: added, set, seen, labels, labeled, bridge: reported, reasons })
-    await $.store.set(memoryKey(path), out.memory)
     const written = items(out.body)
-    const found = await snapshot($, path, items(body), written)
+    const found = await changesSince($, path, items(body), written)
     const at = await $.clock.now()
     const entries = foundEntries(found, at)
     const lines = foundLines(found)
@@ -720,9 +733,10 @@ async function applyTodo($: EngineInterface, path: string, bridge: string | unde
       lines.push(changeLine({ item, from: move.from, to: move.to }, link === undefined ? 'laya' : `firstmate ${link.task}`))
     }
     const isSame = out.body === format(parse(body))
-    if (isSame && entries.length === 0) return { warned: [], changes: lines }
     const todo = isSame ? latest : stampIds(setTodo(latest, out.body), written)
-    return { warned: await save($, path, await logged($, path, todo, entries), 'todo'), changes: lines }
+    const warned = isSame && entries.length === 0 ? [] : await save($, path, await logged($, path, todo, entries), 'todo')
+    await remember($, path, written, out.memory)
+    return { warned, changes: lines }
   })
   warn($, told('', warned))
   if (bridge !== undefined) await notify($, bridge, path, sent)
@@ -789,8 +803,7 @@ async function clickItem($: EngineInterface, key: string, change: (status: Statu
     const now = after.find(isIt)
     if (was?.status === 'blocked' && now?.status !== 'blocked') unblocked = shown(now ?? was)
     if (todoLayout?.path === path) todoLayout = { ...todoLayout, source: body }
-    await $.store.set(memoryKey(path), pin(await readMemory($, path), key))
-    const found = await snapshot($, path, before, after)
+    const found = await changesSince($, path, before, after)
     const at = await $.clock.now()
     const entries = foundEntries(found, at)
     const lines = foundLines(found)
@@ -799,6 +812,7 @@ async function clickItem($: EngineInterface, key: string, change: (status: Statu
       lines.push(changeLine({ item: now, from: was.status, to: now.status }, 'captain'))
     }
     await save($, path, await logged($, path, stampIds(setTodo(md, body), after), entries), 'todo')
+    await remember($, path, after, pin(await readMemory($, path), key))
     return lines
   })
   if (bridge !== undefined) await notify($, bridge, path, changes)
@@ -971,7 +985,7 @@ async function attach($: EngineInterface, pick: string, actor: ActorId): Promise
     const carried = carryOver(md, previous, pick)
     const body = format(withIds(parse(sections(carried).todo)))
     const out = stampIds(setTodo(carried, body), items(body))
-    const found = await snapshot($, path, items(sections(md).todo), items(body))
+    const found = await changesSince($, path, items(sections(md).todo), items(body))
     const at = await $.clock.now()
     const copied: Entry[] = found
       .filter(change => change.isFound !== true)
@@ -981,8 +995,9 @@ async function attach($: EngineInterface, pick: string, actor: ActorId): Promise
     // Lines the linked file's todo run already judged are not asked again here.
     const mine = await readMemory($, path)
     const seen = [...new Set([...mine.seen, ...(await readMemory($, `${dir}/${pick}`)).seen])]
-    await $.store.set(memoryKey(path), { ...mine, seen })
-    return [...started, ...(await save($, path, await logged($, path, out, entries), 'continue'))]
+    const warned = await save($, path, await logged($, path, out, entries), 'continue')
+    await remember($, path, items(body), { ...mine, seen })
+    return [...started, ...warned]
   })
   return { previous, said }
 }

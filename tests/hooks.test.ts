@@ -126,7 +126,8 @@ function engine(
   mock.env(on, { HOME, ...shell.vars })
   shell.vars = {}
   const git: Git = { calls: [], remotes: '' }
-  const mutation = { objectiveError: undefined as string | undefined, objectives: [] as unknown[] }
+  // replaceError: when set, every write of the notes file fails with it.
+  const mutation = { objectiveError: undefined as string | undefined, replaceError: undefined as string | undefined, objectives: [] as unknown[] }
   const worklist: { tasks: Task[]; requests: Operation[] } = { tasks: [], requests: [] }
   const ui: Ui = { panes: new Map(), shown: undefined, opened: [], closed: [], status: [], toasts: [], isPlaced: true, isFocusable: true, fills: [], isFillable: true, draft: '', notices: [], copied: [], copyRefused: undefined, rows: {} }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
@@ -156,6 +157,7 @@ function engine(
   on('process.run', async (_$, e) => {
     if (e.argv[0]?.endsWith('/notes-keeping-engine') || e.argv[1] === 'engine') {
       const request = JSON.parse(e.init?.stdin ?? '{}')
+      if (request.kind === 'replace' && mutation.replaceError !== undefined) return { value: { exitCode: 1, stdout: '', stderr: mutation.replaceError, isStdoutTruncated: false, isStderrTruncated: false } }
       if (request.kind === 'objective') {
         mutation.objectives.push(request)
         if (mutation.objectiveError !== undefined) return { value: { exitCode: 1, stdout: '', stderr: mutation.objectiveError, isStdoutTruncated: false, isStderrTruncated: false } }
@@ -807,6 +809,20 @@ test('history logs the attach, one row per item carried over naming its id, and 
   expect(rows).toContain(`- ${UTC} | captain | added | ${cell('not yet')} | none -> todo | copied from 2026-10-24-09-00-firstmate-11111111.md`)
   expect(rows).toContain(`- ${UTC} | captain | objective | - | - | copied from 2026-10-24-09-00-firstmate-11111111.md: Old plan`)
   expect(rows.join('\n')).not.toContain('shipped')
+})
+
+test('an attach whose notes write fails can be done again: the items it copies are logged as the first time', async ($, on) => {
+  const old = `${DIR}/2026-10-24-09-00-firstmate-11111111.md`
+  const fs: Fs = { [BOUND]: NOTES, [old]: '# Objectives\n\n# Todo\n\n- [ ] not yet\n\n# Important\n\n# Chat\n' }
+  const { mutation } = engine(on, fs, { [`session:${SESSION}`]: BOUND })
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
+  await flush()
+  mutation.replaceError = 'notes changed since they were read'
+  await run($, 'history 1').catch(() => undefined)
+  expect(bare(fs[BOUND])).not.toContain('not yet')
+  mutation.replaceError = undefined
+  await run($, 'history 1')
+  expect(logsOf(fs[BOUND])).toContain(`- ${UTC} | captain | added | ${cell('not yet')} | none -> todo | copied from 2026-10-24-09-00-firstmate-11111111.md`)
 })
 
 test('the panel History view lists other notes newest first; Enter previews one read-only, a asks before attaching, Enter alone never attaches', async ($, on) => {
@@ -2719,6 +2735,90 @@ test('a refresh applies bridge reports only: it asks neither Laya nor the label 
   expect(bare(fs[BOUND])).toContain('- [~] Check tenant API leak')
   expect(laya.asks).toEqual([])
   expect(model.asks).toEqual([])
+})
+
+test('a firstmate move whose notes write fails lands on the next refresh, logged and sent once as firstmate', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [PYTHON]: '', [BRIDGE]: '' }
+  const { clock, mutation } = engine(on, fs, { ...SESSION_BOUND })
+  fakeLaya()
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await flush()
+  bridge.links = { 'Check tenant API leak': { status: 'done', task: 'leak-curl-tenants' } }
+  mutation.replaceError = 'notes changed since they were read'
+  await clock.advance(5_000)
+  await flush()
+  expect(bare(fs[BOUND])).toContain('- [ ] Check tenant API leak')
+  expect(bridge.notified).toEqual([])
+  mutation.replaceError = undefined
+  await clock.advance(5_000)
+  await flush()
+  expect(bare(fs[BOUND])).toContain('- [x] Check tenant API leak')
+  expect(logsOf(fs[BOUND]).filter(row => row.includes('| status |'))).toEqual([`- ${TICK2} | firstmate | status | ${cell('Check tenant API leak')} | todo -> done | leak-curl-tenants`])
+  expect(bridge.notified).toEqual([`Check tenant API leak: todo -> done (firstmate leak-curl-tenants) [id:${idFor('Check tenant API leak', new Set())}]\n`])
+})
+
+test('a firstmate move on an item whose status changes while Laya reads the reply lands on the next run', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak\n- [ ] Review this pr'), [PYTHON]: '', [BRIDGE]: '' }
+  engine(on, fs, { ...SESSION_BOUND })
+  fakeLaya()
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
+  await flush()
+  bridge.links = { 'Check tenant API leak': { status: 'done', task: 'leak-curl-tenants' } }
+  const read = laya.answer
+  laya.answer = ask => {
+    fs[BOUND] = (fs[BOUND] ?? '').replace('- [ ] Check tenant', '- [~] Check tenant')
+    return read?.(ask)
+  }
+  await complete($, 'Nothing.')
+  await flush()
+  expect(bare(fs[BOUND])).toContain('- [~] Check tenant API leak')
+  laya.answer = read
+  await complete($, 'Nothing.')
+  await flush()
+  expect(bare(fs[BOUND])).toContain('- [x] Check tenant API leak')
+})
+
+test('a captain change whose notes write fails leaves no change by an unknown writer in the log', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr'), [PYTHON]: '', [BRIDGE]: '' }
+  const { mutation } = engine(on, fs, { ...SESSION_BOUND })
+  fakeLaya()
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
+  await flush()
+  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
+  mutation.replaceError = 'notes changed since they were read'
+  await pane.press({ key: 'todo:review this pr' }).catch(() => undefined)
+  await flush()
+  expect(bare(fs[BOUND])).toContain('- [ ] Review this pr')
+  mutation.replaceError = undefined
+  await complete($, 'Nothing.')
+  await flush()
+  expect(logsOf(fs[BOUND]).filter(row => row.includes('| status |'))).toEqual([])
+  expect(bridge.notified).toEqual([])
+  await pane.unmount()
+})
+
+test('a hand edit whose log write fails is told once, stops no other refresh work, and is logged and sent once writes work', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr'), [PYTHON]: '', [BRIDGE]: '' }
+  const { clock, mutation, ui } = engine(on, fs, { ...SESSION_BOUND })
+  fakeLaya()
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await flush()
+  const told = ui.toasts.length
+  const fleets = bridge.calls.filter(verb => verb === 'fleet').length
+  fs[BOUND] = (fs[BOUND] ?? '').replace('- [ ] Review', '- [x] Review')
+  mutation.replaceError = 'notes changed since they were read'
+  for (let i = 0; i < 2; i++) {
+    await clock.advance(5_000)
+    await flush()
+  }
+  expect(ui.toasts.slice(told).filter(text => text.includes('a change made in the file'))).toHaveLength(1)
+  expect(bridge.calls.filter(verb => verb === 'fleet').length - fleets).toBe(2)
+  expect(bridge.notified).toEqual([])
+  mutation.replaceError = undefined
+  await clock.advance(5_000)
+  await flush()
+  expect(logsOf(fs[BOUND]).filter(row => row.includes('| unknown | status |'))).toHaveLength(1)
+  expect(bridge.notified).toEqual([`Review this pr: todo -> done (unknown) [id:${idFor('Review this pr', new Set())}]\n`])
 })
 
 test('a bridge status that fails on every refresh is told once, and the list is left as it is', async ($, on) => {
