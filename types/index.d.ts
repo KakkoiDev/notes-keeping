@@ -63,6 +63,9 @@ export type FleetRow = {
 // One line under a to-do in the Todos view.
 export type SubLine = { text: string }
 
+// Earlier notes of this directory, newest first, as `notes list` prints them; more when older ones were left out.
+export type Offer = { notes: { id: string; at: number; title: string; open: number; kept: number }[]; more: boolean }
+
 // at: when the plugin read it, in clock milliseconds.
 export type Fleet = { rows: FleetRow[]; at: number }
 
@@ -83,6 +86,7 @@ declare module 'claude-code' {
       pasteText: string
       view: View
       isNotesOpen: boolean
+      offer: Offer | null
       picked: Opened | null
       cursor: string | null
       todoCursor: string | null

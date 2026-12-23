@@ -5,6 +5,7 @@ import { actorLabel } from '../hooks/actors'
 import { nextStatus } from '../hooks/todos'
 import { context, idFor, items, pausedContext, withoutIds } from '../hooks/todo'
 import { isNotesFile, projectName, sections, stamp } from '../hooks/notes'
+import type { Previous } from '../hooks/lists'
 import type { Operation, Task } from '../hooks/worklist'
 
 const HOME = '/home/me'
@@ -121,6 +122,8 @@ function engine(
   // replaceError: when set, every write of the notes file fails with it.
   const mutation = { objectiveError: undefined as string | undefined, replaceError: undefined as string | undefined, objectives: [] as unknown[] }
   const worklist: { tasks: Task[]; requests: Operation[] } = { tasks: [], requests: [] }
+  // What `notes list` answers, the calls it got, and the stderr it fails with.
+  const previous: { notes: Previous[]; more: boolean; calls: string[][]; error: string | undefined } = { notes: [], more: false, calls: [], error: undefined }
   const ui: Ui = { panes: new Map(), shown: undefined, opened: [], closed: [], status: [], toasts: [], isPlaced: true, isFocusable: true, fills: [], isFillable: true, draft: '', notices: [], copied: [], copyRefused: undefined, rows: {} }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
@@ -154,6 +157,11 @@ function engine(
         mutation.objectives.push(request)
         if (mutation.objectiveError !== undefined) return { value: { exitCode: 1, stdout: '', stderr: mutation.objectiveError, isStdoutTruncated: false, isStderrTruncated: false } }
       }
+    }
+    if (e.argv[0]?.endsWith('/notes-keeping-lists')) {
+      previous.calls.push(e.argv.slice(1))
+      const { notes, more, error } = previous
+      return { value: { exitCode: error === undefined ? 0 : 1, stdout: JSON.stringify({ notes, more }), stderr: error ?? '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (e.argv.at(-1) === '--hook') {
       const request = JSON.parse(e.init?.stdin ?? '{}') as Operation
@@ -273,7 +281,7 @@ function engine(
     ui.toasts.push(e.text)
     return { value: undefined }
   })
-  return { clock, git, ui, worklist, mutation }
+  return { clock, git, ui, worklist, mutation, previous }
 }
 
 function run($: Engine, args: string) {
@@ -4535,4 +4543,109 @@ test('send with a prompt box that refuses the fill keeps every reply queued and 
   expect((await pane.find({ key: 'view:queue' }))?.props).toMatchObject({ label: 'Queue (1)' })
   expect(sections(fs[BOUND] ?? '').chat).not.toContain('Question one')
   await pane.unmount()
+})
+
+const PREVIOUS: Previous[] = [
+  { id: 'n7', at: new Date(2026, 9, 24, 9).getTime(), title: 'export half done', open: 12, kept: 5 },
+  { id: '2026-10-20-09-00-firstmate-aaaaaaaa', at: new Date(2026, 9, 20, 9).getTime(), title: 'import guide', open: 3, kept: 0 },
+]
+const START = { cwd: ROOT, surface: 'terminal', isInteractive: true } as const
+
+async function bandText($: Engine): Promise<string> {
+  const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
+  const text = JSON.stringify(await band.findAll({ type: 'Text' }))
+  await band.unmount()
+  return text
+}
+
+test('a new conversation shows the previous notes of its directory until the first message', async ($, on) => {
+  const sent = submitting(on)
+  const { clock, previous } = engine(on, {})
+  engineDraws(on)
+  previous.notes = PREVIOUS
+  previous.more = true
+  await $.session.start(START)
+  await clock.advance(1200)
+
+  const text = await bandText($)
+  for (const shown of ['Previous notes in firstmate', 'Sat 24 Oct', 'export half done', '12 open · 5 kept', 'Tue 20 Oct', 'import guide', '3 open', 'load 1', 'show older notes']) expect(text).toContain(shown)
+  expect(text).not.toContain('0 kept')
+  expect(previous.calls).toEqual([['notes', 'list', '--json', '--session', SESSION]])
+
+  await $.prompt.submit({ text: 'meta', wait: false, isMeta: true, origin: { kind: 'composer' } })
+  expect(await bandText($)).toContain('Previous notes')
+  await submit($, 'load 1')
+  await submit($, 'next')
+  const [meta, first, second] = sent.map(row => row.context?.join('\n') ?? '')
+  expect(meta).not.toContain('export half done')
+  expect(first).toMatch(new RegExp(`1 .*export half done.*n7`))
+  expect(first).toMatch(new RegExp(`notes-keeping' notes load ID --session ${SESSION}`))
+  expect(first).toContain('Only if the user asks')
+  expect(second).not.toContain('export half done')
+  await clock.advance(1200)
+  expect(await bandText($)).not.toContain('Previous notes')
+  expect(previous.calls).toHaveLength(1)
+})
+
+test('the previous notes are offered again after /clear, for the new conversation', async ($, on) => {
+  const session = { id: SESSION }
+  submitting(on)
+  const { clock, previous } = engine(on, {}, {}, undefined, undefined, session)
+  engineDraws(on)
+  previous.notes = PREVIOUS
+  await $.session.start(START)
+  await clock.advance(1200)
+  await submit($, 'work')
+
+  await $.session.end({ reason: 'clear', sessionId: SESSION, resume: { id: SESSION } })
+  session.id = NEXT_ID
+  await clock.advance(1200)
+  expect(previous.calls.at(-1)).toEqual(['notes', 'list', '--json', '--session', NEXT_ID])
+  expect(await bandText($)).toContain('export half done')
+
+  // Another conversation takes this one's place: it is not a new one.
+  await $.session.end({ reason: 'resume', sessionId: NEXT_ID, resume: { id: NEXT_ID } })
+  await clock.advance(1200)
+  expect(await bandText($)).not.toContain('export half done')
+  expect(previous.calls).toHaveLength(2)
+})
+
+test('a resumed conversation and one with nobody at the prompt look for no previous notes', async ($, on) => {
+  const head = { text: 'an earlier message' }
+  const { clock, previous } = engine(on, {}, {}, undefined, head)
+  previous.notes = PREVIOUS
+  await $.session.start(START)
+  await clock.advance(1200)
+  head.text = ''
+  await $.session.start({ ...START, isInteractive: false })
+  await clock.advance(1200)
+  expect(previous.calls).toEqual([])
+})
+
+test('NOTES_KEEPING_OFFER=off, which firstmate sets for the agents it starts, hides the previous notes', async ($, on) => {
+  shell.vars = { NOTES_KEEPING_OFFER: 'off' }
+  const { clock, previous } = engine(on, {})
+  previous.notes = PREVIOUS
+  await $.session.start(START)
+  await clock.advance(1200)
+  expect(previous.calls).toEqual([])
+})
+
+test('no previous notes draw nothing and tell the agent nothing; a failed look is told once', async ($, on) => {
+  const session = { id: SESSION }
+  const sent = submitting(on)
+  const { clock, previous, ui } = engine(on, {}, {}, undefined, undefined, session)
+  engineDraws(on)
+  await $.session.start(START)
+  await clock.advance(1200)
+  expect(await bandText($)).not.toContain('Previous notes')
+  await submit($, 'one')
+  expect(sent[0]?.context?.join('\n') ?? '').not.toContain('notes load')
+
+  previous.error = 'notes-keeping: database is locked'
+  await $.session.end({ reason: 'clear', sessionId: SESSION, resume: { id: SESSION } })
+  session.id = NEXT_ID
+  await clock.advance(3000)
+  expect(ui.toasts.filter(text => text.includes('database is locked'))).toHaveLength(1)
+  expect(previous.calls).toHaveLength(2)
 })

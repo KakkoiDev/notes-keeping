@@ -4,6 +4,7 @@ import {
   ListError, MOVES, addTodo, listNotes, listTodos, loadNotes, openLists, setTodo, titleNotes, todoLine, unloadNotes, viewText,
   type Caller, type Move, type Previous,
 } from '../hooks/lists'
+import { countsOf, dayOf } from '../hooks/offer'
 import { notesDirectory } from '../hooks/worklist'
 
 const usage = `Usage:
@@ -48,8 +49,7 @@ function oneLine(name: string, value: string | undefined): string {
 }
 
 function noteLine(note: Previous, index: number): string {
-  const day = new Date(note.at).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }).replace(',', '')
-  return `${index + 1}  ${day}  ${note.title}  ${note.open} open${note.kept === 0 ? '' : `, ${note.kept} kept`}  [${note.id}]`
+  return `${index + 1}  ${dayOf(note.at)}  ${note.title}  ${countsOf(note)}  [${note.id}]`
 }
 
 function run(args: string[]): void {
