@@ -122,8 +122,8 @@ function engine(
   // replaceError: when set, every write of the notes file fails with it.
   const mutation = { objectiveError: undefined as string | undefined, replaceError: undefined as string | undefined, objectives: [] as unknown[] }
   const worklist: { tasks: Task[]; requests: Operation[] } = { tasks: [], requests: [] }
-  // What `notes list` answers, the calls it got, and the stderr it fails with.
-  const previous: { notes: Previous[]; more: boolean; calls: string[][]; error: string | undefined } = { notes: [], more: false, calls: [], error: undefined }
+  // What `notes list` and `context` answer, the calls they got, and the stderr they fail with.
+  const previous: { notes: Previous[]; more: boolean; full: string; changes: string; calls: string[][]; error: string | undefined } = { notes: [], more: false, full: '', changes: '', calls: [], error: undefined }
   const ui: Ui = { panes: new Map(), shown: undefined, opened: [], closed: [], status: [], toasts: [], isPlaced: true, isFocusable: true, fills: [], isFillable: true, draft: '', notices: [], copied: [], copyRefused: undefined, rows: {} }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
@@ -160,8 +160,9 @@ function engine(
     }
     if (e.argv[0]?.endsWith('/notes-keeping-lists')) {
       previous.calls.push(e.argv.slice(1))
-      const { notes, more, error } = previous
-      return { value: { exitCode: error === undefined ? 0 : 1, stdout: JSON.stringify({ notes, more }), stderr: error ?? '', isStdoutTruncated: false, isStderrTruncated: false } }
+      const { notes, more, full, changes, error } = previous
+      const stdout = e.argv[1] !== 'context' ? JSON.stringify({ notes, more }) : e.argv[2] === '--full' ? full : changes
+      return { value: { exitCode: error === undefined ? 0 : 1, stdout, stderr: error ?? '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (e.argv.at(-1) === '--hook') {
       const request = JSON.parse(e.init?.stdin ?? '{}') as Operation
@@ -942,7 +943,8 @@ test('a fresh session gets no notes on its first prompt', async ($, on) => {
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   head.text = 'first'
   await submit($, 'first')
-  expect(sent.map(row => row.context)).toEqual([undefined])
+  expect(sent).toHaveLength(1)
+  expect((sent[0]?.context ?? []).some(text => text.startsWith('Session notes kept by notes-keeping'))).toBe(false)
 })
 
 // Live, the first prompt of a session reads an empty transcript: its own message is not in it yet.
@@ -4648,4 +4650,48 @@ test('no previous notes draw nothing and tell the agent nothing; a failed look i
   await clock.advance(3000)
   expect(ui.toasts.filter(text => text.includes('database is locked'))).toHaveLength(1)
   expect(previous.calls).toHaveLength(2)
+})
+
+const LISTS = { [`${DIR}/.lists/lists.sqlite`]: 'a database' }
+
+test('each message carries what others changed in the todo list; a resumed or compacted conversation gets the whole list', async ($, on) => {
+  const head = { text: 'an earlier message' }
+  const sent = submitting(on)
+  const { previous } = engine(on, { ...LISTS }, {}, undefined, head)
+  on('session.compact', (_$, e) => ({ messages: e.messages }))
+  previous.full = 'Open todos: 1\nabc1234  working  Write the guide\n'
+  previous.changes = 'abc1234  done  Write the guide\n'
+  await $.session.start({ ...START, isInteractive: false })
+  await submit($, 'resumed')
+  await submit($, 'ordinary')
+  previous.changes = ''
+  await submit($, 'nothing changed')
+  await $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'one', toolUses: [] }] })
+  await submit($, 'compacted')
+  await $.prompt.submit({ text: 'meta', wait: false, isMeta: true, origin: { kind: 'composer' } })
+
+  expect(previous.calls.map(argv => argv[1])).toEqual(['--full', '--changes', '--changes', '--full'])
+  expect(previous.calls[0]).toEqual(['context', '--full', '--session', SESSION])
+  const [resumed, ordinary, quiet, compacted, meta] = sent.map(row => row.context?.join('\n') ?? '')
+  for (const whole of [resumed, compacted]) {
+    expect(whole).toContain('abc1234  working  Write the guide')
+    expect(whole).toMatch(new RegExp(`notes-keeping' todo set ID .* --session ${SESSION}`))
+  }
+  expect(ordinary).toContain('abc1234  done  Write the guide')
+  expect(ordinary).not.toContain('todo set ID')
+  expect(quiet).toBe('')
+  expect(meta).toBe('')
+})
+
+test('without a todo store no message starts a process; a failed read is told and the message still goes', async ($, on) => {
+  const fs: Fs = {}
+  const sent = submitting(on)
+  const { previous, ui } = engine(on, fs)
+  await submit($, 'one')
+  expect(previous.calls).toEqual([])
+  Object.assign(fs, LISTS)
+  previous.error = 'notes-keeping: database is locked'
+  await submit($, 'two')
+  expect(sent.map(row => row.text)).toEqual(['one', 'two'])
+  expect(ui.toasts.filter(text => text.includes('database is locked'))).toHaveLength(1)
 })

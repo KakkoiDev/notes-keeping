@@ -153,6 +153,10 @@ In Claude Code, a new conversation (also after `/clear`) shows the three newest 
 message, and tells the agent what "load 1" means. A resumed conversation and a `claude -p` run show nothing.
 `NOTES_KEEPING_OFFER=off` hides it: set it for agents a program starts.
 
+A conversation that has a todo list is told, with each message, which of its todos someone else changed since the last
+one. After a resume or a compaction it gets the whole list and the kept texts again. Hooks for other agents can print
+the same with `notes-keeping context --changes` and `notes-keeping context --full`.
+
 Session notes files written by the panel are listed too, matched by the project's folder name, because that is all
 their file name holds. Loading one reads it once into the store; the file is not changed, and later edits to it are not
 read. A `[!]` item has no reason in the file, so it loads as `stuck (blocked in the old notes)`.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { parseArgs } from 'node:util'
 import {
-  ListError, MOVES, addTodo, listNotes, listTodos, loadNotes, openLists, setTodo, titleNotes, todoLine, unloadNotes, viewText,
+  ListError, MOVES, addTodo, changedContext, fullContext, listNotes, listTodos, loadNotes, openLists, setTodo, titleNotes, todoLine, unloadNotes, viewText,
   type Caller, type Move, type Previous,
 } from '../hooks/lists'
 import { countsOf, dayOf } from '../hooks/offer'
@@ -15,6 +15,7 @@ const usage = `Usage:
   notes-keeping notes load [ID]
   notes-keeping notes unload
   notes-keeping notes title TITLE
+  notes-keeping context --full|--changes
 Every command also takes:
   --json          print JSON
   --as WHO        human or agent:NAME; the default is agent:claude inside Claude Code, else human
@@ -35,6 +36,7 @@ function parse(args: string[]) {
       options: {
         title: { type: 'string' }, detail: { type: 'string' }, reason: { type: 'string' }, all: { type: 'boolean' },
         json: { type: 'boolean' }, as: { type: 'string' }, session: { type: 'string' }, request: { type: 'string' },
+        full: { type: 'boolean' }, changes: { type: 'boolean' },
       },
     })
   } catch (error) {
@@ -116,6 +118,14 @@ function run(args: string[]): void {
       const title = oneLine('the title', rest[0])
       using db = openLists(root)
       return show(titleNotes(db, caller, title), saved => saved.title)
+    }
+    case 'context undefined': {
+      only(0, 'full', 'changes')
+      if (values.full === values.changes) throw new UsageError(usage)
+      if (caller.session === undefined) throw new UsageError('context is that of a conversation: pass --session ID')
+      using db = openLists(root)
+      if (values.full) return show(fullContext(db, caller), view => view === null ? '' : viewText(view, LIMIT - 1))
+      return show(changedContext(db, caller), todos => todos.map(todoLine).join('\n'))
     }
     default:
       throw new UsageError(usage)

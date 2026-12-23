@@ -388,3 +388,42 @@ test('a store from before previous notes existed is upgraded in place', () => {
   }
   expect(f.json({ cwd, session: 'new' }, 'notes', 'load', 'n1').todos).toMatchObject([{ id: 'abc1234', title: 'Survives' }])
 })
+
+test('context --full prints the list a resumed conversation works on, and nothing when it has none', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  const [old, now] = [{ cwd, session: 'old' }, { cwd, session: 'now' }]
+  expect(f.run(now, 'context', '--full')).toMatchObject({ code: 0, out: '' })
+  expect(f.run(now, 'context', '--changes')).toMatchObject({ code: 0, out: '' })
+  f.json(old, 'todo', 'add', '--title', 'Loaded one')
+  f.run(now, 'notes', 'load')
+  f.json(now, 'todo', 'add', '--title', 'Own one')
+  const { out } = f.run(now, 'context', '--full')
+  expect(out).toContain('Loaded one')
+  expect(out).toContain('Own one')
+  expect(f.run(now, 'context').code).toBe(2)
+  expect(f.run(now, 'context', '--full', '--changes').code).toBe(2)
+  expect(f.run({ cwd }, 'context', '--full').code).toBe(2)
+})
+
+test('context --changes tells once what others changed in the list, never what the conversation did itself', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  const [old, now, terminal] = [{ cwd, session: 'old' }, { cwd, session: 'now' }, { cwd }]
+  const [a, b] = ['Task A', 'Task B'].map(title => f.json(old, 'todo', 'add', '--title', title).id)
+  f.run(now, 'notes', 'load')
+  const own = f.json(now, 'todo', 'add', '--title', 'Task C').id
+  f.json(now, 'todo', 'set', b, 'working')
+  expect(f.run(now, 'context', '--changes').out).toBe('')
+
+  f.json(old, 'todo', 'set', a, 'working')
+  f.json(old, 'todo', 'set', a, 'done')
+  f.json(terminal, 'todo', 'set', own, 'stuck', '--reason', 'waiting for data')
+  f.json({ cwd: f.dir('other'), session: 'far' }, 'todo', 'add', '--title', 'Not in this list')
+  expect(f.run(now, 'context', '--changes').out).toBe(`${a}  done  Task A\n${own}  stuck  Task C (waiting for data)\n`)
+  expect(f.run(now, 'context', '--changes').out).toBe('')
+
+  f.json(old, 'todo', 'set', a, 'working')
+  f.run(now, 'context', '--full')
+  expect(f.run(now, 'context', '--changes').out).toBe('')
+})
