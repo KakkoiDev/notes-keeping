@@ -108,6 +108,29 @@ continues the copy in the current session. `/notes-keeping history` reports skip
 names. Selecting one by its exact filename shows the required format
 `YYYY-MM-DD-HH-MM-<project>-<8 alphanumeric characters>[-<number>].md`.
 
+### Todos for any agent
+
+`notes-keeping todo` keeps a todo list per conversation. Any agent or script can call it:
+
+```sh
+notes-keeping todo add --title 'Write the import guide' --detail 'two pages'
+notes-keeping todo set ID working
+notes-keeping todo set ID stuck --reason 'waiting for your answer: CSV or JSON?'
+notes-keeping todo set ID done          # or dropped
+notes-keeping todo list                 # --all adds the done and dropped ones
+```
+
+- A todo starts as `new`. `stuck` needs a reason. Nothing is deleted.
+- The conversation is `--session ID`, else `NOTES_KEEPING_SESSION`, else Claude Code's own session id. Its list is
+  created by its first todo. In a plain terminal the command uses the newest list of the same project.
+- Every worktree of a git repository is the same project. Outside git, the project is the folder.
+- `--as human` or `--as agent:NAME` says who acts. The default is `agent:claude` inside Claude Code, else `human`.
+- `--request ID` makes a repeat harmless: the same id answers what it answered the first time.
+- `--json` prints JSON. Exit code 0 means the change is saved, 1 that it was refused, 2 that the command is wrong.
+
+The lists and their action log are in `.lists/lists.sqlite` under the notes directory. They are separate from the
+session notes shown in the panel and from the shared worklist (`notes-keeping tasks`): nothing is copied between them.
+
 ## The panel
 
 Toggle with ctrl+q (see below), `/notes-keeping show` / `hide`, or the `Notes` button under the prompt. Esc closes it. On a panel that is open while the prompt holds the keyboard (you clicked or typed there), ctrl+q and the `Notes` button hand the panel the keyboard instead of closing it; with a draft in the prompt Claude Code gives a panel no keyboard, so then they close it, and ctrl+x tab moves the keyboard to the panel. Top to bottom:
