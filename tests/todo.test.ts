@@ -574,6 +574,20 @@ describe('bridge', () => {
     expect(out.memory.ai).toEqual({ a: 'in-progress' })
   })
 
+  test('a report whose move meets an item in another status is not remembered, so the next run makes the move', () => {
+    const memory = { ...EMPTY, bridge: { a: 'todo' as const } }
+    const plan = { add: [], set: { a: { from: 'todo' as const, to: 'done' as const } }, seen: [], bridge: { a: 'done' as const } }
+    const missed = reconcile('- [~] A', memory, plan)
+    expect(missed.applied).toEqual([])
+    expect(missed.memory.bridge).toEqual({ a: 'todo' })
+    expect(bridgeMoves(items(missed.body), { a: 'done' }, missed.memory)).toEqual({ a: { from: 'in-progress', to: 'done' } })
+    // Already where the report puts it: nothing is left to move, so a later captain change stays.
+    expect(reconcile('- [x] A', memory, plan).memory.bridge).toEqual({ a: 'done' })
+    // The item got its id after the plan was made under its text key.
+    const named = reconcile('- [~] A <!-- id:ab12cd3 -->', memory, plan)
+    expect(named.memory.bridge).toEqual({ ab12cd3: 'todo' })
+  })
+
   test('the snapshot diff names new items and status changes found in the file, not the moves the write made', () => {
     const before = [
       { status: 'in-progress' as const, text: 'A' },
