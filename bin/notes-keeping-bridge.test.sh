@@ -381,7 +381,7 @@ ids() { f fleet "$H/notes.md" | python3 -c "import json,sys; print(' '.join(r['t
 NOW=$(date +%s)
 
 fleet_home
-check 'fleet with no tasks prints no rows and no other calls' '[] 0' "$(f fleet "$H/notes.md" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["rows"], d["calls"])')"
+check 'fleet with no tasks prints no rows and none gone, and nothing else' '{"rows": [], "gone": 0}' "$(f fleet "$H/notes.md")"
 
 fleet_home
 meta run-a 's:fm-run-a' todo=id:ab12cd3 pr=https://x/pull/7
@@ -448,7 +448,6 @@ SET=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 fleet_home
 printf '# Todo\n\n- [ ] Ship it <!-- id:ab12cd3 -->\n- [~] Review it <!-- id:cd34ef5 -->\n- [x] Done one <!-- id:ef56ab7 -->\n- [ ] Other <!-- id:zz99zz9 -->\n' > "$H/notes.md"
-tasks "hold-x,queued,captain,-,\"Hold X\",$TODAY,captain,\"-\",\"pick\",none,\"Captain hold set: $SET\\nCaptain hold origin: run-a\""
 meta run-a 's:fm-run-a'
 live 's:fm-run-a'
 echo "working [at=$NOW]: x" > "$H/state/run-a.status"
@@ -456,9 +455,6 @@ b link run-a id:ab12cd3
 b link run-a id:cd34ef5
 b link run-a id:ef56ab7
 check 'a task linked to two open items carries both, in file order; a done item is left out' "['ab12cd3', 'cd34ef5']" "$(field run-a 'r["todos"]')"
-check 'a hold carries the open items its origin task is linked to' "['ab12cd3', 'cd34ef5']" "$(field hold-x 'r["todos"]')"
-b link hold-x id:zz99zz9
-check 'and the item linked to the hold itself, in file order' "['ab12cd3', 'cd34ef5', 'zz99zz9']" "$(field hold-x 'r["todos"]')"
 
 fleet_home
 mkdir -p "$H/data/fin-a" "$H/data/arch-b"
@@ -481,32 +477,34 @@ check 'a linked task in the done archive is a finished row with its kind, title,
 check 'a linked task still in flight with no meta is stopped' 'stopped' "$(field stop-c 'r["word"]')"
 check 'a linked task with no record anywhere and no report is not a row; an unlinked one is not either' 'None None' "$(f fleet "$H/notes.md" | python3 -c 'import json,sys; rows={r["task"]: r for r in json.load(sys.stdin)["rows"]}; print(rows.get("nowhere-e"), rows.get("unlinked-d"))')"
 
+# Captain calls live in the conversation: no hold is a row, open, answered or closed, tied to shown work or not.
+keys() { f fleet "$H/notes.md" | python3 -c 'import json,sys; print(" ".join(sorted(json.load(sys.stdin))))'; }
 fleet_home
 meta origin-x 's:fm-origin-x'
 live 's:fm-origin-x'
 echo "working [at=$NOW]: studying" > "$H/state/origin-x.status"
+SAID='Resolution recorded by fm-captain-hold.\nDecision digest: abc\nResolution mode: answered\n\nCaptain decision:\n1, but measure first\n'
 tasks "origin-x,in_flight,task,-,\"Study the harness\",$TODAY,-,-,-,none,-" \
-  "decide-x,queued,captain,dotfiles,\"Harness decisions\",$TODAY,captain,\"-\",\"D1 learned facts, D2 promotion scope\",none,\"Captain hold set: $SET\\nCaptain hold origin: origin-x\"" \
-  "lone-y,queued,captain,dotfiles,\"Unrelated call\",$TODAY,captain,\"-\",\"pick a colour\",none,\"Captain hold set: $SET\""
-check 'a live captain hold tied to a live task is a ! row waiting on you, answered as <task> <key>' '!|call|you: D1 learned facts, D2 promotion scope|origin-x decide-x|Harness decisions' "$(field decide-x '"|".join([r["flag"], r["word"], r["waiting"], r["answer"], r["title"]])')"
-check 'a live hold tied to nothing shown is counted, not a row' '1 None' "$(f fleet "$H/notes.md" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["calls"], next((r for r in d["rows"] if r["task"]=="lone-y"), None))')"
-check 'a task row takes its backlog title' 'Study the harness' "$(field origin-x 'r["title"]')"
-check 'a call with no Question: or Options: lines asks its title and offers no options' "{'question': 'Harness decisions', 'options': [], 'at': $(python3 -c "import calendar,time; print(calendar.timegm(time.strptime('$SET','%Y-%m-%dT%H:%M:%SZ')))"), 'state': 'open'}" "$(field decide-x 'r["call"]')"
-check 'a task row has no call' 'None' "$(field origin-x 'r.get("call")')"
-b link lone-y id:ab12cd3
-check 'a live hold linked to an item in the notes file is a ! row' '! 0' "$(f fleet "$H/notes.md" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(r for r in d["rows"] if r["task"]=="lone-y")["flag"], d["calls"])')"
-printf '# Todo\n\n- [ ] Other <!-- id:zz99zz9 -->\n' > "$H/other.md"
-check 'the same hold is not tied to a notes file without that item' '1' "$(f fleet "$H/other.md" | python3 -c 'import json,sys; print(json.load(sys.stdin)["calls"])')"
-b unlink id:ab12cd3
-b link lone-y 'Parked by text'
-printf '# Todo\n\n- [/] Parked by text <!-- paused:after the review -->\n' > "$H/parked.md"
-check 'a hold linked by text to a paused item is tied to it, its reason not part of the text' '0' "$(f fleet "$H/parked.md" | python3 -c 'import json,sys; print(json.load(sys.stdin)["calls"])')"
-
-fleet_home
-meta origin-x 's:fm-origin-x'
-live 's:fm-origin-x'
-tasks "ask-q,queued,captain,-,\"Ask Q\",$TODAY,captain,\"-\",\"long reason\",none,\"Captain hold set: $SET\\nCaptain hold origin: origin-x\\nQuestion: Send the proposal to the client?\\nOptions: Store-only batch 1 (recommended)\\nOptions: Measure first only\\nOptions: Close it now\""
-check 'a call takes its Question: line and one option per Options: line' "Send the proposal to the client?|['Store-only batch 1 (recommended)', 'Measure first only', 'Close it now']" "$(field ask-q 'r["call"]["question"] + "|" + str(r["call"]["options"])')"
+  "decide-x,queued,captain,dotfiles,\"Harness decisions\",$TODAY,captain,\"-\",\"D1 learned facts\",none,\"Captain hold set: $SET\\nCaptain hold origin: origin-x\\nQuestion: Which one?\\nOptions: A\"" \
+  "lone-y,queued,captain,dotfiles,\"Unrelated call\",$TODAY,captain,\"-\",\"pick a colour\",none,\"Captain hold set: $SET\"" \
+  "ans-a,queued,captain,-,\"Answered call\",$TODAY,-,-,-,none,\"$SAID\\nCaptain hold origin: origin-x\"" \
+  "done-b,done,captain,-,\"Closed call\",$TODAY,-,-,-,none,\"$SAID\"" \
+  "work-c,queued,ship,-,\"Held work\",$TODAY,captain,\"-\",\"start it?\",none,\"Captain hold set: $SET\""
+printf '# Todo\n\n- [ ] A <!-- id:aa00000 -->\n- [ ] B <!-- id:bb00000 -->\n- [ ] C <!-- id:cc00000 -->\n- [ ] D <!-- id:dd00000 -->\n- [ ] E <!-- id:ee00000 -->\n- [ ] F <!-- id:ff00000 -->\n' > "$H/notes.md"
+mkdir -p "$H/data"
+echo "- [x] old-f - Archived call (kind: captain) (done $TODAY)" > "$H/data/done-archive.md"
+b link origin-x id:aa00000
+b link lone-y id:bb00000
+b link ans-a id:cc00000
+b link done-b id:dd00000
+b link work-c id:ee00000
+b link old-f id:ff00000
+check 'no captain hold is a row: open, answered, closed or archived, tied to shown work or linked to an open item' 'origin-x' "$(ids)"
+check 'fleet counts no calls and lists none closed' 'gone rows' "$(keys)"
+check 'the worker the call is about stays a row, asking nobody' 'Study the harness|working||None' "$(field origin-x '"|".join(str(x) for x in [r["title"], r["word"], r["flag"], r.get("call")])')"
+check 'the item linked to an open call still reports blocked, with the question' 'blocked captain call: Unrelated call' "$(f status "$H/notes.md" | python3 -c "import json,sys; v=json.load(sys.stdin)['id:bb00000']; print(v['status'], v['reason'])")"
+printf 'yes' | f call-answer decide-x > "$H/ca.out" 2>&1
+check 'call-answer is no verb: usage, exit 2' '2|usage' "$?|$(grep -o 'usage' "$H/ca.out" | head -1)"
 
 # status under a captain call: fs <item key> prints that item's status and reason from `status`.
 fs() { f status "$H/notes.md" | python3 -c "import json,sys; v=json.load(sys.stdin)['$1']; print(v['status'], v.get('reason', ''))"; }
@@ -535,66 +533,13 @@ rm -f "$H"/cache/*.json
 printf '# Todo\n\n- [/] Ship it <!-- id:ab12cd3 --> <!-- paused:after the review -->\n' > "$H/notes.md"
 check 'an item the notes file holds as paused is not reported blocked by an open call' 'in-progress ' "$(fs id:ab12cd3)"
 
-# tasks with their closed date: id,state,kind,repo,title,created,closed,hold_kind,hold_until,hold_reason,blocked_by,body
-ctasks() { { printf 'count: %d\ntasks[%d]{id,state,kind,repo,title,created,closed,hold_kind,hold_until,hold_reason,blocked_by,body}:\n' "$#" "$#"; for row in "$@"; do printf '  %s\n' "$row"; done; } > "$H/tasks.txt"; }
-
-fleet_home
-printf '# Todo\n\n- [~] Scope it <!-- id:ab12cd3 -->\n' > "$H/notes.md"
-meta t 's:fm-t'
-live 's:fm-t'
-mkdir -p "$H/state/t.inbox/handled"
-echo 'origin-t ans-a: 1, but measure for 1 week' > "$H/state/t.inbox/handled/002.msg"
-touch -t 202611050815.00 "$H/state/t.inbox/handled/002.msg"
-SENT_AT=$(python3 -c "import os; print(int(os.path.getmtime('$H/state/t.inbox/handled/002.msg')))")
-READ_AT=$(python3 -c "import os; print(int(os.stat('$H/state/t.inbox/handled/002.msg').st_ctime))")
-printf 'working [at=%s]: before the answer\ndone [at=%s]: proposal posted to the client\n' "$((READ_AT - 100))" "$((READ_AT + 60))" > "$H/state/t.status"
-ctasks "ans-a,queued,captain,-,\"Send the proposal?\",$TODAY,-,-,-,-,none,\"Resolution recorded by fm-captain-hold.\\nDecision digest: abc\\nResolution mode: answered\\n\\nCaptain decision:\\n1, but measure for 1 week, not 2\\n\\nRouted to: t 002\\nCaptain hold origin: t\\nQuestion: Send the cut-scope proposal to the client?\\nOptions: Store-only batch 1\""
-b link t id:ab12cd3
-check 'an answered hold whose origin is on an open to-do stays a row, its call answered and asking nobody' "answered||Send the cut-scope proposal to the client?" "$(field ans-a 'r["call"]["state"] + "|" + r["flag"] + "|" + r["call"]["question"]')"
-check 'its trail starts with what the captain said and that firstmate recorded it' "[('you', None, '1, but measure for 1 week, not 2'), ('firstmate', None, 'recorded it')]" "$(field ans-a 'str([(s["who"], s["at"], s["text"]) for s in r["trail"][:2]])')"
-check 'a hold with Routed to: t 002 and t.inbox/handled/002.msg yields the 3 trail steps: sent, read, the next state line' "[('firstmate', $SENT_AT, 'sent it to the worker (message 002)'), ('worker', $READ_AT, 'read it'), ('worker', $((READ_AT + 60)), 'done: proposal posted to the client')]" "$(field ans-a 'str([(s["who"], s["at"], s["text"]) for s in r["trail"][2:]])')"
-mv "$H/state/t.inbox/handled/002.msg" "$H/state/t.inbox/002.msg"
-check 'a message not yet handled ends the trail at sent' "['you', 'firstmate', 'firstmate']" "$(field ans-a 'str([s["who"] for s in r["trail"]])')"
-rm "$H/state/t.inbox/002.msg"
-check 'a routed message with no file ends the trail at recorded' "['you', 'firstmate']" "$(field ans-a 'str([s["who"] for s in r["trail"]])')"
-b unlink id:ab12cd3
-check 'an answered hold on no open to-do is no row' 'None' "$(field ans-a 'r')"
-check 'a live hold has an empty trail and an open call' "[]|open" "$(fleet_home; meta origin-x 's:fm-origin-x'; live 's:fm-origin-x'; tasks "ask-q,queued,captain,-,\"Ask Q\",$TODAY,captain,\"-\",\"long reason\",none,\"Captain hold set: $SET\\nCaptain hold origin: origin-x\""; field ask-q 'str(r["trail"]) + "|" + r["call"]["state"]')"
-
-fleet_home
-ctasks "moot-a,done,captain,-,\"Moot A\",$TODAY,$TODAY,-,-,-,none,\"Resolution recorded by fm-captain-hold.\\nDecision digest: d\\nResolution mode: reconciled\\n\\nReconciliation evidence:\\nfollow-up fix-b shipped the change\"" \
-  "ans-b,done,captain,-,\"Ans B\",$TODAY,$TODAY,-,-,-,none,\"Resolution recorded by fm-captain-hold.\\nDecision digest: d\\nResolution mode: answered\\n\\nCaptain decision:\\nyes\"" \
-  "old-c,done,captain,-,\"Old C\",2026-01-01,2026-01-02,-,-,-,none,\"Resolution recorded by fm-captain-hold.\\nDecision digest: d\\nResolution mode: repaired\\n\\nCaptain decision:\\nx\"" \
-  "rel-d,done,captain,-,\"Rel D\",$TODAY,$TODAY,-,-,-,none,\"Resolution recorded by fm-captain-hold.\\nDecision digest: d\\nResolution mode: released\\n\\nCaptain decision:\\ngo\""
-check 'closedToday counts the captain holds closed today without the captain: not answered, not released' '1' "$(f fleet "$H/notes.md" | python3 -c 'import json,sys; print(json.load(sys.stdin)["closedToday"])')"
-check 'and closed lists each with its title and evidence line' "[{'task': 'moot-a', 'title': 'Moot A', 'evidence': 'follow-up fix-b shipped the change'}]" "$(f fleet "$H/notes.md" | python3 -c 'import json,sys; print(json.load(sys.stdin)["closed"])')"
-
 fleet_home
 meta origin-x 's:fm-origin-x'
 live 's:fm-origin-x'
-tasks "plan-calls,queued,captain,-,\"Plan calls\",$TODAY,captain,\"-\",\"Five calls in data/sprint6-plan/report.md\",none,\"Captain hold set: $SET\\nCaptain hold origin: origin-x\"" \
-  "abs-calls,queued,captain,-,\"Abs calls\",$TODAY,captain,\"-\",\"Read /d/plan/report.md\",none,\"Captain hold set: $SET\\nCaptain hold origin: origin-x\""
-check 'a hold naming a home-relative report shows its absolute path under the home' "$H/data/sprint6-plan/report.md" "$(field plan-calls 'r["report"]')"
-check 'a hold naming an absolute report shows it as written' '/d/plan/report.md' "$(field abs-calls 'r["report"]')"
 echo "done [at=$NOW]: report at data/scout/r.md" > "$H/state/origin-x.status"
 check 'a worker line naming a home-relative report shows its absolute path under the home' "$H/data/scout/r.md" "$(field origin-x 'r["report"]')"
 echo "done [at=$NOW]: Exact text in report.md, see the PR" > "$H/state/origin-x.status"
 check 'a bare file name with no folder is not a report path' 'None' "$(field origin-x 'r["report"]')"
-
-fleet_home
-meta origin-x 's:fm-origin-x'
-live 's:fm-origin-x'
-FUTURE=$(python3 -c 'import datetime; print((datetime.date.today() + datetime.timedelta(days=3)).isoformat())')
-OLD=$(python3 -c 'import datetime; print((datetime.datetime.utcnow() - datetime.timedelta(days=20)).strftime("%Y-%m-%dT%H:%M:%SZ"))')
-tasks "dated,queued,captain,-,\"Later\",$TODAY,captain,$FUTURE,\"after the release\",none,\"Captain hold origin: origin-x\"" \
-  "aged,queued,captain,-,\"Old\",$TODAY,captain,\"-\",\"stale call\",none,\"Captain hold set: $OLD\\nCaptain hold origin: origin-x\"" \
-  "gated,queued,captain,-,\"Gated\",$TODAY,captain,\"-\",\"after dep\",dep-1,\"Captain hold origin: origin-x\"" \
-  "freed,queued,captain,-,\"Freed\",$TODAY,captain,\"-\",\"dep done\",dep-2,\"Captain hold set: $SET\\nCaptain hold origin: origin-x\"" \
-  "dep-1,queued,task,-,\"Dep one\",$TODAY,-,-,-,none,-" \
-  "dep-2,done,task,-,\"Dep two\",$TODAY,-,-,-,none,-" \
-  "agent-hold,queued,task,-,\"Agent hold\",$TODAY,firstmate,\"-\",\"waiting\",none,\"Captain hold origin: origin-x\"" \
-  "closed,done,captain,-,\"Closed\",$TODAY,captain,\"-\",\"answered\",none,\"Captain hold origin: origin-x\""
-check 'only live captain holds are rows: not dated, aged, blocked, non-captain or done ones' 'freed origin-x' "$(ids | tr ' ' '\n' | sort | tr '\n' ' ' | sed 's/ $//')"
 
 fleet_home
 tasks "x,queued,task,-,\"X\",$TODAY,-,-,-,none,-"
@@ -606,8 +551,7 @@ fleet_home
 meta a 's:fm-a'; live 's:fm-a'; echo "working [at=$((NOW - 10))]: a" > "$H/state/a.status"
 meta b 's:fm-b'; live 's:fm-b'; echo "working [at=$NOW]: b" > "$H/state/b.status"
 meta c 's:fm-c'; live 's:fm-c'; echo "blocked [at=$((NOW - 99))]: c" > "$H/state/c.status"
-tasks "h,queued,captain,-,\"H\",$TODAY,captain,\"-\",\"call\",none,\"Captain hold set: $SET\\nCaptain hold origin: a\""
-check 'rows order ! first, then ?, then newest first' 'h c b a' "$(ids)"
+check 'rows order ? first, then newest first' 'c b a' "$(ids)"
 
 fleet_home
 meta scout-r 's:fm-scout-r'
@@ -640,15 +584,6 @@ check 'a report with no heading takes its first line as title and has no outcome
 echo "done [at=$NOW]: report at /nowhere/gone.md" > "$H/state/scout-r.status"
 check 'a named report that is not on disk keeps its path and has no summary' '/nowhere/gone.md|None' "$(field scout-r 'str(r["report"]) + "|" + str(r["summary"])')"
 
-# The backlog is cached for 30 seconds per home, so a hold needs a fresh home.
-fleet_home
-mkdir -p "$H/data/plan"
-printf '# Plan calls\n\n## Hard questions (for the captain)\n\n### H1. Ship now, or wait?\n\n- Options: A, B\n' > "$H/data/plan/report.md"
-meta origin-x 's:fm-origin-x'
-live 's:fm-origin-x'
-tasks "plan-calls,queued,captain,-,\"Plan calls\",$TODAY,captain,\"-\",\"Five calls in data/plan/report.md\",none,\"Captain hold set: $SET\\nCaptain hold origin: origin-x\""
-check 'a captain hold naming a report carries its summary' 'Plan calls|None' "$(field plan-calls 'r["summary"]["title"] + "|" + str(r["summary"]["ask"])')"
-
 fleet_home
 f crew run-a > "$H/crew.out"
 check 'crew prints fm-crew-state.sh for the task, run against this home' "run-a|FM_HOME=$H|state: done · source: run-step · checks green" "$(printf '%s|%s' "$(cat "$H/crew.args")" "$(tr '\n' '|' < "$H/crew.out" | sed 's/|$//')")"
@@ -659,94 +594,6 @@ home
 printf '# Objectives\n\n- [ ] not a todo item\n\n# Todo\n\n- [ ] Ship the bridge <!-- id:ab12cd3 -->\n- [x] Done one <!-- id:dd00000 -->\n- [-] Declined one\nnot an item\n- [~] **Short**: Started one <!-- id:cc11111 -->\n- [!] Blocked one\n- [/] Paused one <!-- paused:after the review --> <!-- id:ee22222 -->\n\n# Important\n\n- [ ] not a todo item either\n' > "$H/n.md"
 check 'open prints every item under # Todo that is not done or declined, in file order, with its id; a paused one with its reason' '[{"id": "ab12cd3", "status": "todo", "text": "Ship the bridge"}, {"id": "cc11111", "status": "in-progress", "text": "**Short**: Started one"}, {"id": null, "status": "blocked", "text": "Blocked one"}, {"id": "ee22222", "status": "paused", "text": "Paused one", "reason": "after the review"}]' "$(b open "$H/n.md")"
 check 'open on a missing notes file exits 1' '1' "$(b open "$H/none.md" 2>/dev/null; echo $?)"
-
-# call-answer: the captain's answer to a held call, fed to firstmate's keyed-answer intake, then one inbox note. Firstmate's
-# fm-captain-hold.sh and fm-inbox.sh are stubs that record how they were run.
-call_home() {
-  fleet_home
-  printf '#!/usr/bin/env bash\nif [ "$1" = open ]; then printf "%%s\\n" "$*" > "%s/open.args"; cat "%s/hold.identity" 2>/dev/null || exit 1; exit 0; fi\nprintf "%%s\\n" "$*" > "%s/hold.args"\necho "FM_HOME=$FM_HOME" > "%s/hold.env"\ncat > "%s/hold.stdin"\ncat "%s/hold.out" 2>/dev/null\nexit "$(cat "%s/hold.rc" 2>/dev/null || echo 0)"\n' "$H" "$H" "$H" "$H" "$H" "$H" "$H" > "$H/root/bin/fm-captain-hold.sh"
-  printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" > "%s/inbox.args"\necho "FM_HOME=$FM_HOME" > "%s/inbox.env"\ncat > "%s/inbox.body"\nrc=$(cat "%s/inbox.rc" 2>/dev/null || echo 0)\n[ "$rc" = 0 ] || echo "inbox said no" >&2\nexit "$rc"\n' "$H" "$H" "$H" "$H" > "$H/root/bin/fm-inbox.sh"
-  chmod +x "$H/root/bin/fm-captain-hold.sh" "$H/root/bin/fm-inbox.sh"
-  echo 'closed: ask-q' > "$H/hold.out"
-  printf 'answers: closed=1 skipped=0\n' >> "$H/hold.out"
-}
-ca() { local text="$1"; shift; printf '%s' "$text" | f call-answer "$@"; }
-tabs() { printf '%s' "$1" | od -An -c | tr -s ' ' | tr -d '\n'; }
-
-call_home
-out=$(ca '1 Store-only batch 1' ask-q 2>&1); rc=$?
-check 'call-answer exits 0 and prints the intake output when the call closed, then the request id of its note' "0|closed: ask-q
-answers: closed=1 skipped=0
-request_id=nk-" "$rc|$(printf '%s' "$out" | sed -E 's/nk-[0-9a-f]{16}/nk-/')"
-check 'call-answer feeds the keyed-answer intake with this channel as its source, any origin' 'answers --any-origin --source notes-keeping' "$(cat "$H/hold.args")"
-check 'call-answer pipes one keyed line: task, the answer, an empty label, no close mode (a question closes)' "$(printf 'ask-q\t1 Store-only batch 1\t')" "$(cat "$H/hold.stdin")"
-check 'call-answer runs the intake against this home' "FM_HOME=$H" "$(cat "$H/hold.env")"
-
-call_home
-ca 'ship it' work-x --release >/dev/null 2>&1
-check 'call-answer --release feeds the release close mode: a held work item resumes' "$(printf 'work-x\tship it\t\trelease')" "$(cat "$H/hold.stdin")"
-
-call_home
-ca "$(printf 'two\nlines\twith\ttabs  and   gaps')" ask-q >/dev/null 2>&1
-check 'call-answer keeps the answer on one line: line breaks, tabs and runs of spaces are one space' "$(printf 'ask-q\ttwo lines with tabs and gaps\t')" "$(cat "$H/hold.stdin")"
-
-call_home
-ca '   ' ask-q >/dev/null 2>&1; rc=$?
-check 'call-answer with an empty answer exits 2 and runs nothing' '2|no' "$rc|$([ -e "$H/hold.args" ] && echo yes || echo no)"
-ca 'x' '../x' >/dev/null 2>&1; rc=$?
-check 'call-answer with a task id holding a path exits 2 and runs nothing' '2|no' "$rc|$([ -e "$H/hold.args" ] && echo yes || echo no)"
-long=$(python3 -c 'print("a" * 513)')
-err=$(ca "$long" ask-q 2>&1 >/dev/null); rc=$?
-check 'call-answer refuses an answer the record would cut (over 512 characters), saying so, and runs nothing' "2|yes|no" "$rc|$(case "$err" in *512*) echo yes ;; *) echo no ;; esac)|$([ -e "$H/hold.args" ] && echo yes || echo no)"
-ca "$(python3 -c 'print("a" * 512)')" ask-q >/dev/null 2>&1; rc=$?
-check 'call-answer takes an answer of exactly 512 characters' '0' "$rc"
-
-call_home
-printf 'skipped: ask-q (already closed)\nanswers: closed=0 skipped=1\n' > "$H/hold.out"; echo 1 > "$H/hold.rc"
-err=$(ca 'late' ask-q 2>&1 >/dev/null); rc=$?
-check 'call-answer exits 1 naming why when the intake skipped the call, and files no note' "1|yes|no" "$rc|$(case "$err" in *'already closed'*) echo yes ;; *) echo no ;; esac)|$([ -e "$H/inbox.args" ] && echo yes || echo no)"
-
-call_home
-ca '1 Store-only batch 1' ask-q >/dev/null 2>&1
-check 'call-answer files one captain inbox note after the call closed, its first line naming the task and the answer' "note --request-id nk- -|captain answered ask-q: 1 Store-only batch 1" "$(sed -E 's/nk-[0-9a-f]{16}/nk-/' "$H/inbox.args")|$(head -1 "$H/inbox.body")"
-check 'the note asks firstmate to route the answer to the worker when it changes what is built' 'yes' "$(grep -qi 'route' "$H/inbox.body" && echo yes || echo no)"
-check 'the note is filed against this home' "FM_HOME=$H" "$(cat "$H/inbox.env")"
-
-call_home
-ca '1 Store-only batch 1' ask-q >/dev/null 2>&1
-first=$(grep -o 'nk-[0-9a-f]*' "$H/inbox.args")
-sleep 1.1
-ca '1 Store-only batch 1' ask-q >/dev/null 2>&1
-check 'the same answer sent twice files its note under one request id, so a replay does not wake firstmate again' "$first" "$(grep -o 'nk-[0-9a-f]*' "$H/inbox.args")"
-ca 'Measure first only' ask-q >/dev/null 2>&1
-check 'a different answer to the same call is its own request' 'differs' "$([ "$(grep -o 'nk-[0-9a-f]*' "$H/inbox.args")" != "$first" ] && echo differs || echo same)"
-
-call_home
-echo '2026-11-01T10:00:00Z#0' > "$H/hold.identity"
-ca 'yes' ask-q >/dev/null 2>&1
-first=$(grep -o 'nk-[0-9a-f]*' "$H/inbox.args")
-check 'call-answer reads the live call identity read-only before the intake closes it' 'open ask-q --identity' "$(cat "$H/open.args" 2>/dev/null)"
-echo '2026-11-05T09:00:00Z#1' > "$H/hold.identity"
-ca 'yes' ask-q >/dev/null 2>&1
-check 'the same answer to a re-held call is a new request, so firstmate gets a new note' 'differs' "$([ "$(grep -o 'nk-[0-9a-f]*' "$H/inbox.args")" != "$first" ] && echo differs || echo same)"
-echo '2026-11-01T10:00:00Z#0' > "$H/hold.identity"
-ca 'yes' ask-q >/dev/null 2>&1
-check 'the same answer to the same call lifecycle keeps its request id' "$first" "$(grep -o 'nk-[0-9a-f]*' "$H/inbox.args")"
-
-call_home
-echo 1 > "$H/inbox.rc"
-err=$(ca '1 Store-only batch 1' ask-q 2>&1 >/dev/null); rc=$?
-check 'call-answer exits 1 when the note cannot be filed, saying the answer is recorded' "1|yes" "$rc|$(case "$err" in *recorded*) echo yes ;; *) echo no ;; esac)"
-
-call_home
-printf 'count: 0\ntasks[0]{id,state,kind,repo,title,created,hold_kind,hold_until,hold_reason,blocked_by,body}:\n' > "$H/tasks.txt"
-f fleet "$H/notes.md" >/dev/null
-f fleet "$H/notes.md" >/dev/null
-before=$(wc -l < "$H/tasks.runs" | tr -d ' ')
-ca 'go' ask-q >/dev/null 2>&1
-f fleet "$H/notes.md" >/dev/null
-after=$(wc -l < "$H/tasks.runs" | tr -d ' ')
-check 'a recorded answer drops the 30 s backlog cache: the next fleet read sees the call closed' '1 2' "$before $after"
 
 # write_json from two processes at once: each write lands whole, none fails on a shared temporary file.
 home

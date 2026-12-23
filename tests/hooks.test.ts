@@ -40,19 +40,14 @@ const bridge: {
   argv: string[][]
   pending: { request: string; text: string; by: string; task: string }[]
   answers: { request: string; answer: unknown }[]
-  fleet: { rows: Record<string, unknown>[]; calls: number }
+  fleet: { rows: Record<string, unknown>[] }
   crew: string
-  // The argv after `call-answer` and the answer on stdin, each time; callFails: why the bridge refuses them, when it does.
-  callAnswers: { argv: string[]; stdin: string }[]
-  callFails: string | undefined
-  // When set, call-answer answers only once this settles: the write is still in flight until then.
-  callHold: Promise<void> | undefined
   // When set, status exits 1 with this on stderr.
   statusError: string | undefined
-  // The request ids notify and call-answer printed, in order; when firstmate acknowledged each (UTC), for picked.
+  // The request ids notify printed, in order; when firstmate acknowledged each (UTC), for picked.
   requests: string[]
   picked: Record<string, string>
-} = { links: {}, notified: [], calls: [], argv: [], pending: [], answers: [], fleet: { rows: [], calls: 0 }, crew: '', callAnswers: [], callFails: undefined, callHold: undefined, statusError: undefined, requests: [], picked: {} }
+} = { links: {}, notified: [], calls: [], argv: [], pending: [], answers: [], fleet: { rows: [] }, crew: '', statusError: undefined, requests: [], picked: {} }
 // The request id the fake bridge prints for its nth note.
 const requestOf = (n: number) => `nk-${String(n).padStart(16, '0')}`
 // What the fake Laya answers; left undefined, the call fails.
@@ -107,11 +102,8 @@ function engine(
   bridge.argv = []
   bridge.pending = []
   bridge.answers = []
-  bridge.fleet = { rows: [], calls: 0 }
+  bridge.fleet = { rows: [] }
   bridge.crew = ''
-  bridge.callAnswers = []
-  bridge.callFails = undefined
-  bridge.callHold = undefined
   bridge.statusError = undefined
   bridge.requests = []
   bridge.picked = {}
@@ -188,17 +180,9 @@ function engine(
       bridge.argv.push([...e.argv])
       if (e.argv[1] === 'notify') bridge.notified.push(e.init?.stdin ?? '')
       if (e.argv[1] === 'answer') bridge.answers.push({ request: e.argv[2] ?? '', answer: JSON.parse(e.init?.stdin ?? '') })
-      if (e.argv[1] === 'call-answer') {
-        bridge.callAnswers.push({ argv: e.argv.slice(2), stdin: e.init?.stdin ?? '' })
-        await bridge.callHold
-        if (bridge.callFails !== undefined) return { value: { exitCode: 1, stdout: '', stderr: `notes-keeping-bridge: ${bridge.callFails}\n`, isStdoutTruncated: false, isStderrTruncated: false } }
-        // As firstmate's intake does: the call is answered, and the next fleet read says so.
-        bridge.fleet = { ...bridge.fleet, rows: bridge.fleet.rows.map(row => (row.task === e.argv[2] && typeof row.call === 'object' ? { ...row, call: { ...(row.call as object), state: 'answered' } } : row)) }
-      }
-      if (e.argv[1] === 'notify' || e.argv[1] === 'call-answer') {
+      if (e.argv[1] === 'notify') {
         bridge.requests.push(requestOf(bridge.requests.length + 1))
-        const intake = e.argv[1] === 'call-answer' ? `closed: ${e.argv[2]}\nanswers: closed=1 skipped=0\n` : ''
-        return { value: { exitCode: 0, stdout: `${intake}request_id=${bridge.requests.at(-1)}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+        return { value: { exitCode: 0, stdout: `request_id=${bridge.requests.at(-1)}\n`, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
       }
       if (e.argv[1] === 'picked') {
         const stdout = JSON.stringify(Object.fromEntries(e.argv.slice(2).map(request => [request, bridge.picked[request] ?? null])))
@@ -4007,12 +3991,10 @@ function fleetRow(task: string, extra: Record<string, unknown> = {}): Record<str
 const SECONDS = Math.floor(new Date(2026, 9, 26, 10, 58).getTime() / 1000)
 const FLEET = {
   rows: [
-    fleetRow('decide-x', { kind: 'captain', title: 'Harness decisions', word: 'call', at: SECONDS - 7200, flag: '!', waiting: 'you: D1 learned facts', window: null, live: false, answer: 'origin-x decide-x', origin: 'origin-x' }),
     fleetRow('ask', { title: 'Sentry injected filter', word: 'decision', at: SECONDS - 120, flag: '?', waiting: 'firstmate: new PR body', pr: 'https://x/pull/27970', answer: 'ask pr-body' }),
     fleetRow('run-a', { title: 'OpenUI POC', at: SECONDS - 60, waiting: 'worker: implementing', todos: ['ab12cd3'] }),
     fleetRow('old', { word: 'done', at: SECONDS - 900000, waiting: 'PR https://x/pull/1', live: false, gone: true }),
   ],
-  calls: 2,
 }
 
 async function work($: Engine, on: On, selection: () => string | undefined = () => undefined, extra: Fs = {}) {
@@ -4028,10 +4010,6 @@ async function work($: Engine, on: On, selection: () => string | undefined = () 
   return { clock, git, ui, fs }
 }
 
-const LINKED_CALL = fleetRow('decide-x', {
-  kind: 'captain', title: 'Harness decisions', word: 'call', at: SECONDS - 7200, flag: '!', waiting: 'you: D1 learned facts', window: null, live: false,
-  answer: 'origin-x decide-x', origin: 'origin-x', todos: ['ab12cd3'], call: { question: 'Post the reply as drafted?', options: [], at: SECONDS - 7200, state: 'open' },
-})
 const LINKED_WORKER = fleetRow('run-a', {
   title: 'OpenUI POC', at: SECONDS - 60, waiting: 'worker: implementing', todos: ['ab12cd3'], report: '/fm/data/run-a/report.md', pr: 'https://github.com/acme/webapp/pull/28276',
   summary: { title: 'OpenUI POC', outcome: 'table built, PR open', ask: null, at: SECONDS - 60 },
@@ -4039,7 +4017,7 @@ const LINKED_WORKER = fleetRow('run-a', {
 
 async function linkedWith($: Engine, on: On, rows: Record<string, unknown>[], extra: Fs = {}, selection: () => string | undefined = () => undefined) {
   const { clock, ui, fs } = await work($, on, selection, extra)
-  bridge.fleet = { rows, calls: 0, gone: 0 }
+  bridge.fleet = { rows }
   await clock.advance(5_000)
   await flush()
   await run($, 'show')
@@ -4050,13 +4028,56 @@ async function linked($: Engine, on: On, rows: Record<string, unknown>[]) {
   return (await linkedWith($, on, rows)).pane
 }
 
-test('a to-do carries its work: a worker line per linked worker, then "! your call: ..." per open call linked to it, with its age at the right edge', async ($, on) => {
-  const pane = await linked($, on, [LINKED_CALL, LINKED_WORKER])
-  const texts = [...(await pane.findAll({ type: 'Text' })).map(found => found.text), ...(await pane.findAll({ type: 'Button' })).map(found => String(found.props.label ?? ''))]
-  const worker = texts.indexOf('      worker working 1m · table built, PR open · PR webapp#28276')
-  const call = texts.indexOf(`${'    ! your call: post the reply as drafted?'.padEnd(89 - 'open · 2h · a: answer'.length)}open · 2h · a: answer`)
-  expect(worker).toBeGreaterThan(-1)
-  expect(call).toBeGreaterThan(worker)
+test('a to-do carries its work: a worker line per linked worker', async ($, on) => {
+  const pane = await linked($, on, [LINKED_WORKER])
+  expect(await pane.find({ type: 'Text', text: '      worker working 1m · table built, PR open · PR webapp#28276' })).toBeDefined()
+  await pane.unmount()
+})
+
+// The plugin and the bridge update apart: a bridge from before calls left the plugin still prints them.
+test('captain calls an older bridge still reports are shown nowhere: no line, card, count, key, status line or notification', async ($, on) => {
+  const call = { question: 'Post the reply as drafted?', options: ['Post it', 'Wait'], at: SECONDS - 7200, state: 'open' }
+  const held = (task: string, extra: Record<string, unknown>) =>
+    fleetRow(task, { kind: 'captain', title: 'Harness decisions', word: 'call', at: SECONDS - 7200, flag: '!', waiting: 'you: D1 learned facts', window: null, live: false, answer: `origin-x ${task}`, origin: 'origin-x', call, trail: [], ...extra })
+  const { clock, ui } = await work($, on, undefined, { '/fm/data/run-a/report.md': '# OpenUI POC\n' })
+  const old = {
+    rows: [
+      held('decide-x', { todos: ['ab12cd3'] }),
+      held('lone-y', {}),
+      held('ans-a', { todos: ['ab12cd3'], flag: '', call: { ...call, state: 'answered' }, trail: [{ at: null, who: 'you', text: 'post it' }] }),
+      LINKED_WORKER,
+      fleetRow('run-b', { title: 'Loose worker', at: SECONDS - 60, waiting: 'worker: implementing' }),
+    ],
+    calls: 3,
+    closedToday: 2,
+    closed: [{ task: 'moot-a', title: 'Moot A', evidence: 'fix-b shipped the change' }],
+  }
+  bridge.fleet = old
+  await clock.advance(5_000)
+  await flush()
+  await run($, 'show')
+  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
+  const traces = async () => {
+    const buttons = await pane.findAll({ type: 'Button' })
+    const texts = [...(await pane.findAll({ type: 'Text' })).map(found => found.text ?? ''), ...buttons.map(found => String(found.props.label ?? ''))]
+    return [...texts.filter(text => /\bcalls?\b|answer|Harness decisions|Post the reply|Needs you|Moot A/i.test(text)), ...buttons.filter(button => button.props.hotkey === 'a').map(button => String(button.key))]
+  }
+  expect((await pane.find({ key: 'view:todos' }))?.props).toMatchObject({ label: 'Todos' })
+  expect(await pane.find({ type: 'Text', text: 'Not on a to-do: 1 worker' })).toBeDefined()
+  expect(await traces()).toEqual([])
+  await openItem(pane)
+  expect(await pane.find({ type: 'Text', text: 'Worker · working 1m' })).toBeDefined()
+  expect(await traces()).toEqual([])
+  await pane.press({ key: 'item:report' })
+  expect(await pane.find({ key: 'work:report-text' })).toBeDefined()
+  expect(await traces()).toEqual([])
+  await pane.press({ key: 'view:back' })
+  await pane.press({ key: 'view:back' })
+  await pane.press({ key: 'view:work' })
+  expect(await pane.find({ key: 'work:run-b' })).toBeDefined()
+  expect(await traces()).toEqual([])
+  expect(ui.notices).toEqual([])
+  expect(ui.status.at(-1)).toBeUndefined()
   await pane.unmount()
 })
 
@@ -4074,38 +4095,14 @@ async function openItem(pane: Awaited<ReturnType<typeof linked>>) {
   await pane.press({ key: String(open?.key) })
 }
 
-const OPTIONS = { ...LINKED_CALL, call: { question: 'Send the proposal to the client?', options: ['Store-only batch 1 (recommended)', 'Measure first only'], at: SECONDS - 7200, state: 'open' } }
 
-test('the Item view of a to-do carries its call card, numbered options on 1-9, and its worker block; 1 sends "1 <option>" to firstmate at once', async ($, on) => {
-  const { pane, ui } = await linkedWith($, on, [OPTIONS, LINKED_WORKER])
+test('the Item view of a to-do carries its worker block: state and age, report title, outcome; no task id, no path, no missing field', async ($, on) => {
+  const pane = await linked($, on, [LINKED_WORKER])
   await openItem(pane)
   const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text)
-  const card = texts.indexOf('! Your call · open · asked 2h ago')
-  expect(texts.slice(card, card + 2)).toEqual(['! Your call · open · asked 2h ago', '  Send the proposal to the client?'])
-  expect((await pane.find({ key: 'call:decide-x:1' }))?.props).toMatchObject({ hotkey: '1', label: 'Store-only batch 1 (recommended)' })
-  expect((await pane.find({ key: 'call:decide-x:2' }))?.props).toMatchObject({ hotkey: '2', label: 'Measure first only' })
   const worker = texts.indexOf('Worker · working 1m')
   expect(texts.slice(worker, worker + 3)).toEqual(['Worker · working 1m', '  OpenUI POC', '  Outcome: table built, PR open'])
   expect(texts.some(text => /run-a|report\.md|PR none|no linked todo/.test(text ?? ''))).toBe(false)
-  await pane.press({ key: 'call:decide-x:1' })
-  await flush()
-  expect(ui.fills).toEqual([])
-  expect(bridge.callAnswers).toEqual([{ argv: ['decide-x'], stdin: '1 Store-only batch 1 (recommended)' }])
-  expect(ui.status.at(-1) ?? '').not.toContain('queued')
-  await pane.unmount()
-})
-
-test('a on the Item view opens the answer field for its call; Enter sends the answer to firstmate at once, it does not fill the prompt', async ($, on) => {
-  const { pane, ui } = await linkedWith($, on, [LINKED_CALL])
-  await openItem(pane)
-  expect((await pane.find({ key: 'call:answer' }))?.props).toMatchObject({ hotkey: 'a' })
-  await pane.press({ key: 'call:answer' })
-  expect((await pane.find({ key: 'call:reply:decide-x' }))?.type).toBe('Input')
-  await pane.input({ key: 'call:reply:decide-x', text: 'post it' })
-  await flush()
-  expect(ui.fills).toEqual([])
-  expect(bridge.callAnswers).toEqual([{ argv: ['decide-x'], stdin: 'post it' }])
-  expect(await pane.find({ key: 'call:reply:decide-x' })).toBeUndefined()
   await pane.unmount()
 })
 
@@ -4131,23 +4128,17 @@ test('the Item view shows the last three status changes of the item from # Logs,
   await pane.unmount()
 })
 
-test('v on a to-do reads its worker report: no line starts with a path, the head names the kind and the to-do, Needs is pinned while its call is open, b goes back to the list', async ($, on) => {
+test('v on a to-do reads its worker report: no line starts with a path, the head names the kind and the to-do, b goes back to the list', async ($, on) => {
   const report = '/fm/data/run-a/report.md'
   const worker = { ...LINKED_WORKER, kind: 'scout', summary: { title: 'OpenUI POC', outcome: 'table built, PR open', ask: 'Pick the table layout.', at: SECONDS - 60 } }
-  const { pane, ui } = await linkedWith($, on, [LINKED_CALL, worker], { [report]: '# OpenUI POC\n\nOutcome: table built, PR open\n' })
+  const { pane } = await linkedWith($, on, [worker], { [report]: '# OpenUI POC\n\nOutcome: table built, PR open\n' })
   expect((await pane.find({ key: 'todo:report' }))?.props).toMatchObject({ hotkey: 'v' })
   await pane.press({ key: 'todo:report' })
   const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text ?? '')
   expect(texts.filter(text => text.startsWith('/'))).toEqual([])
   expect(texts).toContain(`${'OpenUI POC'.padEnd(89 - '1m ago · b: back'.length)}1m ago · b: back`)
   expect(texts).toContain('scout · to-do: Build the table [ ]')
-  expect(texts).toContain(`${'! Needs you: Pick the table layout.'.padEnd(89 - 'a: answer'.length)}a: answer`)
   expect((await pane.find({ key: 'work:report-text' }))?.props).toMatchObject({ text: '# OpenUI POC\n\nOutcome: table built, PR open\n' })
-  await pane.press({ key: 'work:answer' })
-  await pane.input({ key: 'work:reply:decide-x', text: 'the wide one' })
-  await flush()
-  expect(ui.fills).toEqual([])
-  expect(bridge.callAnswers.map(one => one.stdin)).toEqual(['the wide one'])
   await pane.press({ key: 'view:back' })
   expect(await pane.find({ key: 'todo:report' })).toBeDefined()
   await pane.unmount()
@@ -4164,7 +4155,7 @@ async function drawsKey(pane: Awaited<ReturnType<typeof linked>>, key: string): 
 test('a row without a PR draws no u anywhere: Todos, the Item view, the reader, the Work view; no view draws a dim hint naming keys', async ($, on) => {
   const report = '/fm/data/run-a/report.md'
   const worker = { ...LINKED_WORKER, pr: null }
-  const { pane } = await linkedWith($, on, [LINKED_CALL, worker, FLEET.rows[1] as Record<string, unknown>], { [report]: '# OpenUI POC\n' })
+  const { pane } = await linkedWith($, on, [worker, FLEET.rows[0] as Record<string, unknown>], { [report]: '# OpenUI POC\n' })
   expect(await drawsKey(pane, 'u')).toBe(false)
   expect(await pane.find({ type: 'Text', text: /^j and k select/ })).toBeUndefined()
   await openItem(pane)
@@ -4197,208 +4188,17 @@ test('the Item view keys act on the to-do: v reads the report, e opens it in the
   await pane.unmount()
 })
 
-test('a on a to-do with an open call opens its card with the answer field', async ($, on) => {
-  const { pane, ui } = await linkedWith($, on, [LINKED_CALL])
-  expect((await pane.find({ key: 'todo:answer' }))?.props).toMatchObject({ hotkey: 'a' })
-  await pane.press({ key: 'todo:answer' })
-  expect(await pane.find({ type: 'Text', text: '! Your call · open · asked 2h ago' })).toBeDefined()
-  await pane.input({ key: 'call:reply:decide-x', text: 'post it' })
-  await flush()
-  expect(ui.fills).toEqual([])
-  expect(bridge.callAnswers.map(one => one.stdin)).toEqual(['post it'])
-  await pane.unmount()
-})
 
-const RECORDED_ROW = /^- \S+ \| captain \| recorded \| - \| - \| nk-[0-9a-f]{16} answer decide-x: 1 Store-only batch 1 \(recommended\)$/
-const SECOND = fleetRow('decide-y', {
-  kind: 'captain', title: 'Second call', word: 'call', at: SECONDS - 3600, flag: '!', waiting: 'you: D2', window: null, live: false, answer: 'origin-x decide-y', origin: 'origin-x', todos: ['ab12cd3'],
-  call: { question: 'Merge it now?', options: ['Now', 'Later'], at: SECONDS - 3600, state: 'open' },
-})
-
-test('an answer to a call never enters the queue: it goes to firstmate at once, one recorded row with the request id of its note, the fleet read again; the next message carries none of it', async ($, on) => {
-  const sent = submitting(on)
-  const { pane, ui, fs } = await linkedWith($, on, [OPTIONS])
-  await openItem(pane)
-  const fleets = bridge.calls.filter(verb => verb === 'fleet').length
-  await pane.press({ key: 'call:decide-x:1' })
-  await flush()
-  expect(bridge.callAnswers).toEqual([{ argv: ['decide-x'], stdin: '1 Store-only batch 1 (recommended)' }])
-  expect((await pane.find({ key: 'view:queue' }))?.props).toMatchObject({ label: 'Queue (0)' })
-  expect(ui.status.at(-1) ?? '').not.toContain('queued')
-  const rows = logsOf(fs[BOUND]).filter(row => row.includes('| recorded |'))
-  expect(rows).toHaveLength(1)
-  expect(rows[0]).toMatch(RECORDED_ROW)
-  expect(rows[0]).toContain(bridge.requests.at(-1) ?? 'none')
-  expect(logsOf(fs[BOUND]).filter(row => row.includes('| answer |'))).toEqual([])
-  expect(bridge.calls.filter(verb => verb === 'fleet').length).toBeGreaterThan(fleets)
-  await submit($, 'carry on')
-  await flush()
-  expect(sent.at(-1)?.text).toBe('carry on')
-  expect(ui.fills).toEqual([])
-  expect(bridge.callAnswers).toHaveLength(1)
-  expect(sections(fs[BOUND] ?? '').chat).not.toContain('Store-only')
-  await pane.unmount()
-})
-test('a queued reply and an answer to a call: the reply rides in the prompt and # Chat, the answer goes to the bridge only, once', async ($, on) => {
-  const sent = submitting(on)
-  const { pane, fs } = await linkedWith($, on, [OPTIONS], {}, () => 'brown fox')
-  await run($, 'reply Too slow')
-  await openItem(pane)
-  await pane.press({ key: 'call:decide-x:1' })
-  await submit($, 'carry on')
-  await flush()
-  expect(sent.at(-1)?.text).toBe('[AI_AGENT] brown fox\n[USER] Too slow\n\ncarry on')
-  expect(sections(fs[BOUND] ?? '').chat).toContain('[USER] Too slow')
-  expect(sections(fs[BOUND] ?? '').chat).not.toContain('Store-only')
-  expect(bridge.callAnswers).toHaveLength(1)
-  await pane.unmount()
-})
-
-test('an answer the bridge refuses is neither queued nor recorded: a toast gives the reason and the answer field stays open', async ($, on) => {
-  const { pane, ui, fs } = await linkedWith($, on, [OPTIONS])
-  await openItem(pane)
-  bridge.callFails = 'fm-captain-hold.sh answers: skipped: decide-x (already closed)'
-  await pane.press({ key: 'call:answer' })
-  await pane.input({ key: 'call:reply:decide-x', text: 'post it' })
-  await flush()
-  const told = ui.toasts.filter(text => text.includes('decide-x'))
-  expect(told).toHaveLength(1)
-  expect(told[0]).toContain('already closed')
-  expect((await pane.find({ key: 'call:reply:decide-x' }))?.type).toBe('Input')
-  expect((await pane.find({ key: 'view:queue' }))?.props).toMatchObject({ label: 'Queue (0)' })
-  expect(logsOf(fs[BOUND]).filter(row => row.includes('| recorded |'))).toEqual([])
-  bridge.callFails = undefined
-  await pane.input({ key: 'call:reply:decide-x', text: 'post it' })
-  await flush()
-  expect(bridge.callAnswers).toHaveLength(2)
-  expect(logsOf(fs[BOUND]).filter(row => row.includes('| recorded |'))).toHaveLength(1)
-  await pane.unmount()
-})
-// A call-answer the fake bridge holds until the returned release runs.
-function holdCallAnswer(): () => void {
-  let release = () => {}
-  bridge.callHold = new Promise<void>(resolve => {
-    release = resolve
-  })
-  return release
-}
-
-test('a picked option or a typed answer shows the call answered at once, before the bridge has written it', async ($, on) => {
-  const { pane } = await linkedWith($, on, [OPTIONS, SECOND])
-  await openItem(pane)
-  const release = holdCallAnswer()
-  const picked = pane.press({ key: 'call:decide-x:1' })
-  await flush()
-  expect(bridge.callAnswers).toHaveLength(1)
-  expect(await pane.find({ key: 'call:decide-x:1' })).toBeUndefined()
-  expect(await pane.find({ type: 'Text', text: /^! Your call · answered/ })).toBeDefined()
-  expect((await pane.find({ key: 'call:decide-y:1' }))?.props).toMatchObject({ hotkey: '1' })
-  await pane.press({ key: 'call:answer' })
-  const typed = pane.input({ key: 'call:reply:decide-y', text: 'merge it' })
-  await flush()
-  expect(bridge.callAnswers).toHaveLength(1)
-  expect(await pane.find({ key: 'call:reply:decide-y' })).toBeUndefined()
-  expect(await pane.find({ key: 'call:decide-y:1' })).toBeUndefined()
-  release()
-  await picked
-  await typed
-  await flush()
-  expect(bridge.callAnswers.map(one => one.stdin)).toEqual(['1 Store-only batch 1 (recommended)', 'merge it'])
-  expect(await pane.find({ key: 'call:decide-x:1' })).toBeUndefined()
-  expect(await pane.find({ key: 'call:decide-y:1' })).toBeUndefined()
-  await pane.unmount()
-})
-
-test('an answer the bridge refuses after it was shown sent rolls back: the call is open again, a typed answer is back in its field, a toast names the error', async ($, on) => {
-  const { pane, ui } = await linkedWith($, on, [OPTIONS])
-  await openItem(pane)
-  bridge.callFails = 'fm-captain-hold.sh answers: skipped: decide-x (already closed)'
-  let release = holdCallAnswer()
-  const picked = pane.press({ key: 'call:decide-x:1' })
-  await flush()
-  expect(await pane.find({ key: 'call:decide-x:1' })).toBeUndefined()
-  release()
-  await picked
-  await flush()
-  expect((await pane.find({ key: 'call:decide-x:1' }))?.props).toMatchObject({ hotkey: '1' })
-  expect(ui.toasts.filter(text => text.includes('decide-x') && text.includes('already closed'))).toHaveLength(1)
-  release = holdCallAnswer()
-  await pane.press({ key: 'call:answer' })
-  const typed = pane.input({ key: 'call:reply:decide-x', text: 'post it' })
-  await flush()
-  expect(await pane.find({ key: 'call:reply:decide-x' })).toBeUndefined()
-  release()
-  await typed
-  await flush()
-  expect((await pane.find({ key: 'call:reply:decide-x' }))?.props).toMatchObject({ value: 'post it' })
-  expect((await pane.find({ key: 'call:decide-x:1' }))?.props).toMatchObject({ hotkey: '1' })
-  expect(ui.toasts.filter(text => text.includes('decide-x') && text.includes('already closed'))).toHaveLength(2)
-  await pane.unmount()
-})
-test('an answer to a held work item, not a question, goes with --release so the work resumes', async ($, on) => {
-  const { pane } = await linkedWith($, on, [{ ...OPTIONS, kind: 'ship' }])
-  await openItem(pane)
-  await pane.press({ key: 'call:decide-x:1' })
-  await flush()
-  expect(bridge.callAnswers.map(one => one.argv)).toEqual([['decide-x', '--release']])
-  await pane.unmount()
-})
-
-test('an answer past the 512 characters the record keeps is not sent: a toast says so and the field stays open; 512 is sent', async ($, on) => {
-  const { pane, ui } = await linkedWith($, on, [OPTIONS])
-  await openItem(pane)
-  await pane.press({ key: 'call:answer' })
-  await pane.input({ key: 'call:reply:decide-x', text: 'x'.repeat(513) })
-  expect(ui.toasts.filter(text => text.includes('513 characters') && text.includes('512'))).toHaveLength(1)
-  expect(bridge.callAnswers).toEqual([])
-  expect((await pane.find({ key: 'call:reply:decide-x' }))?.type).toBe('Input')
-  await pane.input({ key: 'call:reply:decide-x', text: 'y'.repeat(512) })
-  await flush()
-  expect(bridge.callAnswers.map(one => one.stdin)).toEqual(['y'.repeat(512)])
-  await pane.unmount()
-})
-
-test('with two open calls on a to-do, answering the first hands the option keys and a to the second', async ($, on) => {
-  const { pane } = await linkedWith($, on, [OPTIONS, SECOND])
-  await openItem(pane)
-  expect((await pane.find({ key: 'call:decide-x:1' }))?.props).toMatchObject({ hotkey: '1' })
-  expect((await pane.find({ key: 'call:decide-y:1' }))?.props.hotkey).toBeUndefined()
-  await pane.press({ key: 'call:decide-x:1' })
-  await flush()
-  expect((await pane.find({ key: 'call:decide-y:1' }))?.props).toMatchObject({ hotkey: '1' })
-  expect((await pane.find({ key: 'call:answer' }))?.props).toMatchObject({ hotkey: 'a' })
-  await pane.press({ key: 'call:decide-y:2' })
-  await flush()
-  expect(bridge.callAnswers).toEqual([
-    { argv: ['decide-x'], stdin: '1 Store-only batch 1 (recommended)' },
-    { argv: ['decide-y'], stdin: '2 Later' },
-  ])
-  await pane.unmount()
-})
 
 // Claude Code's terminal keeps an Input's text by its key, across redraws and after the field is gone (2.1.319), so a
-// field one call shares with another opens holding what was typed into the other.
-test('each call has its own answer field: after answering one call, the next call opens a field under another key', async ($, on) => {
-  const { pane } = await linkedWith($, on, [OPTIONS, SECOND])
-  await openItem(pane)
-  await pane.press({ key: 'call:answer' })
-  const first = (await pane.find({ type: 'Input' }))?.key
-  expect(first).toBeDefined()
-  await pane.input({ key: String(first), text: 'post it' })
-  await flush()
-  expect(bridge.callAnswers).toEqual([{ argv: ['decide-x'], stdin: 'post it' }])
-  await pane.press({ key: 'call:answer' })
-  const second = (await pane.find({ type: 'Input' }))?.key
-  expect(second).toBeDefined()
-  expect(second).not.toBe(first)
-  await pane.input({ key: String(second), text: 'merge it' })
-  await flush()
-  expect(bridge.callAnswers.map(one => one.argv[0])).toEqual(['decide-x', 'decide-y'])
-  await pane.unmount()
-})
+// field one row shares with another opens holding what was typed into the other.
+const OTHER_ASK = fleetRow('ask-b', { title: 'Second ask', word: 'decision', at: SECONDS - 300, flag: '?', waiting: 'firstmate: pick a name', answer: 'ask-b name' })
 
 test('each Work view row has its own answer field: the next row opens a field under another key', async ($, on) => {
-  await work($, on)
+  const { clock } = await work($, on)
+  bridge.fleet = { rows: [...FLEET.rows, OTHER_ASK] }
+  await clock.advance(5_000)
+  await flush()
   await run($, 'show')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
   await pane.press({ key: 'view:work' })
@@ -4407,7 +4207,7 @@ test('each Work view row has its own answer field: the next row opens a field un
   const first = (await pane.find({ type: 'Input' }))?.key
   expect(first).toBeDefined()
   await pane.input({ key: String(first), text: 'ship the new body' })
-  await ring($, 'work:decide-x')
+  await ring($, 'work:ask-b')
   await pane.press({ key: 'work:answer' })
   const second = (await pane.find({ type: 'Input' }))?.key
   expect(second).toBeDefined()
@@ -4421,134 +4221,36 @@ test('each Work view row has its own answer field: the next row opens a field un
 async function focusables(pane: Awaited<ReturnType<typeof linked>>): Promise<string[]> {
   return (await pane.findAll({})).filter(one => one.type === 'Button' || one.type === 'Input' || one.type === 'Select').map(one => String(one.key))
 }
-const THIRD = fleetRow('decide-z', {
-  kind: 'captain', title: 'Third call', word: 'call', at: SECONDS - 60, flag: '!', waiting: 'you: D3', window: null, live: false, answer: 'origin-x decide-z', origin: 'origin-x', todos: ['ab12cd3'],
-  call: { question: 'Close it?', options: ['Yes', 'No'], at: SECONDS - 60, state: 'open' },
-})
 
-test('an open answer field keeps its place among the focusables while firstmate changes the panel: the unread badge comes, a new call opens', async ($, on) => {
-  const { pane, clock } = await linkedWith($, on, [OPTIONS, SECOND])
-  await openItem(pane)
-  await pane.press({ key: 'call:decide-x:1' })
-  await flush()
-  await pane.press({ key: 'call:answer' })
+test('an open answer field keeps its place among the focusables while firstmate changes the panel: the unread badge comes, a worker row comes', async ($, on) => {
+  const { clock } = await work($, on, undefined, { [BOUND]: withLogs([recordedAgo(4, R1, 'Ship the bridge')]) })
+  await run($, 'show')
+  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
+  await pane.press({ key: 'view:work' })
+  await ring($, 'work:ask')
+  await pane.press({ key: 'work:answer' })
   const field = String((await pane.find({ type: 'Input' }))?.key)
   const at = (await focusables(pane)).indexOf(field)
   expect(at).toBeGreaterThan(-1)
+  expect(await pane.find({ key: 'unread' })).toBeUndefined()
+  bridge.fleet = { rows: [OTHER_ASK, ...FLEET.rows] }
   await clock.advance(5 * 60_000)
   await flush()
   expect(await pane.find({ key: 'unread' })).toBeDefined()
-  expect((await focusables(pane)).indexOf(field)).toBe(at)
-  bridge.fleet = { ...bridge.fleet, rows: [...bridge.fleet.rows, THIRD] }
-  await clock.advance(5_000)
-  await flush()
-  expect(await pane.find({ key: 'call:decide-z:1' })).toBeDefined()
+  expect(await pane.find({ key: 'work:ask-b' })).toBeDefined()
   expect((await focusables(pane)).indexOf(field)).toBe(at)
   await pane.unmount()
 })
 
-test('the Item view names its keys while a call waits: options, a and b, and that the answer goes to firstmate at once', async ($, on) => {
-  const { pane } = await linkedWith($, on, [OPTIONS])
-  await openItem(pane)
-  const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text ?? '')
-  expect(texts).toContain('1-9 pick an option · a write your own · your answer goes to firstmate at once · b back')
-  await pane.unmount()
-})
 
-test('the call line in the Todos list opens the call card with the answer field; the answer goes at once and no line says it is queued', async ($, on) => {
-  const { pane } = await linkedWith($, on, [OPTIONS])
-  const line = (await pane.findAll({ type: 'Button' })).find(button => String(button.key).startsWith('callline:'))
-  expect(line).toBeDefined()
-  await pane.press({ key: String(line?.key) })
-  expect(await pane.find({ type: 'Text', text: '! Your call · open · asked 2h ago' })).toBeDefined()
-  expect((await pane.find({ key: 'call:reply:decide-x' }))?.type).toBe('Input')
-  await pane.input({ key: 'call:reply:decide-x', text: 'post it' })
-  await flush()
-  expect(bridge.callAnswers.map(one => one.stdin)).toEqual(['post it'])
-  await pane.press({ key: 'view:todos' })
-  const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text ?? '')
-  const buttons = (await pane.findAll({ type: 'Button' })).map(found => String(found.props.label ?? ''))
-  expect([...texts, ...buttons].filter(text => text.includes('queued'))).toEqual([])
-  await pane.unmount()
-})
-test('the Queue view holds no answer to a call: answered, the queue stays empty', async ($, on) => {
-  const { pane } = await linkedWith($, on, [OPTIONS])
-  await openItem(pane)
-  await pane.press({ key: 'call:decide-x:1' })
-  await flush()
-  await pane.press({ key: 'view:queue' })
-  expect((await pane.find({ key: 'view:queue' }))?.props).toMatchObject({ label: 'Queue (0)' })
-  expect(await pane.find({ type: 'Text', text: /^\[CALL\]/ })).toBeUndefined()
-  expect(await pane.find({ key: 'reply:0' })).toBeUndefined()
-  await pane.unmount()
-})
-const ANSWERED = fleetRow('ans-a', {
-  kind: 'captain', title: 'Send the proposal?', word: 'call', at: null, flag: '', window: null, live: false, answer: 't ans-a', origin: 't', todos: ['ab12cd3'],
-  call: { question: 'Send the cut-scope proposal to the client?', options: ['Store-only batch 1'], at: null, state: 'answered' },
-  trail: [
-    { at: null, who: 'you', text: '1, but measure for 1 week, not 2' },
-    { at: null, who: 'firstmate', text: 'recorded it' },
-    { at: SECONDS - 420, who: 'firstmate', text: 'sent it to the worker (message 002)' },
-    { at: SECONDS - 360, who: 'worker', text: 'read it' },
-  ],
-})
-const hhmm = (at: number) => new Date(at * 1000).toISOString().slice(11, 16)
-
-test('an answered call draws, in place of its call line, that you answered, when it reached the worker and that it read it', async ($, on) => {
-  const pane = await linked($, on, [ANSWERED])
-  const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text ?? '')
-  expect(texts).toContain('      you answered · reached the worker 7m ago · it read it')
-  expect(texts.filter(text => text.includes('your call'))).toEqual([])
-  expect((await pane.find({ key: 'view:todos' }))?.props).toMatchObject({ label: 'Todos' })
-  await pane.unmount()
-})
-
-test('the card of an answered call shows your words and the trail, time first; no option keys and no a', async ($, on) => {
-  const pane = await linked($, on, [ANSWERED])
-  await openItem(pane)
-  const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text ?? '')
-  const at = texts.indexOf('! Your call · answered')
-  expect(texts.slice(at, at + 6)).toEqual([
-    '! Your call · answered',
-    '  Send the cut-scope proposal to the client?',
-    '  You: "1, but measure for 1 week, not 2"',
-    '         firstmate recorded it',
-    `  ${hhmm(SECONDS - 420)}  firstmate sent it to the worker (message 002)`,
-    `  ${hhmm(SECONDS - 360)}  worker read it`,
-  ])
-  expect(await pane.find({ key: 'call:ans-a:1' })).toBeUndefined()
-  expect(await pane.find({ key: 'call:answer' })).toBeUndefined()
-  await pane.unmount()
-})
-
-test('calls closed today without you are counted under the list', async ($, on) => {
-  const { clock } = await work($, on)
-  bridge.fleet = { rows: [LINKED_WORKER], calls: 0, gone: 0, closedToday: 3, closed: [] }
-  await clock.advance(5_000)
-  await flush()
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect(await pane.find({ type: 'Text', text: 'Not on a to-do: nothing live · 3 calls closed without you today' })).toBeDefined()
-  await pane.unmount()
-})
-
-test('the refresh tick reads bridge fleet with the notes file; a live call that needs the captain pins the status line and notifies once', async ($, on) => {
-  const { clock, ui } = await work($, on)
+test('the refresh tick reads bridge fleet with the notes file', async ($, on) => {
+  await work($, on)
   expect(bridge.argv.filter(call => call[1] === 'fleet')).toEqual([[BRIDGE, 'fleet', BOUND]])
-  expect(ui.status.at(-1)).toBe('calls: 1 needs you · ctrl+q')
-  expect(ui.notices).toEqual([{ text: 'Harness decisions: D1 learned facts', title: 'Firstmate' }])
-  await clock.advance(5_000)
-  await flush()
-  expect(ui.notices).toHaveLength(1)
-  bridge.fleet = { rows: [], calls: 0 }
-  await clock.advance(5_000)
-  await flush()
-  expect(ui.status.at(-1)).toBeUndefined()
 })
 
 test("a ? row raises no notification and no status line: it is firstmate's move", async ($, on) => {
   const { clock, ui } = await work($, on)
-  bridge.fleet = { rows: [FLEET.rows[1] as Record<string, unknown>], calls: 0 }
+  bridge.fleet = { rows: [FLEET.rows[0] as Record<string, unknown>] }
   ui.notices.length = 0
   await clock.advance(5_000)
   await flush()
@@ -4556,18 +4258,12 @@ test("a ? row raises no notification and no status line: it is firstmate's move"
   expect(ui.status.at(-1)).toBeUndefined()
 })
 
-test('a queued reply and a call that needs the captain share the one status line', async ($, on) => {
-  const { ui } = await work($, on, () => 'brown fox')
-  await run($, 'reply Too slow')
-  expect(ui.status.at(-1)).toBe('notes: 1 reply queued, sent with your next message. Ctrl+q: edit, remove, send · calls: 1 needs you · ctrl+q')
-})
-
-test('the Todos tab carries the count of open calls, linked to a shown to-do or to none; Work is no tab, w under the list reaches the work without a to-do', async ($, on) => {
+test('Work is no tab, w under the list reaches the work without a to-do', async ($, on) => {
   await work($, on)
   await run($, 'show')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'view:todos' }))?.props).toMatchObject({ hotkey: 't', label: 'Todos (1!)' })
-  expect(await pane.find({ type: 'Text', text: 'Not on a to-do: 1 call, 1 worker' })).toBeDefined()
+  expect((await pane.find({ key: 'view:todos' }))?.props).toMatchObject({ hotkey: 't', label: 'Todos' })
+  expect(await pane.find({ type: 'Text', text: 'Not on a to-do: 1 worker' })).toBeDefined()
   expect((await pane.find({ key: 'view:work' }))?.props).toMatchObject({ hotkey: 'w', label: 'show' })
   expect(await pane.find({ key: 'show:todo' })).toBeDefined()
   await pane.press({ key: 'view:work' })
@@ -4575,9 +4271,8 @@ test('the Todos tab carries the count of open calls, linked to a shown to-do or 
   await pane.unmount()
 })
 
-test('with every call and live worker on a to-do, the Todos view draws no footer and no w', async ($, on) => {
-  const pane = await linked($, on, [LINKED_CALL, LINKED_WORKER])
-  expect((await pane.find({ key: 'view:todos' }))?.props).toMatchObject({ label: 'Todos (1!)' })
+test('with every live worker on a to-do, the Todos view draws no footer and no w', async ($, on) => {
+  const pane = await linked($, on, [LINKED_WORKER])
   expect(await pane.find({ type: 'Text', text: /^Not on a to-do/ })).toBeUndefined()
   expect(await pane.find({ key: 'view:work' })).toBeUndefined()
   await pane.unmount()
@@ -4597,42 +4292,37 @@ test('without a bridge the panel has no Work tab and runs no fleet read', async 
   await pane.unmount()
 })
 
-test('the Work view lists only the work no open to-do links, its calls and live workers; gone workers and calls closed without you are counted, 6 and x list them', async ($, on) => {
+test('the Work view lists only the work no open to-do links, its live workers; gone workers are counted, 6 lists them', async ($, on) => {
   const { clock } = await work($, on)
-  bridge.fleet = { ...FLEET, gone: 1, closedToday: 1, closed: [{ task: 'moot-a', title: 'Moot A', evidence: 'fix-b shipped the change' }] }
+  bridge.fleet = FLEET
   await clock.advance(5_000)
   await flush()
   await run($, 'show')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
   await pane.press({ key: 'view:work' })
   const rows = async () => (await pane.findAll({ type: 'Button' })).filter(button => FLEET.rows.some(row => `work:${row.task}` === button.key))
-  expect((await rows()).map(button => button.key)).toEqual(['work:decide-x', 'work:ask'])
+  expect((await rows()).map(button => button.key)).toEqual(['work:ask'])
   const labels = (await rows()).map(button => String(button.props.label))
-  expect(labels[0]).toMatch(/^! Harness decisions +call +2h  you: D1 learned facts$/)
-  expect(labels[1]).toMatch(/^\? Sentry injected filter +decision +2m  firstmate: new PR body$/)
+  expect(labels[0]).toMatch(/^\? Sentry injected filter +decision +2m  firstmate: new PR body$/)
   expect(await pane.find({ type: 'Text', text: /^Work without a to-do +read \d\d:\d\d UTC · b: back$/ })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: '1 worker gone without finishing · 1 call closed without you today' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: '1 worker gone without finishing' })).toBeDefined()
   expect(await pane.find({ key: 'work-show:you' })).toBeUndefined()
   expect(await pane.find({ type: 'Text', text: /State +Age +Waiting on/ })).toBeUndefined()
   expect((await pane.find({ key: 'work:gone' }))?.props).toMatchObject({ hotkey: '6' })
   await pane.press({ key: 'work:gone' })
-  expect((await rows()).map(button => button.key)).toEqual(['work:decide-x', 'work:ask', 'work:old'])
-  expect((await pane.find({ key: 'work:closed' }))?.props).toMatchObject({ hotkey: 'x' })
-  await pane.press({ key: 'work:closed' })
-  expect(await pane.find({ type: 'Text', text: '  Moot A · fix-b shipped the change' })).toBeDefined()
+  expect((await rows()).map(button => button.key)).toEqual(['work:ask', 'work:old'])
   await pane.unmount()
 })
 
-test('with every call and live worker on a to-do, the Work view says so', async ($, on) => {
+test('with every live worker on a to-do, the Work view says so', async ($, on) => {
   const { clock } = await work($, on)
-  bridge.fleet = { rows: [LINKED_CALL, LINKED_WORKER], calls: 0, gone: 0, closedToday: 1, closed: [] }
-  await clock.advance(5_000)
-  await flush()
   await run($, 'show')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
   await pane.press({ key: 'view:work' })
-  expect(await pane.find({ type: 'Text', text: 'Every live worker and open call is on a to-do.' })).toBeDefined()
-  expect(await pane.find({ key: 'work:gone' })).toBeUndefined()
+  bridge.fleet = { rows: [LINKED_WORKER] }
+  await clock.advance(5_000)
+  await flush()
+  expect(await pane.find({ type: 'Text', text: 'Every live worker is on a to-do.' })).toBeDefined()
   await pane.unmount()
 })
 
@@ -4654,7 +4344,7 @@ test('a on a ? row fills the prompt with "<task> <key>: <text>" for the captain 
 
 test('a is not offered on a row that waits on nobody but its worker', async ($, on) => {
   const { clock } = await work($, on)
-  bridge.fleet = { rows: [fleetRow('run-b', { at: SECONDS - 60, waiting: 'worker: implementing' })], calls: 0 }
+  bridge.fleet = { rows: [fleetRow('run-b', { at: SECONDS - 60, waiting: 'worker: implementing' })] }
   await clock.advance(5_000)
   await flush()
   await run($, 'show')
@@ -4690,7 +4380,7 @@ const REPORTED = fleetRow('cleanroom-poc', {
 
 test('a row in the Work view with a report carries its title, outcome and ask beneath it', async ($, on) => {
   const { clock } = await work($, on)
-  bridge.fleet = { rows: [...FLEET.rows, { ...REPORTED, live: true }], calls: 0 }
+  bridge.fleet = { rows: [...FLEET.rows, { ...REPORTED, live: true }] }
   await clock.advance(5_000)
   await flush()
   await run($, 'show')
@@ -4707,7 +4397,7 @@ test('a row in the Work view with a report carries its title, outcome and ask be
 test('v reads the report in the pane, even on a row with a PR; y there copies its path, u opens the PR, e opens the report in the editor, b goes back', async ($, on) => {
   shell.vars = { EDITOR: 'hx', TMUX: '/tmp/tmux-1/default,1,0' }
   const { clock, git, ui } = await work($, on, undefined, { [REPORT]: REPORT_TEXT })
-  bridge.fleet = { rows: [{ ...REPORTED, live: true }], calls: 0 }
+  bridge.fleet = { rows: [{ ...REPORTED, live: true }] }
   await clock.advance(5_000)
   await flush()
   await run($, 'show')
@@ -4735,7 +4425,7 @@ test('v reads the report in the pane, even on a row with a PR; y there copies it
 
 test('a report the pane cannot read says so and keeps e and y', async ($, on) => {
   const { clock } = await work($, on)
-  bridge.fleet = { rows: [{ ...REPORTED, live: true, summary: null }], calls: 0 }
+  bridge.fleet = { rows: [{ ...REPORTED, live: true, summary: null }] }
   await clock.advance(5_000)
   await flush()
   await run($, 'show')
@@ -4750,7 +4440,7 @@ test('a report the pane cannot read says so and keeps e and y', async ($, on) =>
 })
 
 test('j and k in the Item view open the next and previous shown to-do', async ($, on) => {
-  const { pane } = await linkedWith($, on, [LINKED_CALL], {
+  const { pane } = await linkedWith($, on, [LINKED_WORKER], {
     [BOUND]: setTodoFile('- [ ] **Build the table**: build the fleet table <!-- id:ab12cd3 -->\n- [x] **Old one**: done already <!-- id:cd34ef5 -->\n- [~] **Ship it**: ship the table <!-- id:ef56ab7 -->'),
   })
   await pane.press({ key: 'show:done' })
@@ -4801,28 +4491,6 @@ test('history with no other notes says so; a pick that matches none says so and 
   expect(fs[BOUND]).toBe(before)
 })
 
-test('an answer to a call while the bridge file is gone is not sent: one toast says so, nothing is recorded', async ($, on) => {
-  const { pane, ui, fs } = await linkedWith($, on, [OPTIONS])
-  await openItem(pane)
-  delete fs[BRIDGE]
-  await pane.press({ key: 'call:decide-x:1' })
-  await flush()
-  expect(bridge.callAnswers).toEqual([])
-  expect(ui.toasts.filter(text => text === 'notes-keeping: the bridge is not here, so the answer to decide-x was not sent.')).toHaveLength(1)
-  expect(logsOf(fs[BOUND]).filter(row => row.includes('| recorded |'))).toEqual([])
-  await pane.unmount()
-})
-
-test('a refused answer toast ends in "Nothing was sent."', async ($, on) => {
-  const { pane, ui } = await linkedWith($, on, [OPTIONS])
-  await openItem(pane)
-  bridge.callFails = 'no intake'
-  await pane.press({ key: 'call:decide-x:1' })
-  await flush()
-  expect(ui.toasts).toContain('notes-keeping: decide-x: no intake. Nothing was sent.')
-  await pane.unmount()
-})
-
 test('y in the Work details says why when the copy does not take, and copies nothing', async ($, on) => {
   const { ui } = await work($, on)
   await run($, 'show')
@@ -4849,7 +4517,6 @@ test('an answer on a ? row the prompt box refuses is told by a toast; nothing go
   ui.isFillable = false
   await pane.input({ key: 'work:reply:ask', text: 'ship the new body' })
   expect(ui.toasts).toContain('The prompt box cannot take the answer now.')
-  expect(bridge.callAnswers).toEqual([])
   await pane.unmount()
 })
 

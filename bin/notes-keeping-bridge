@@ -2,7 +2,7 @@
 """notes-keeping-bridge - links the notes-keeping todo list to this firstmate home's tasks.
 
 The notes-keeping plugin runs this file when it exists under the session root (config/ is gitignored, so only this
-home opted in). The plugin runs status, notify, pending, answer, fleet, call-answer and picked; firstmate the rest.
+home opted in). The plugin runs status, notify, pending, answer, fleet and picked; firstmate the rest.
 
   status <notes-file|->      print {"<item text>": {"status": "todo" | "blocked" | "paused" | "in-progress" | "done" | null, "task": "<id>"}}
                              Use "-" to supply a worklist snapshot on stdin.
@@ -10,7 +10,8 @@ home opted in). The plugin runs status, notify, pending, answer, fleet, call-ans
                              link made with --by carries a "by" field. blocked or paused: the task's latest block or pause,
                              whichever came last, came after its last state line and no outcome record is at or after it,
                              printed with a "reason" field.
-                             blocked: over any of the below, while a live captain hold (as fleet's flag "!") has the task
+                             blocked: over any of the below, while a live captain hold (hold_kind captain, not done, no
+                             unresolved blocker, no future hold_until, set under 14 days ago) has the task
                              as its id or origin, with "reason" "captain call: <its Question: line, else its title>";
                              not for an item <notes-file> holds as paused ([/]).
                              done: else state/<task>.pr-poll-merge-notified exists (firstmate saw its PR merge).
@@ -27,8 +28,8 @@ home opted in). The plugin runs status, notify, pending, answer, fleet, call-ans
                              several. A change line ends in [id:<id>] when the item has one. An added item's line is
                              followed by the whole [UPDATE] block it came from, each line indented four spaces, when
                              that block holds more than the item's text. Prints request_id=<request>, the note's request id.
-  picked <request>...        read-only: print {"<request>": "<UTC time>" | null} for each request id notify or call-answer
-                             printed: the time firstmate acknowledged that note (fm-inbox.sh drain --ack, which moves it
+  picked <request>...        read-only: print {"<request>": "<UTC time>" | null} for each request id notify printed:
+                             the time firstmate acknowledged that note (fm-inbox.sh drain --ack, which moves it
                              to state/inbox/handled/), read from the note's ctime; null while it is not acknowledged.
   link <task-id> <item> [--by <name>]
                              link the item to the task; the latest link for an item wins. <item> is id:<id> (the id a
@@ -56,44 +57,23 @@ home opted in). The plugin runs status, notify, pending, answer, fleet, call-ans
                              carries its "reason". Exits 1 when the file cannot be read.
   active                     print the notes file a session asked for pending updates within the last 15 seconds, the
                              latest when several did; exits 1 when none did.
-  fleet <notes-file>         read-only: print {"rows": [...], "calls": <n>, "gone": <n>, "closedToday": <n>, "closed": [...]}
-                             for the notes panel. A row per
-                             state/<task>.meta, per live captain hold, and per task linked to an open item of <notes-file>
-                             that has neither (from the backlog or data/done-archive.md: word finished when done or
-                             archived, else stopped; at its report's mtime, else its done date). Read from the metas, the
+  fleet <notes-file>         read-only: print {"rows": [...], "gone": <n>} for the notes panel. A row per
+                             state/<task>.meta, and per task linked to an open item of <notes-file> that has none (from
+                             the backlog or data/done-archive.md: word finished when done or archived, else stopped; at
+                             its report's mtime, else its done date). A captain hold is no row: a call on the captain is
+                             asked and answered in the conversation. Read from the metas, the
                              last state line of each state/<task>.status, one `tmux list-windows -a` and the backlog's
                              tasks (bin/fm-tasks-axi.sh list, read at most once per 30 seconds). todos: the open items, by
-                             id and in file order, whose latest link names the row's task or a hold's origin (and a meta's
+                             id and in file order, whose latest link names the row's task (and a meta's
                              todo=id:). A meta row whose window is not live is gone (gone: true, no flag, counted in
                              "gone") unless an item links it; a linked one is word finished after a done line, else gone.
-                             flag "!": a live captain hold (hold_kind captain, not done, no unresolved blocker, no future
-                             hold_until, set under 14 days ago) whose origin or own id is a shown meta row, or whose id or
-                             origin is linked to an item in <notes-file>; other live holds are only counted in calls.
                              flag "?": a last state line of needs-decision, blocked or failed, or a linked worker gone
                              without a done line. No prose sets a flag. A row's report is the .md path its last state line
-                             or hold reason names, else data/<task>/report.md when it exists; its summary is {"title",
+                             names, else data/<task>/report.md when it exists; its summary is {"title",
                              "outcome", "ask", "at"}: the # title and the Outcome: and Needs: lines of the report's first
-                             15 lines, or null. A hold row carries its call {"question", "options", "at", "state"}: the
-                             Question: line (else the title) and one option per Options: line. A captain task with a
-                             recorded Captain decision, not done, whose id or origin an open item links, is a call row
-                             with state answered, no flag, and a trail of {"at", "who", "text"} from records only: the
-                             decision, its Resolution recorded stamp, the inbox message its Routed to: <task> <NNN> line
-                             names, that message in handled/, and the routed task's next state line. closed: the captain
-                             tasks closed today (UTC) by a Resolution mode other than answered or released, each
-                             {"task", "title", "evidence"}.
+                             15 lines, or null.
   waiting <task-id> <text>   firstmate's Waiting-on cell for the task's row, until state/<task>.status gets another state line.
   crew <task-id>             print bin/fm-crew-state.sh <task-id> for this home.
-  call-answer <task-id> [--release]
-                             the captain's answer to a held call, on stdin: one line, at most 512 characters (what the
-                             record keeps; a longer one is refused, not cut). Fed to firstmate's keyed-answer intake, `bin/fm-captain-hold.sh answers
-                             --any-origin --source notes-keeping`, which writes the captain's words into the task and
-                             closes it (--release lifts the hold on a held work item instead, so it resumes). Then one
-                             captain inbox note, "captain answered <task>: <answer>", so firstmate routes the answer to the
-                             worker when it changes what is built, and the fleet's backlog read is dropped so the next
-                             `fleet` sees the call closed. Prints the intake's output, then request_id=<request>, the
-                             note's request id. Exits 1 with the reason when the
-                             intake skipped the task (not held, already closed) and when the note could not be filed
-                             (the answer is then recorded; sending the same answer again records nothing twice).
 
 Links are appended to state/notes-todo-links.jsonl, blocks to state/notes-todo-blocks.jsonl, pauses to
 state/notes-todo-pauses.jsonl, waiting cells to
@@ -146,9 +126,6 @@ KIND_NOTE = re.compile(r'\(kind: ([^)]+)\)')
 DONE_NOTE = re.compile(r'\((?:done|reported) (\d{4}-\d{2}-\d{2})\)')
 TASKS_AXI = os.path.join(ROOT, 'bin', 'fm-tasks-axi.sh')
 CREW_STATE = os.path.join(ROOT, 'bin', 'fm-crew-state.sh')
-CAPTAIN_HOLD = os.path.join(ROOT, 'bin', 'fm-captain-hold.sh')
-# What fm-captain-hold.sh keeps of an answer.
-ANSWER_CHARS = 512
 CACHE = os.environ.get('NOTES_KEEPING_FLEET_CACHE') or os.path.join(tempfile.gettempdir(), 'notes-keeping-fleet')
 TASKS_S = 30
 TASKS_FIELDS = 'created,closed,hold_kind,hold_until,hold_reason,blocked_by,body'
@@ -168,16 +145,7 @@ LIST_MARK = re.compile(r'^(?:[-*+]|\d+[.)])\s+')
 OUTCOME_LINE = re.compile(r'^\s*(?:[-*]\s+)?(\*\*)?(?:Outcome|Status|Verdict)(?:\*\*)?\s*:\s*(?:\*\*\s*)?(.+)$', re.I)
 ASK_LINE = re.compile(r'^\s*(?:[-*]\s+)?(\*\*)?(?:Needs|Decision needed|Captain (?:decision|call|action)|Question for the captain)(?:\*\*)?\s*:\s*(?:\*\*\s*)?(.+)$', re.I)
 HOLD_SET = re.compile(r'Captain hold set: (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z)')
-# The newest resolution record of a captain call (fm-captain-hold.sh resolution_block): its mode, and the label and first
-# line of what follows it.
-RECORDED = re.compile(r'^\s*Resolution recorded by ', re.M)
-MODE = re.compile(r'^\s*Resolution mode: (\S+)', re.M)
-DECISION = re.compile(r'^\s*(Captain decision|Reconciliation evidence):[ \t]*\n[ \t]*(\S.*)$', re.M)
-ROUTED = re.compile(r'^\s*Routed to: ([A-Za-z0-9][A-Za-z0-9._-]*) (\d+)\s*$', re.M)
-# Resolution modes in which the captain's own words closed the call.
-BY_CAPTAIN = ('answered', 'released')
 QUESTION = re.compile(r'^\s*Question: (.+)$', re.M)
-OPTIONS = re.compile(r'^\s*Options: (.+)$', re.M)
 HOLD_ORIGIN = re.compile(r'Captain hold origin: ([A-Za-z0-9][A-Za-z0-9._-]*)')
 NOTE_ID = re.compile(r'<!-- id:([a-z0-9]+) -->')
 TODO_ITEM = re.compile(r'^- \[(.)\] (.*)$')
@@ -187,7 +155,7 @@ WORD = {'needs-decision': 'decision'}
 ASKS = ('needs-decision', 'blocked', 'failed')
 USAGE = ('usage: notes-keeping-bridge status <notes-file> | notify <notes-file> | link <task-id> <item> [--by <name>] | unlink <item>'
          ' | block <task-id> --reason <text> [--by <name>] | pause <task-id> --reason <text> [--by <name>] | pending <notes-file> | answer <request> | update <notes-file> <text> --by <name> --task <task-id> | open <notes-file> | active'
-         ' | fleet <notes-file> | waiting <task-id> <text> | crew <task-id> | call-answer <task-id> [--release] | picked <request>...'
+         ' | fleet <notes-file> | waiting <task-id> <text> | crew <task-id> | picked <request>...'
          ' | trim <notes-file> --keep-logs <count> --by <name> [--dry-run] [--revision <hash>]')
 
 
@@ -324,7 +292,7 @@ def open_calls():
             m = HOLD_ORIGIN.search(task.get('body') or '')
             for held in (task['id'], m.group(1) if m else None):
                 if held is not None:
-                    out.setdefault(held, call_of(task, 'open')['question'])
+                    out.setdefault(held, question_of(task))
     return out
 
 
@@ -690,18 +658,6 @@ def windows():
     return set(done.stdout.split('\n')) - {''} if done.returncode == 0 else set()
 
 
-def noted(notes_file):
-    """The tasks linked to an item the notes file holds, by the item's id or text key."""
-    try:
-        with open(notes_file, encoding='utf-8', errors='replace') as f:
-            text = f.read()
-    except OSError:
-        return set()
-    ids = set(NOTE_ID.findall(text))
-    keys = {key_of(PAUSE_REASON.sub('', NOTE_ID.sub('', m))) for m in re.findall(r'^- \[.\] (.*)$', text, re.M)}
-    return {r['task'] for r in links().values() if r.get('id') in ids or (r.get('id') is None and r['key'] in keys)}
-
-
 def open_list(notes_file):
     """Open items from the # Todo section of a note, or from a worklist snapshot on stdin."""
     if notes_file == '-':
@@ -844,58 +800,10 @@ def summary_of(path):
     return {'title': title, 'outcome': plain(outcome) if outcome else None, 'ask': plain(ask) if ask else None, 'at': at}
 
 
-def trail_of(body):
-    """What happened to a captain's answer, from records only, each step {at, who, text}: the Captain decision: line,
-    the Resolution recorded stamp, the inbox message its Routed to: line names (at its mtime), the same message in
-    handled/ (at its ctime, when it was moved there), and the routed task's first state line stamped after that. The
-    first missing record ends it."""
-    said = DECISION.search(body)
-    if said is None or said.group(1) != 'Captain decision':
-        return []
-    out = [{'at': None, 'who': 'you', 'text': said.group(2).strip()}]
-    if not RECORDED.search(body):
-        return out
-    out.append({'at': None, 'who': 'firstmate', 'text': 'recorded it'})
-    routed = ROUTED.search(body)
-    if routed is None:
-        return out
-    task, n = routed.groups()
-    sent = os.path.join(STATE, f'{task}.inbox', f'{n}.msg')
-    read = os.path.join(STATE, f'{task}.inbox', 'handled', f'{n}.msg')
-    path = read if os.path.exists(read) else sent if os.path.exists(sent) else None
-    if path is None:
-        return out
-    out.append({'at': int(os.path.getmtime(path)), 'who': 'firstmate', 'text': f'sent it to the worker (message {n})'})
-    if path != read:
-        return out
-    read_at = int(os.stat(read).st_ctime)
-    out.append({'at': read_at, 'who': 'worker', 'text': 'read it'})
-    after = next((line for line in fleet_lines(task) if line['at'] is not None and line['at'] >= read_at), None)
-    if after is not None:
-        out.append({'at': after['at'], 'who': 'worker', 'text': f"{after['state']}: {after['text']}"})
-    return out
-
-
-def call_of(task, state):
-    """A captain call's card: the Question: line (else the title), one option per Options: line, when it was set."""
-    body = task.get('body') or ''
-    question = QUESTION.search(body)
-    title = (task.get('title') or '').split('\n')[0] or None
-    return {'question': question.group(1).strip() if question else title or task['id'], 'options': [o.strip() for o in OPTIONS.findall(body)], 'at': hold_set(task) if state == 'open' else None, 'state': state}
-
-
-def closed_today(tasks, now):
-    """The captain calls closed today (UTC) by a resolution not in the captain's words: {task, title, evidence}."""
-    today = datetime.fromtimestamp(now, timezone.utc).strftime('%Y-%m-%d')
-    out = []
-    for task in tasks.values():
-        body = task.get('body') or ''
-        mode = MODE.search(body)
-        if task.get('kind') != 'captain' or task.get('closed') != today or mode is None or mode.group(1) in BY_CAPTAIN:
-            continue
-        said = DECISION.search(body)
-        out.append({'task': task['id'], 'title': (task.get('title') or '').split('\n')[0], 'evidence': said.group(2).strip() if said else None})
-    return out
+def question_of(task):
+    """What a captain call asks: its Question: line, else its title, else its id."""
+    question = QUESTION.search(task.get('body') or '')
+    return question.group(1).strip() if question else (task.get('title') or '').split('\n')[0] or task['id']
 
 
 def fleet(notes_file):
@@ -918,21 +826,6 @@ def fleet(notes_file):
             todos = items_of(open_ids, linked, {task}, todo[3:] if todo.startswith('id:') else None)
             rows.append(meta_row(task, meta, fleet_lines(task), live, cells.get(task), title.split('\n')[0] if title else None, todos))
     have = {r['task'] for r in rows}
-    for task in tasks.values():
-        body = task.get('body') or ''
-        if task.get('kind') != 'captain' or task.get('state') == 'done' or task['id'] in have or is_live_hold(task, tasks, now) or not trail_of(body):
-            continue
-        m = HOLD_ORIGIN.search(body)
-        origin = m.group(1) if m else None
-        todos = items_of(open_ids, linked, {task['id'], origin})
-        if todos:
-            title = (task.get('title') or '').split('\n')[0] or None
-            rows.append({
-                'task': task['id'], 'kind': task.get('kind'), 'title': title, 'word': 'call', 'at': None, 'flag': '', 'waiting': '',
-                'window': None, 'live': False, 'gone': False, 'pr': None, 'report': None, 'summary': None, 'todos': todos,
-                'answer': f"{origin} {task['id']}" if origin else task['id'], 'origin': origin, 'call': call_of(task, 'answered'), 'trail': trail_of(body),
-            })
-            have.add(task['id'])
     lost = {r['task'] for r in linked if r['task'] not in have and r['task'] not in tasks and TASK_ID.match(r['task'])}
     lines = archived(lost)
     for task in sorted({r['task'] for r in linked} - have):
@@ -940,30 +833,10 @@ def fleet(notes_file):
         if not todos or not TASK_ID.match(task) or is_live_hold(tasks.get(task) or {}, tasks, now):
             continue
         row = ended_row(task, tasks.get(task), lines.get(task), todos)
-        if task in tasks or task in lines or row['report'] is not None:
+        if row['kind'] != 'captain' and (task in tasks or task in lines or row['report'] is not None):
             rows.append(row)
-    shown = {r['task'] for r in rows if not r['gone']}
-    tied = noted(notes_file)
-    calls = 0
-    for task in tasks.values():
-        if not is_live_hold(task, tasks, now):
-            continue
-        m = HOLD_ORIGIN.search(task.get('body') or '')
-        origin = m.group(1) if m else None
-        if not ({task['id'], origin} & (shown | tied)):
-            calls += 1
-            continue
-        report = report_in(task['hold_reason'])
-        title = (task.get('title') or '').split('\n')[0] or None
-        rows.append({
-            'task': task['id'], 'kind': task.get('kind'), 'title': title, 'word': 'call', 'at': hold_set(task), 'flag': '!',
-            'waiting': f"you: {task['hold_reason']}", 'window': None, 'live': False, 'gone': False, 'pr': next(iter(PR_URL.findall(task['hold_reason'])), None),
-            'report': report, 'summary': summary_of(report), 'todos': items_of(open_ids, linked, {task['id'], origin}), 'answer': f"{origin} {task['id']}" if origin else task['id'], 'origin': origin,
-            'call': call_of(task, 'open'), 'trail': [],
-        })
-    rows.sort(key=lambda r: ({'!': 0, '?': 1}.get(r['flag'], 2), -(r['at'] or 0)))
-    closed = closed_today(tasks, now)
-    print(json.dumps({'rows': rows, 'calls': calls, 'gone': sum(1 for r in rows if r['gone']), 'closedToday': len(closed), 'closed': closed}, ensure_ascii=False))
+    rows.sort(key=lambda r: (r['flag'] != '?', -(r['at'] or 0)))
+    print(json.dumps({'rows': rows, 'gone': sum(1 for r in rows if r['gone'])}, ensure_ascii=False))
 
 
 def crew(task):
@@ -971,36 +844,6 @@ def crew(task):
     sys.stdout.write(done.stdout)
     if done.returncode != 0:
         die(f'fm-crew-state.sh failed ({done.returncode}): {done.stderr.strip()}', 1)
-
-
-def call_answer(task, release):
-    """The captain's answer on stdin, fed to firstmate's keyed-answer intake, then one inbox note. The intake owns the record
-    and the close; this only turns the answer into its keyed line."""
-    text = ' '.join(sys.stdin.read().split())
-    if text == '':
-        die('call-answer needs the answer on stdin')
-    if len(text) > ANSWER_CHARS:
-        die(f'the answer is {len(text)} characters and the record keeps {ANSWER_CHARS}: shorten it, nothing was sent')
-    env = {**os.environ, 'FM_HOME': HOME}
-    line = f'{task}\t{text}\t' + ('\trelease' if release else '') + '\n'
-    # The call's lifecycle identity (hold-set stamp and answer count), read before the intake closes it; empty when unreadable.
-    held = subprocess.run([CAPTAIN_HOLD, 'open', task, '--identity'], stdin=subprocess.DEVNULL, text=True, capture_output=True, env=env)
-    identity = held.stdout.strip() if held.returncode == 0 else ''
-    done = subprocess.run([CAPTAIN_HOLD, 'answers', '--any-origin', '--source', 'notes-keeping'], input=line, text=True, capture_output=True, env=env)
-    if done.returncode != 0:
-        why = next((l for l in done.stdout.split('\n') if l.startswith(('skipped:', 'refused:'))), None) or done.stderr.strip() or f'exit {done.returncode}'
-        die(f'fm-captain-hold.sh answers: {why}', 1)
-    sys.stdout.write(done.stdout)
-    try:
-        os.remove(cache_path())
-    except OSError:
-        pass
-    body = f"captain answered {task}: {text}\nnotes-keeping recorded the captain's answer to the call {task} through fm-captain-hold.sh answers ({'released' if release else 'closed'}). If it changes what a worker must build, route it to that worker.\n"
-    request = 'nk-' + hashlib.sha256(f'call-answer\n{identity}\n{body}'.encode()).hexdigest()[:16]
-    noted = subprocess.run([INBOX, 'note', '--request-id', request, '-'], input=body, text=True, capture_output=True, env=env)
-    if noted.returncode != 0:
-        die(f'the answer is recorded, but fm-inbox.sh note failed ({noted.returncode}): {(noted.stderr or noted.stdout).strip()}; firstmate was not woken, sending the answer again files the note', 1)
-    print(f'request_id={request}')
 
 
 def main(argv):
@@ -1070,10 +913,6 @@ def main(argv):
         if not TASK_ID.match(args[0]):
             die(f'not a task id: {args[0]}')
         crew(args[0])
-    elif verb == 'call-answer' and (len(args) == 1 or args[1:] == ['--release']):
-        if not TASK_ID.match(args[0]):
-            die(f'not a task id: {args[0]}')
-        call_answer(args[0], len(args) == 2)
     else:
         die(USAGE)
 

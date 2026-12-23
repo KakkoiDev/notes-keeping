@@ -46,14 +46,13 @@ import { EMPTY, bridgeMoves, candidateKeys, candidates, changeLine, cleanLabel, 
 import type { Applied, Candidate, Change, Item, Memory, Move, Status, Verdict } from './todo'
 import { TodoSlot, blockedFirst, hiddenFor, isShown, nextFilter, nextShown, rowId, rowKey, selectedOf, stepStatus } from './todos'
 import type { Landing } from './todos'
-import { WorkSlot, ageOf, answerText, copyText, details, unlinkedRows, nameOf, needsYou, reportHead, selectedRow, todoLines, unlinkedText, workStatus, callsShown, callHead, workerBlock, openCallOf, reportRowOf, trailLines } from './work'
+import { WorkSlot, ageOf, answerText, copyText, details, unlinkedRows, nameOf, reportHead, selectedRow, todoLines, unlinkedText, workerBlock, reportRowOf } from './work'
 import type { Task } from './worklist'
 
 const NAME = 'notes-keeping'
 const PANE = 'notes-keeping'
-// The answer field's key, one per call and per Work row: the engine keeps a field's text by key, so a shared key would
-// open the next call's field with the text left in the last one.
-const callReplyKey = (task: string): string => `call:reply:${task}`
+// The answer field's key, one per Work row: the engine keeps a field's text by key, so a shared key would open the next
+// row's field with the text left in the last one.
 const workReplyKey = (task: string): string => `work:reply:${task}`
 const SELECT = 'notes-keeping-select'
 const TITLE = 'Notes'
@@ -65,8 +64,6 @@ const CHORD = 'ctrl+q'
 const EDITOR_ACTION = 'app:toggleDiffNoiseFilter'
 const EDITOR_CHORD = 'ctrl+e'
 const GIT_MS = 10_000
-// The most characters of an answer the firstmate record keeps; the bridge refuses more.
-const ANSWER_CHARS = 512
 const POLL_MS = 600
 const REFRESH_MS = 5_000
 // How long a still selection the clipboard never took (copy on select off) waits before it counts as released.
@@ -124,8 +121,6 @@ const LOG_ROWS = 200
 // `pending` hands out the updates firstmate queued for a notes file and `answer` takes the outcome of one on stdin.
 const BRIDGE = 'config/notes-keeping-bridge'
 const BRIDGE_MS = 10_000
-// The ! rows already notified, as <task>@<hold stamp>.
-const NOTIFIED = 'fleet:notified'
 
 const SUBCOMMANDS = ['init', 'objectives', 'update', 'important', 'reply', 'paste', 'note', 'replies', 'todo', 'tasks', 'history', 'show', 'hide', 'debug']
 
@@ -176,12 +171,6 @@ const workCursor = atom({ plugin: 'notes-keeping', key: 'workCursor' } as const,
 // The fleet row the Work item view shows, by its task id.
 const workOpen = atom({ plugin: 'notes-keeping', key: 'workOpen' } as const, null as string | null)
 const workAnswering = atom({ plugin: 'notes-keeping', key: 'workAnswering' } as const, false)
-// The call, by task id, whose answer field the Item view shows.
-const callAnswering = atom({ plugin: 'notes-keeping', key: 'callAnswering' } as const, null as string | null)
-// Answers the Item view shows sent while the bridge still writes them, by task id: their calls draw answered.
-const callSending = atom({ plugin: 'notes-keeping', key: 'callSending' } as const, {} as Record<string, string>)
-// Typed answers the bridge refused, by task id: the call's answer field opens holding the text again.
-const callTyped = atom({ plugin: 'notes-keeping', key: 'callTyped' } as const, {} as Record<string, string>)
 // The view v was pressed in, where b goes back to from the report reader.
 const reportFrom = atom({ plugin: 'notes-keeping', key: 'reportFrom' } as const, 'work-item' as View)
 
@@ -1136,9 +1125,7 @@ async function important($: EngineInterface, text: string, tag: string): Promise
   return told('Added to # Important.', await edit($, 'important', md => addImportant(md, tag, text)))
 }
 
-// The one status line the plugin has: queued replies, then the fleet rows that need the captain.
 let queued: readonly Pair[] = []
-let callCount = 0
 
 // The queue counted by kind: replies to Claude's text and notes on pasted text.
 function queuedText(list: readonly Pair[]): string | undefined {
@@ -1169,15 +1156,9 @@ function marks(text: string, parts: readonly string[]): { text: string; isMarked
   return out
 }
 
-function pinStatus($: EngineInterface): void {
-  const parts = [queuedText(queued), workStatus(callCount)]
-  const text = parts.filter(part => part !== undefined).join(' · ')
-  $.ui.status(text === '' ? undefined : text)
-}
-
 function showQueue($: EngineInterface, list: readonly Pair[]): void {
   queued = list
-  pinStatus($)
+  $.ui.status(queuedText(list))
 }
 
 // Todo item labels by item id, the names fleet rows linked to an item take.
@@ -1189,35 +1170,20 @@ function labelsOf(current: Notes | null): Record<string, string> {
 
 let isToldNoFleet = false
 
-// Each refresh reads the fleet; a new row that needs the captain is notified once, and the status line counts them.
+// Each refresh reads the fleet. A bridge from before calls left the plugin still prints a row per captain call: dropped here.
 async function watchFleet($: EngineInterface): Promise<void> {
   const bridge = await bridgeOf($)
   if (bridge === undefined) return
-  let raw: Omit<Fleet, 'at'>
+  let raw: Pick<Fleet, 'rows'>
   try {
-    raw = JSON.parse(await runBridge($, bridge, 'fleet', (await keptPath($)) ?? '')) as Omit<Fleet, 'at'>
+    raw = JSON.parse(await runBridge($, bridge, 'fleet', (await keptPath($)) ?? '')) as Pick<Fleet, 'rows'>
   } catch (error) {
     if (!isToldNoFleet) $.ui.toast(`notes-keeping: ${message(error)}`)
     isToldNoFleet = true
     return
   }
   const now = await $.clock.now()
-  const next = await update($, fleet, () => ({ rows: raw.rows, calls: raw.calls, gone: raw.gone, closedToday: raw.closedToday, closed: raw.closed, at: now }))
-  const due = needsYou(next)
-  const saved = await $.store.get(NOTIFIED)
-  const sent = new Set(Array.isArray(saved) ? (saved as string[]) : [])
-  const labels = labelsOf(await read($, notes))
-  for (const row of due) {
-    const key = `${row.task}@${row.at ?? '-'}`
-    if (sent.has(key)) continue
-    sent.add(key)
-    await $.ui.notify(`${nameOf(row, labels)}: ${row.waiting.replace(/^you: /, '')}`, { title: 'Firstmate' }).catch(() => undefined)
-  }
-  await $.store.set(NOTIFIED, [...sent])
-  if (due.length !== callCount) {
-    callCount = due.length
-    pinStatus($)
-  }
+  await update($, fleet, () => ({ rows: raw.rows.filter(row => row.word !== 'call'), at: now }))
 }
 
 // The selection is answered: the same text does not raise the pane again until it changes.
@@ -1245,47 +1211,6 @@ async function queuePasted($: EngineInterface, part: string, user: string): Prom
   showQueue($, next)
   await finish($, part)
   await showNotes($, 'paste')
-}
-
-// An answer to a call goes to firstmate at once through the bridge and never enters the queue. A call that is not a
-// captain question is held work, and its answer resumes it. False, with a toast, for an answer the bridge refuses; then
-// nothing is recorded. Callers check the length with isFitting first. Recorded, it gets its # Logs row and the fleet is
-// read again so the call shows closed. Answers go one at a time, so a second answer to the same call reaches the intake after the first
-// closed it, and is refused there.
-let answering: Promise<boolean> = Promise.resolve(true)
-
-function answerCall($: EngineInterface, row: FleetRow, text: string): Promise<boolean> {
-  const run = async (): Promise<boolean> => {
-    const bridge = await bridgeOf($)
-    if (bridge === undefined) {
-      $.ui.toast(`notes-keeping: the bridge is not here, so the answer to ${row.task} was not sent.`)
-      return false
-    }
-    const done = await $.process.run([bridge, 'call-answer', row.task, ...(row.kind === 'captain' ? [] : ['--release'])], { stdin: text, timeoutMs: BRIDGE_MS }).catch((error: unknown) => ({ exitCode: 1, stdout: '', stderr: message(error) }))
-    if (done.exitCode !== 0) {
-      $.ui.toast(`notes-keeping: ${row.task}: ${(done.stderr.trim().split('\n').pop() ?? '').replace(/^notes-keeping-bridge: /, '') || `the bridge exited ${done.exitCode}`}. Nothing was sent.`)
-      return false
-    }
-    await record($, (await bound($)).path, 'captain', done.stdout, `answer ${row.task}: ${text}`)
-    await watchFleet($)
-    return true
-  }
-  answering = answering.then(run, run).catch((error: unknown) => {
-    $.ui.toast(`notes-keeping: ${message(error)}`)
-    return false
-  })
-  return answering
-}
-
-function without(record: Record<string, string>, key: string): Record<string, string> {
-  return Object.fromEntries(Object.entries(record).filter(([one]) => one !== key))
-}
-
-function isFitting($: EngineInterface, text: string): boolean {
-  const chars = text.split(/\s+/).filter(word => word !== '').join(' ').length
-  if (chars <= ANSWER_CHARS) return true
-  $.ui.toast(`notes-keeping: the answer is ${chars} characters and the record keeps ${ANSWER_CHARS}. Shorten it.`)
-  return false
 }
 
 // Moves every queued reply into the prompt box; the user presses Enter. Nothing is sent from here. The replies leave the
@@ -1967,15 +1892,13 @@ export const register: Register = on => {
     const step = await read($, picked)
     const work = await read($, fleet)
     const hide = await read($, hidden)
-    const shownIds = new Set(s === undefined ? [] : items(s.todo).flatMap(item => (item.id !== undefined && isShown({ id: item.id, text: item.text, status: item.status }, hide) ? [item.id] : [])))
-    const calls = callsShown(work, shownIds)
     const unlinked = work === null ? undefined : unlinkedText(work)
     const back = at === 'history' && step !== null ? async () => {
           await update($, picked, () => (step.step === 'confirm' ? { ...step, step: 'preview' } : null))
         } : at === 'work-item' ? go('work') : at === 'work-report' ? go(await read($, reportFrom)) : go('todos')
     const nav = (
       <Box key="nav" flexDirection="row" flexWrap="wrap" columnGap={2} marginBottom={1}>
-        {tab('todos', 't', calls === 0 ? 'Todos' : `Todos (${calls}!)`, 'todos')}
+        {tab('todos', 't', 'Todos', 'todos')}
         {tab('paste', 'n', 'Paste', 'paste')}
         {tab('objectives', 'o', 'Objectives', 'objectives')}
         {tab('important', 'i', 'Important', 'important')}
@@ -2011,7 +1934,6 @@ export const register: Register = on => {
     const subLines: Record<string, SubLine[]> = {}
     const selectedItem = s === undefined ? undefined : items(s.todo).find(item => keyOf(item.text) === selected)
     const reportRow = work === null || selectedItem?.id === undefined ? undefined : reportRowOf(work.rows, selectedItem.id)
-    const answerRow = work === null || selectedItem?.id === undefined ? undefined : work.rows.find(row => !row.gone && row.call?.state === 'open' && row.todos.includes(selectedItem.id ?? ''))
     if (work !== null && s !== undefined) for (const item of items(s.todo)) if (item.id !== undefined) subLines[keyOf(item.text)] = todoLines(work.rows, item.id, item.status, clockNow)
     const pauseField =
       pausing === null || Input === undefined ? undefined : (
@@ -2054,31 +1976,9 @@ export const register: Register = on => {
           // The engine answers {} or { deny }; `claude plugin test` has no ring and rejects.
           await $.ui.focus({ requestId: PANE, key: rowKey(id, landing) }).catch(() => undefined)
         }}
-        onCall={async (id, task) => {
-          await update($, todoOpen, () => id)
-          await update($, callAnswering, () => task)
-          await update($, view, () => 'item')
-          // The engine answers {} or { deny }; `claude plugin test` has no ring and rejects.
-          await $.ui.focus({ requestId: PANE, key: callReplyKey(task) }).catch(() => undefined)
-        }}
         pause={pauseField}
         lines={subLines}
         keys={[
-          answerRow === undefined ? null : (
-            <Button
-              key="todo:answer"
-              plain
-              hotkey="a"
-              label="answer"
-              onPress={async () => {
-                await update($, todoOpen, () => selected ?? null)
-                await update($, callAnswering, () => answerRow.task)
-                await update($, view, () => 'item')
-                // The engine answers {} or { deny }; `claude plugin test` has no ring and rejects.
-                await $.ui.focus({ requestId: PANE, key: callReplyKey(answerRow.task) }).catch(() => undefined)
-              }}
-            />
-          ),
           reportRow === undefined ? null : (
             <Button
               key="todo:report"
@@ -2125,9 +2025,8 @@ export const register: Register = on => {
       const shownRows = unlinkedRows(work.rows, showWork)
       const task = at === 'work' ? selectedRow(shownRows, await read($, workCursor)) : await read($, workOpen)
       const row = work.rows.find(one => one.task === task)
-      const callRow = at === 'work-report' && row !== undefined ? openCallOf(work.rows, row) : undefined
-      // The row an answer goes to: in the reader, the open call it waits on; elsewhere the row itself.
-      const target = at === 'work-report' ? callRow : row !== undefined && row.flag !== '' ? row : undefined
+      // The row an answer goes to, one that waits on firstmate; the reader offers none.
+      const target = at !== 'work-report' && row !== undefined && row.flag !== '' ? row : undefined
       const isAnswering = (await read($, workAnswering)) && target !== undefined && Input !== undefined
       const item = row === undefined || row.todos[0] === undefined || s === undefined ? undefined : items(s.todo).find(one => one.id === row.todos[0])
       const reportText =
@@ -2137,18 +2036,13 @@ export const register: Register = on => {
           <Input
             key={workReplyKey(target.task)}
             label={target.answer ?? target.task}
-            placeholder={target.call?.state === 'open' ? 'your answer; Enter sends it to firstmate' : 'your answer; Enter puts it in the prompt, you send it'}
-            submitLabel={target.call?.state === 'open' ? 'send' : 'fill'}
+            placeholder="your answer; Enter puts it in the prompt, you send it"
+            submitLabel="fill"
             autoFocus
             onSubmit={async (value: string) => {
               if (value.trim() === '') return
-              if (target === undefined) return
-              if (target.call?.state === 'open') {
-                if (!isFitting($, value.trim()) || !(await answerCall($, target, value.trim()))) return
-              } else {
-                const filled = await $.prompt.fill({ text: answerText(target, value.trim()), mode: 'insert' })
-                if (!filled.isFilled) $.ui.toast('The prompt box cannot take the answer now.')
-              }
+              const filled = await $.prompt.fill({ text: answerText(target, value.trim()), mode: 'insert' })
+              if (!filled.isFilled) $.ui.toast('The prompt box cannot take the answer now.')
               await update($, workAnswering, () => false)
             }}
           />
@@ -2220,7 +2114,7 @@ export const register: Register = on => {
           </Box>
         ) : at === 'work-report' && row !== undefined ? (
           <Box key="content" flexDirection="column">
-            {reportHead(row, now, item === undefined ? undefined : { label: shown(item), mark: markOf(item.status) }, callRow === undefined ? undefined : (row.summary?.ask ?? callRow.call?.question)).map((line, i) => (
+            {reportHead(row, now, item === undefined ? undefined : { label: shown(item), mark: markOf(item.status) }).map((line, i) => (
               <Text key={`work-head:${i}`} bold={i === 0} dimColor={i === 1}>
                 {line}
               </Text>
@@ -2503,12 +2397,6 @@ export const register: Register = on => {
       const from = s === undefined || item === undefined ? undefined : sourceOf(s, item)
       const now = await $.clock.now()
       const linkedRows = work === null || item?.id === undefined ? [] : work.rows.filter(row => !row.gone && row.todos.includes(item.id ?? ''))
-      const sending = await read($, callSending)
-      const typedBack = await read($, callTyped)
-      const callRows = linkedRows.filter(row => row.call).map(row => (row.call?.state === 'open' && row.task in sending ? { ...row, call: { ...row.call, state: 'answered' as const } } : row))
-      const firstOpen = callRows.find(row => row.call?.state === 'open')
-      const answering = await read($, callAnswering)
-      const replying = Input === undefined ? undefined : callRows.find(row => row.task === answering)
       const history = item?.id === undefined ? [] : historyOf(s?.logs ?? '', item.id, actorLabel)
       const itemReport = work === null || item?.id === undefined ? undefined : reportRowOf(work.rows, item.id)
       const withPr = linkedRows.find(row => row.pr !== null)
@@ -2520,41 +2408,7 @@ export const register: Register = on => {
         if (atShown === -1 || to === undefined) return
         await update($, todoOpen, () => keyOf(to.text))
         await update($, todoCursor, () => keyOf(to.text))
-        await update($, callAnswering, () => null)
       }
-      const ask = async (row: FleetRow) => {
-        await update($, callAnswering, () => row.task)
-        // The engine answers {} or { deny }; `claude plugin test` has no ring and rejects.
-        await $.ui.focus({ requestId: PANE, key: callReplyKey(row.task) }).catch(() => undefined)
-      }
-      // Shown answered at once; a refused answer puts the call back open, and a typed one back in its field.
-      const answer = async (row: FleetRow, text: string, isTyped: boolean) => {
-        if (!isFitting($, text)) return
-        await update($, callSending, sent => ({ ...sent, [row.task]: text }))
-        await update($, callAnswering, task => (task === row.task ? null : task))
-        const isSent = await answerCall($, row, text)
-        await update($, callSending, sent => without(sent, row.task))
-        if (isSent) await update($, callTyped, typed => without(typed, row.task))
-        else if (isTyped) {
-          await update($, callTyped, typed => ({ ...typed, [row.task]: text }))
-          await ask(row)
-        }
-      }
-      field =
-        item === undefined || replying === undefined || Input === undefined ? null : (
-          <Input
-            key={callReplyKey(replying.task)}
-            label={replying.answer ?? replying.task}
-            placeholder="your answer; Enter sends it to firstmate"
-            value={typedBack[replying.task]}
-            submitLabel="send"
-            autoFocus
-            onSubmit={async (value: string) => {
-              if (value.trim() === '') return
-              await answer(replying, value.trim(), true)
-            }}
-          />
-        )
       content =
         item === undefined ? (
           <Box key="content" flexDirection="column">
@@ -2571,26 +2425,7 @@ export const register: Register = on => {
             ) : (
               body(from.section === 'objectives' ? 'From the objectives' : 'From an update', from.text)
             )}
-            {callRows.map(row => (
-              <Box key={`call:${row.task}`} flexDirection="column" marginTop={1}>
-                <Text bold>{row.call ? callHead(row.call, now) : ''}</Text>
-                <Text>{`  ${row.call?.question ?? ''}`}</Text>
-                {row.call?.state === 'answered' ? trailLines(row.trail ?? []).map((line, i) => <Text key={`trail:${row.task}:${i}`}>{line}</Text>) : null}
-                {row.call?.state !== 'open'
-                  ? null
-                  : row.call.options.slice(0, 9).map((option, i) => (
-                      <Button
-                        key={`call:${row.task}:${i + 1}`}
-                        plain
-                        hotkey={row === firstOpen ? String(i + 1) : undefined}
-                        label={option}
-                        onPress={() => answer(row, `${i + 1} ${option}`, false)}
-                      />
-                    ))}
-                {row.call?.state === 'open' && row !== firstOpen ? <Button key={`call:${row.task}:answer`} plain label="write an answer" onPress={() => ask(row)} /> : null}
-              </Box>
-            ))}
-            {linkedRows.filter(row => !row.call).map(row => (
+            {linkedRows.map(row => (
               <Box key={`worker:${row.task}`} flexDirection="column" marginTop={1}>
                 {workerBlock(row, now).map((line, i) => (
                   <Text key={`worker:${row.task}:${i}`} bold={i === 0}>
@@ -2607,9 +2442,7 @@ export const register: Register = on => {
                 ))}
               </Box>
             )}
-            {firstOpen === undefined ? null : hint(`${firstOpen.call?.options.length === 0 ? '' : '1-9 pick an option · '}a write your own · your answer goes to firstmate at once · b back`)}
             <Box key="item-keys" flexDirection="row" flexWrap="wrap" columnGap={2}>
-              {firstOpen === undefined ? null : <Button key="call:answer" plain hotkey="a" label="write an answer" onPress={() => ask(firstOpen)} />}
               {itemReport === undefined ? null : (
                 <Button
                   key="item:report"
@@ -2673,7 +2506,7 @@ export const register: Register = on => {
       )
     }
     // The engine's keyboard ring is a position among the pane's Buttons and Inputs, kept through a redraw. Drawn first,
-    // the answer field keeps position 0 while the unread badge, a call card or a worker row comes or goes above where
+    // the answer field keeps position 0 while the unread badge or a worker row comes or goes above where
     // it would stand, so the ring stays on it and its keys never press a Button.
     return (
       <Box flexDirection="column">
