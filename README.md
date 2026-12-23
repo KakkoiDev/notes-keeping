@@ -131,6 +131,28 @@ notes-keeping todo list                 # --all adds the done and dropped ones
 The lists and their action log are in `.lists/lists.sqlite` under the notes directory. They are separate from the
 session notes shown in the panel and from the shared worklist (`notes-keeping tasks`): nothing is copied between them.
 
+### Previous notes for any agent
+
+```sh
+notes-keeping notes list                # the three newest earlier conversations of this project; --all for every one
+notes-keeping notes load ID             # continue one here; no ID takes the newest
+notes-keeping notes unload              # undo that
+notes-keeping notes title 'export half done, waiting on test data'
+```
+
+- Loading brings back the title, the open todos with their reasons, and the kept texts. Closed todos are a count.
+  Chat, updates and the log stay behind.
+- A loaded todo is the same item, not a copy: a change shows in both conversations. New todos stay in the
+  conversation that added them, and unloading puts everything back as it was.
+- A conversation that loaded another is offered in its place. One with no open todo and no kept text is left out.
+- A question that blocks work goes on a todo, as the reason of `stuck`, and comes back with it. A question tied to no
+  todo does not come back.
+- The printed text stays under 10,000 characters: the oldest todos become a count.
+
+Session notes files written by the panel are listed too, matched by the project's folder name, because that is all
+their file name holds. Loading one reads it once into the store; the file is not changed, and later edits to it are not
+read. A `[!]` item has no reason in the file, so it loads as `stuck (blocked in the old notes)`.
+
 ## The panel
 
 Toggle with ctrl+q (see below), `/notes-keeping show` / `hide`, or the `Notes` button under the prompt. Esc closes it. On a panel that is open while the prompt holds the keyboard (you clicked or typed there), ctrl+q and the `Notes` button hand the panel the keyboard instead of closing it; with a draft in the prompt Claude Code gives a panel no keyboard, so then they close it, and ctrl+x tab moves the keyboard to the panel. Top to bottom:

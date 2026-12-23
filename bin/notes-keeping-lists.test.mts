@@ -1,6 +1,6 @@
 import { afterEach, expect, setDefaultTimeout, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -176,4 +176,215 @@ test('the log says who did what', () => {
   expect(claude.exitCode).toBe(0)
   f.json({ cwd }, 'todo', 'add', '--title', 'In a terminal')
   expect(f.rows("SELECT actor FROM log WHERE action = 'todo.add' ORDER BY seq").slice(1)).toEqual([{ actor: 'agent:claude' }, { actor: 'human' }])
+})
+
+type Listed = { id: string; title: string; open: number; kept: number }
+
+// An old notes file as the panel wrote it.
+function oldNote(notes: string, name: string, parts: { head?: string; todo?: string; important?: string; chat?: string }) {
+  const text = `# Objectives\n\n${parts.head ?? ''}\n\n## Updates\n\n# Todo\n\n${parts.todo ?? ''}\n\n# Important\n\n${parts.important ?? ''}\n\n# Chat\n\n${parts.chat ?? ''}\n`
+  writeFileSync(join(notes, name), text)
+  return text
+}
+
+const listed = (f: ReturnType<typeof fixture>, where: Where, ...args: string[]): Listed[] => f.json(where, 'notes', 'list', ...args).notes
+
+test('notes list offers the three newest conversations of the project that hold something', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  for (const n of [1, 2, 3, 4]) f.json({ cwd, session: `s${n}` }, 'todo', 'add', '--title', `Work ${n}`)
+  f.json({ cwd, session: 's2' }, 'notes', 'title', 'export work, waiting on test data')
+  const { id } = f.json({ cwd, session: 'finished' }, 'todo', 'add', '--title', 'All done')
+  f.json({ cwd, session: 'finished' }, 'todo', 'set', id, 'done')
+  f.json({ cwd: f.dir('other'), session: 'o1' }, 'todo', 'add', '--title', 'Elsewhere')
+  const here = { cwd, session: 'fresh' }
+  expect(listed(f, here).map(note => note.title)).toEqual(['export work, waiting on test data', 'Work 4', 'Work 3'])
+  expect(f.json(here, 'notes', 'list').more).toBe(true)
+  expect(listed(f, here, '--all').map(note => note.title)).toEqual(['export work, waiting on test data', 'Work 4', 'Work 3', 'Work 1'])
+  expect(f.json(here, 'notes', 'list', '--all').more).toBe(false)
+  expect(listed(f, { cwd, session: 's2' }, '--all').map(note => note.title)).toEqual(['Work 4', 'Work 3', 'Work 1'])
+  expect(f.run(here, 'notes', 'list').out).toMatch(/^1 {2}\w{3} \d{1,2} \w{3} {2}export work, waiting on test data {2}1 open {2}\[n2\]\n/)
+  expect(f.run({ cwd: f.dir('empty'), session: 'x' }, 'notes', 'list').out).toBe('No previous notes for this directory.\n')
+})
+
+test('loading brings back the open todos with their reasons, as the same items; closed ones are a count', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  const old = { cwd, session: 'old' }
+  const [stuck, open, closed] = ['Export the invoices', 'Write the guide', 'Fix the header'].map(title => f.json(old, 'todo', 'add', '--title', title).id)
+  f.json(old, 'todo', 'set', stuck, 'stuck', '--reason', 'waiting for your answer: CSV or JSON?')
+  f.json(old, 'todo', 'set', closed, 'done')
+  f.json(old, 'notes', 'title', 'export half done')
+  const here = { cwd, session: 'new' }
+  const loaded = f.json(here, 'notes', 'load')
+  expect(loaded).toMatchObject({ title: 'export half done', done: 1, dropped: 0 })
+  expect(loaded.todos.map((t: { id: string; state: string; reason: string | null }) => [t.id, t.state, t.reason]))
+    .toEqual([[stuck, 'stuck', 'waiting for your answer: CSV or JSON?'], [open, 'new', null]])
+  f.json(here, 'todo', 'set', open, 'working')
+  const added = f.json(here, 'todo', 'add', '--title', 'Added later').id
+  const states = (where: Where) => f.json(where, 'todo', 'list').map((t: { id: string; state: string }) => [t.id, t.state])
+  expect(states(here)).toEqual([[stuck, 'stuck'], [open, 'working'], [added, 'new']])
+  expect(states(old)).toEqual([[stuck, 'stuck'], [open, 'working']])
+  const text = f.run({ cwd, session: 'third' }, 'notes', 'load').out
+  expect(text).toContain('export half done')
+  expect(text).toContain(`${stuck}  stuck  Export the invoices (waiting for your answer: CSV or JSON?)`)
+  expect(text).toContain('Closed: 1 done.')
+  expect(text).not.toContain('Fix the header')
+})
+
+test('unload undoes a load exactly, and a second load replaces the first', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  f.json({ cwd, session: 'a' }, 'todo', 'add', '--title', 'From a')
+  f.json({ cwd, session: 'b' }, 'todo', 'add', '--title', 'From b')
+  const here = { cwd, session: 'new' }
+  const titles = () => f.json(here, 'todo', 'list').map((t: { title: string }) => t.title)
+  f.json(here, 'todo', 'add', '--title', 'Mine')
+  f.json(here, 'notes', 'load', 'n1')
+  expect(titles()).toEqual(['From a', 'Mine'])
+  f.json(here, 'notes', 'load', 'n2')
+  expect(titles()).toEqual(['From b', 'Mine'])
+  f.json(here, 'notes', 'unload')
+  expect(titles()).toEqual(['Mine'])
+  expect(listed(f, here).map(note => note.title)).toEqual(['From b', 'From a'])
+  const again = f.run(here, 'notes', 'unload')
+  expect([again.code, again.err]).toEqual([1, 'notes-keeping: no notes are loaded\n'])
+})
+
+test('a conversation that loaded notes is offered in their place', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  f.json({ cwd, session: 'a' }, 'todo', 'add', '--title', 'First')
+  f.json({ cwd, session: 'a' }, 'notes', 'title', 'the export')
+  f.json({ cwd, session: 'b' }, 'notes', 'load', 'n1')
+  expect(listed(f, { cwd, session: 'new' })).toMatchObject([{ id: 'n2', title: 'the export', open: 1 }])
+  f.json({ cwd, session: 'b' }, 'todo', 'add', '--title', 'Second')
+  expect(f.json({ cwd, session: 'new' }, 'notes', 'load').todos.map((t: { title: string }) => t.title)).toEqual(['First', 'Second'])
+})
+
+test('a load that makes no sense is refused', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  f.json({ cwd, session: 'a' }, 'todo', 'add', '--title', 'From a')
+  f.json({ cwd, session: 'b' }, 'notes', 'load', 'n1')
+  f.json({ cwd: f.dir('other'), session: 'o' }, 'todo', 'add', '--title', 'Another project')
+  const refused = (where: Where, code: number, message: RegExp, ...args: string[]) => {
+    const done = f.run(where, 'notes', ...args)
+    expect([args, done.code]).toEqual([args, code])
+    expect(done.err).toMatch(message)
+  }
+  refused({ cwd, session: 'a' }, 1, /same conversation/, 'load', 'n1')
+  refused({ cwd, session: 'a' }, 1, /already continues this conversation/, 'load', 'n2')
+  refused({ cwd, session: 'c' }, 1, /no notes have the id 1\b/, 'load', '1')
+  refused({ cwd, session: 'c' }, 1, /no notes have the id n3 in this directory/, 'load', 'n3')
+  refused({ cwd: f.dir('empty'), session: 'c' }, 1, /no previous notes/, 'load')
+  refused({ cwd }, 2, /--session/, 'load')
+  refused({ cwd, session: 'c' }, 2, /one line/, 'title', '')
+  expect(f.rows("SELECT count(*) AS n FROM sessions WHERE session = 'c'")).toEqual([{ n: 0 }])
+})
+
+test('old notes files are offered by project name and load their open todos and kept texts', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  const notes = f.dir('notes')
+  const first = '2026-12-10-09-00-app-aaaa1111.md'
+  const second = '2026-12-14-09-00-app-bbbb2222.md'
+  oldNote(notes, first, { todo: '- [ ] Left behind <!-- id:left001 -->' })
+  const text = oldNote(notes, second, {
+    head: `Continuation of: ${first}\n\nSessions: bbbb2222`,
+    todo: [
+      '- [x] Closed <!-- id:done001 -->',
+      '- [~] **Export**: Export the invoices <!-- id:work001 -->',
+      '- [/] Paused one <!-- paused:after the review --> <!-- id:paus001 -->',
+      '- [!] Blocked one <!-- id:bloc001 -->',
+      '- [-] Declined <!-- id:decl001 -->',
+      '- [ ] No id yet',
+    ].join('\n'),
+    important: '[AI_AGENT] Deploys run from main only.\nNever from a branch.\n\n[USER] Ask before a release.',
+    chat: '[AI_AGENT] Which region should the bucket use?\n[USER] later',
+  })
+  oldNote(notes, '2026-12-15-09-00-app-cccc3333.md', { head: 'Nothing to load', todo: '- [x] Finished' })
+  oldNote(notes, '2026-12-16-09-00-webapp-dddd4444.md', { todo: '- [ ] Other project' })
+  const here = { cwd, session: 'new' }
+  const name = second.replace('.md', '')
+  expect(listed(f, here, '--all')).toMatchObject([{ id: name, title: 'Export', open: 4, kept: 2 }])
+  expect(listed(f, { cwd, session: 'bbbb2222' }, '--all')).toEqual([])
+  const loaded = f.json(here, 'notes', 'load', name)
+  expect(loaded).toMatchObject({ done: 1, dropped: 1, kept: ['Deploys run from main only.\nNever from a branch.', 'Ask before a release.'] })
+  expect(loaded.todos.map((t: Record<string, unknown>) => [t.id, t.title, t.detail, t.state, t.reason])).toEqual([
+    ['work001', 'Export', 'Export the invoices', 'working', null],
+    ['paus001', 'Paused one', null, 'stuck', 'after the review'],
+    ['bloc001', 'Blocked one', null, 'stuck', 'blocked in the old notes'],
+    [expect.stringMatching(/^[a-z0-9]{7,}$/), 'No id yet', null, 'new', null],
+  ])
+  expect(JSON.stringify(loaded)).not.toContain('region')
+  expect(readFileSync(join(notes, second), 'utf8')).toBe(text)
+  f.json(here, 'todo', 'set', 'work001', 'done')
+  expect(listed(f, { cwd, session: 'third' }, '--all')).toMatchObject([{ id: 'n2', open: 3 }])
+  expect(f.json({ cwd, session: 'third' }, 'notes', 'load', name).todos).toHaveLength(3)
+})
+
+test('a todo two old files hold stays one item', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  const notes = f.dir('notes')
+  oldNote(notes, '2026-12-10-09-00-app-aaaa1111.md', { todo: '- [ ] Shared <!-- id:same001 -->\n- [ ] Only here <!-- id:only001 -->' })
+  oldNote(notes, '2026-12-14-09-00-app-bbbb2222.md', { todo: '- [~] Shared <!-- id:same001 -->' })
+  f.json({ cwd, session: 'one' }, 'notes', 'load', '2026-12-14-09-00-app-bbbb2222')
+  f.json({ cwd, session: 'one' }, 'todo', 'set', 'same001', 'done')
+  const loaded = f.json({ cwd, session: 'two' }, 'notes', 'load', '2026-12-10-09-00-app-aaaa1111')
+  expect(loaded.todos.map((t: { id: string }) => t.id)).toEqual(['only001'])
+  expect(loaded.elsewhere).toBe(1)
+  expect(f.rows("SELECT state FROM todos WHERE id = 'same001'")).toEqual([{ state: 'done' }])
+})
+
+test('a blocking question comes back with its todo; a question tied to no todo does not', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  const old = { cwd, session: 'old' }
+  const { id } = f.json(old, 'todo', 'add', '--title', 'Export')
+  f.json(old, 'todo', 'set', id, 'stuck', '--reason', 'waiting for your answer: CSV or JSON?')
+  oldNote(f.dir('notes'), '2026-12-10-09-00-app-aaaa1111.md', { todo: '- [ ] Something', chat: '[AI_AGENT] Which colour do you prefer?\n[USER] later' })
+  const fromStore = f.run({ cwd, session: 'one' }, 'notes', 'load', 'n1').out
+  expect(fromStore).toContain('stuck  Export (waiting for your answer: CSV or JSON?)')
+  const fromFile = f.run({ cwd, session: 'two' }, 'notes', 'load', '2026-12-10-09-00-app-aaaa1111').out
+  expect(fromFile).toContain('Something')
+  expect(fromFile).not.toContain('colour')
+})
+
+test('a long list is cut to 10,000 characters: the oldest todos become a count, kept texts stay', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  const todo = Array.from({ length: 200 }, (_, i) => `- [ ] Item ${i} ${'x'.repeat(90)}`).join('\n')
+  oldNote(f.dir('notes'), '2026-12-10-09-00-app-aaaa1111.md', { todo, important: '[USER] Keep me.' })
+  const { out } = f.run({ cwd, session: 'new' }, 'notes', 'load')
+  expect(out.length).toBeLessThanOrEqual(10_000)
+  expect(out).toContain('Keep me.')
+  expect(out).toContain('Item 199 ')
+  expect(out).not.toContain('Item 0 ')
+  expect(out).toMatch(/\d+ older todos are not shown: notes-keeping todo list/)
+})
+
+test('a store from before previous notes existed is upgraded in place', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  mkdirSync(join(f.root, 'notes/.lists'))
+  {
+    using db = new Database(join(f.root, 'notes/.lists/lists.sqlite'), { create: true })
+    db.exec(`
+      CREATE TABLE lists (id INTEGER PRIMARY KEY, directory TEXT NOT NULL, project TEXT NOT NULL, created INTEGER NOT NULL);
+      CREATE INDEX lists_by_project ON lists (project, id);
+      CREATE TABLE sessions (session TEXT PRIMARY KEY, list INTEGER NOT NULL REFERENCES lists (id));
+      CREATE TABLE todos (position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, list INTEGER NOT NULL REFERENCES lists (id),
+        title TEXT NOT NULL, detail TEXT, state TEXT NOT NULL, reason TEXT);
+      CREATE INDEX todos_by_list ON todos (list, position);
+      CREATE TABLE log (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
+        list INTEGER NOT NULL, todo TEXT, was TEXT, now TEXT, reason TEXT);
+      CREATE TABLE requests (id TEXT PRIMARY KEY, command TEXT NOT NULL, answer TEXT NOT NULL);
+      INSERT INTO lists VALUES (1, '${cwd}', '${cwd}', 1);
+      INSERT INTO sessions VALUES ('old', 1);
+      INSERT INTO todos VALUES (1, 'abc1234', 1, 'Survives', NULL, 'new', NULL);
+      PRAGMA user_version = 1;`)
+  }
+  expect(f.json({ cwd, session: 'new' }, 'notes', 'load', 'n1').todos).toMatchObject([{ id: 'abc1234', title: 'Survives' }])
 })

@@ -1,17 +1,27 @@
 #!/usr/bin/env bun
 import { parseArgs } from 'node:util'
-import { ListError, MOVES, addTodo, listTodos, openLists, setTodo, type Caller, type Move, type Todo } from '../hooks/lists'
+import {
+  ListError, MOVES, addTodo, listNotes, listTodos, loadNotes, openLists, setTodo, titleNotes, todoLine, unloadNotes, viewText,
+  type Caller, type Move, type Previous,
+} from '../hooks/lists'
 import { notesDirectory } from '../hooks/worklist'
 
 const usage = `Usage:
   notes-keeping todo add --title TITLE [--detail TEXT]
   notes-keeping todo set ID working|stuck|done|dropped [--reason TEXT]
   notes-keeping todo list [--all]
+  notes-keeping notes list [--all]
+  notes-keeping notes load [ID]
+  notes-keeping notes unload
+  notes-keeping notes title TITLE
 Every command also takes:
   --json          print JSON
   --as WHO        human or agent:NAME; the default is agent:claude inside Claude Code, else human
   --session ID    the conversation; the default is the one this command runs in
   --request ID    makes a repeat of the same change harmless`
+
+// Claude Code lets a hook give an agent this many characters; a load prints no more either.
+const LIMIT = 10_000
 
 class UsageError extends Error {}
 
@@ -31,16 +41,23 @@ function parse(args: string[]) {
   }
 }
 
-function line(todo: Todo): string {
-  return `${todo.id}  ${todo.state}  ${todo.title}${todo.reason === null ? '' : ` (${todo.reason})`}`
+function oneLine(name: string, value: string | undefined): string {
+  const text = value?.trim() ?? ''
+  if (text === '' || text.length > 1000 || /[\u0000-\u001f\u007f]/.test(text)) throw new UsageError(`${name} takes one line of 1 to 1,000 characters`)
+  return text
+}
+
+function noteLine(note: Previous, index: number): string {
+  const day = new Date(note.at).toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }).replace(',', '')
+  return `${index + 1}  ${day}  ${note.title}  ${note.open} open${note.kept === 0 ? '' : `, ${note.kept} kept`}  [${note.id}]`
 }
 
 function run(args: string[]): void {
   const { values, positionals } = parse(args)
   const [noun, verb, ...rest] = positionals
   const { json, as, session, request, ...options } = values
-  const only = (count: number, ...names: string[]) => {
-    if (rest.length !== count || Object.keys(options).some(name => !names.includes(name))) throw new UsageError(usage)
+  const only = (most: number, ...names: string[]) => {
+    if (rest.length > most || Object.keys(options).some(name => !names.includes(name))) throw new UsageError(usage)
   }
   if (as !== undefined && !/^(human|agent:[a-z0-9][a-z0-9._-]*)$/.test(as)) throw new UsageError('--as takes human or agent:NAME')
   const caller: Caller = {
@@ -49,32 +66,56 @@ function run(args: string[]): void {
     actor: as ?? (CLAUDE_CODE_SESSION_ID ? 'agent:claude' : 'human'),
     request,
   }
-  const show = (found: Todo | Todo[]) => {
-    if (json) console.log(JSON.stringify(found))
-    else for (const todo of [found].flat()) console.log(line(todo))
+  function show<T>(found: T, text: (found: T) => string): void {
+    const out = json ? JSON.stringify(found) : text(found)
+    if (out !== '') console.log(out)
   }
+  const root = notesDirectory()
 
   switch (`${noun} ${verb}`) {
     case 'todo add': {
       only(0, 'title', 'detail')
-      const title = values.title?.trim() ?? ''
-      if (title === '' || title.length > 1000 || /[\u0000-\u001f\u007f]/.test(title)) throw new UsageError('--title takes one line of 1 to 1,000 characters')
-      using db = openLists(notesDirectory())
-      return show(addTodo(db, caller, title, values.detail?.trim() || null))
+      const title = oneLine('--title', values.title)
+      using db = openLists(root)
+      return show(addTodo(db, caller, title, values.detail?.trim() || null), todoLine)
     }
     case 'todo set': {
       only(2, 'reason')
-      const [id, state] = rest as [string, Move]
+      const [id, state] = rest as [string | undefined, Move]
       const reason = values.reason?.trim() || null
-      if (!MOVES.includes(state)) throw new UsageError('a todo is set to working, stuck, done or dropped')
+      if (id === undefined || !MOVES.includes(state)) throw new UsageError('a todo is set to working, stuck, done or dropped')
       if (state === 'stuck' && reason === null) throw new UsageError('stuck needs a --reason')
-      using db = openLists(notesDirectory())
-      return show(setTodo(db, caller, id, state, reason))
+      using db = openLists(root)
+      return show(setTodo(db, caller, id, state, reason), todoLine)
     }
     case 'todo list': {
       only(0, 'all')
-      using db = openLists(notesDirectory())
-      return show(listTodos(db, caller, values.all ?? false))
+      using db = openLists(root)
+      return show(listTodos(db, caller, values.all ?? false), todos => todos.map(todoLine).join('\n'))
+    }
+    case 'notes list': {
+      only(0, 'all')
+      using db = openLists(root)
+      return show(listNotes(db, root, caller, values.all ?? false), ({ notes, more }) => notes.length === 0
+        ? 'No previous notes for this directory.'
+        : [...notes.map(noteLine), ...(more ? ['Older ones: notes-keeping notes list --all'] : [])].join('\n'))
+    }
+    case 'notes load': {
+      only(1)
+      if (caller.session === undefined) throw new UsageError('notes are loaded into a conversation: pass --session ID')
+      using db = openLists(root)
+      return show(loadNotes(db, root, caller, rest[0]), view => viewText(view, LIMIT - 1))
+    }
+    case 'notes unload': {
+      only(0)
+      using db = openLists(root)
+      return show(unloadNotes(db, caller), view => viewText(view, LIMIT - 1))
+    }
+    case 'notes title': {
+      only(1)
+      const title = oneLine('the title', rest[0])
+      using db = openLists(root)
+      return show(titleNotes(db, caller, title), saved => saved.title)
     }
     default:
       throw new UsageError(usage)
