@@ -438,15 +438,16 @@ test('turn-end reminds once per change: a title older than the todos, and what i
 
   const { id } = f.json(now, 'todo', 'add', '--title', 'Write the guide')
   const untitled = remind()
-  expect(untitled).toContain(`'${cli}' notes title TEXT --session now`)
+  expect(untitled).toContain('notes title TEXT')
+  expect(untitled).toContain(`'${cli}' ... --session now`)
   expect(untitled).not.toContain('todo set')
   expect(remind()).toBe('')
 
   f.json(now, 'todo', 'set', id, 'working')
   f.json(now, 'notes', 'title', 'guide started')
   const working = remind()
-  expect(working).toContain(`${id}  working  Write the guide`)
-  expect(working).toContain(`'${cli}' todo set ID done --session now`)
+  expect(working).toContain(`${id}  Write the guide`)
+  expect(working).toContain('todo set ID done')
   expect(working).not.toContain('notes title')
   expect(remind()).toBe('')
 
@@ -478,7 +479,7 @@ test("the plugin's command hooks: the whole list after a resume or a compaction,
   expect(fire('Stop', { stop_hook_active: true })).toBe('')
   const { hookSpecificOutput: end } = JSON.parse(fire('Stop'))
   expect(end.hookEventName).toBe('Stop')
-  expect(end.additionalContext).toContain('notes title TEXT --session now')
+  expect(end.additionalContext).toContain('notes title TEXT')
   expect(fire('Stop')).toBe('')
 
   const { hookSpecificOutput: whole } = JSON.parse(fire('SessionStart', { source: 'compact' }))
