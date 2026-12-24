@@ -22,7 +22,7 @@ PY
   update) shift; exec "$ROOT/bin/install-cli" --update "$@" ;;
   engine) shift; exec "$ROOT/bin/notes-keeping-engine" "$@" ;;
   tasks) shift; exec "$ROOT/bin/notes-keeping-tasks" "$@" ;;
-  todo|notes|context) exec "$ROOT/bin/notes-keeping-lists" "$@" ;;
+  todo|notes|context|turn-end) exec "$ROOT/bin/notes-keeping-lists" "$@" ;;
   dashboard) shift; exec "$ROOT/bin/notes-keeping-tasks" serve "$@" ;;
   codex)
     shift

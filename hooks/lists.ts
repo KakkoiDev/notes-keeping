@@ -52,6 +52,8 @@ const SCHEMA = [
   // log.session: the conversation that made the change. sessions.told: the last log row its agent knows about.
   `ALTER TABLE log ADD COLUMN session TEXT;
    ALTER TABLE sessions ADD COLUMN told INTEGER NOT NULL DEFAULT 0;`,
+  // reminded: the last log row when its agent was last reminded at the end of a turn.
+  `ALTER TABLE sessions ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0;`,
 ]
 
 // One database, so that a change, its log row and its request id are saved together or not at all.
@@ -230,6 +232,30 @@ export function changedContext(db: Database, caller: Caller): Todo[] {
     if (changed.size === 0) return []
     tell(db, caller)
     return todosOf(db, chainOf(db, list)).filter(todo => changed.has(todo.id))
+  })
+}
+
+// What the conversation's agent left open at the end of a turn. Each change is reminded of once.
+// isTitleOld: it changed a todo after it last wrote the title. working: the todos it set to working and left there.
+export function turnEnd(db: Database, caller: Caller): { isTitleOld: boolean; working: Todo[] } {
+  return change(db, caller, ['turn-end'], () => {
+    const nothing = { isTitleOld: false, working: [] }
+    const list = currentList(db, caller)
+    if (list === undefined) return nothing
+    const last = db.query<{ moved: number; titled: number; reminded: number }, [string]>(`
+      SELECT coalesce(max(CASE WHEN todo IS NOT NULL THEN seq END), 0) AS moved,
+        coalesce(max(CASE WHEN action = 'notes.title' THEN seq END), 0) AS titled,
+        (SELECT reminded FROM sessions WHERE session = ?1) AS reminded
+      FROM log WHERE session = ?1`).get(caller.session!)!
+    if (last.moved <= last.reminded) return nothing
+    const mine = new Set(db.query<{ todo: string }, [string, number]>(`
+      SELECT todo FROM log AS own WHERE session = ? AND seq > ? AND seq = (SELECT max(seq) FROM log WHERE todo = own.todo)`)
+      .all(caller.session!, last.reminded).map(row => row.todo))
+    db.run('UPDATE sessions SET reminded = ? WHERE session = ?', [last.moved, caller.session!])
+    return {
+      isTitleOld: last.moved > last.titled,
+      working: todosOf(db, chainOf(db, list)).filter(todo => todo.state === 'working' && mine.has(todo.id)),
+    }
   })
 }
 

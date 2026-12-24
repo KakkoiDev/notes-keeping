@@ -122,8 +122,8 @@ function engine(
   // replaceError: when set, every write of the notes file fails with it.
   const mutation = { objectiveError: undefined as string | undefined, replaceError: undefined as string | undefined, objectives: [] as unknown[] }
   const worklist: { tasks: Task[]; requests: Operation[] } = { tasks: [], requests: [] }
-  // What `notes list` and `context` answer, the calls they got, and the stderr they fail with.
-  const previous: { notes: Previous[]; more: boolean; full: string; changes: string; calls: string[][]; error: string | undefined } = { notes: [], more: false, full: '', changes: '', calls: [], error: undefined }
+  // What `notes list`, `context` and `turn-end` answer, the calls they got, and the stderr they fail with.
+  const previous: { notes: Previous[]; more: boolean; full: string; changes: string; turnEnd: string; calls: string[][]; error: string | undefined } = { notes: [], more: false, full: '', changes: '', turnEnd: '', calls: [], error: undefined }
   const ui: Ui = { panes: new Map(), shown: undefined, opened: [], closed: [], status: [], toasts: [], isPlaced: true, isFocusable: true, fills: [], isFillable: true, draft: '', notices: [], copied: [], copyRefused: undefined, rows: {} }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
@@ -160,8 +160,8 @@ function engine(
     }
     if (e.argv[0]?.endsWith('/notes-keeping-lists')) {
       previous.calls.push(e.argv.slice(1))
-      const { notes, more, full, changes, error } = previous
-      const stdout = e.argv[1] !== 'context' ? JSON.stringify({ notes, more }) : e.argv[2] === '--full' ? full : changes
+      const { notes, more, full, changes, turnEnd, error } = previous
+      const stdout = e.argv[1] === 'turn-end' ? turnEnd : e.argv[1] !== 'context' ? JSON.stringify({ notes, more }) : e.argv[2] === '--full' ? full : changes
       return { value: { exitCode: error === undefined ? 0 : 1, stdout, stderr: error ?? '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (e.argv.at(-1) === '--hook') {
@@ -4694,4 +4694,49 @@ test('without a todo store no message starts a process; a failed read is told an
   await submit($, 'two')
   expect(sent.map(row => row.text)).toEqual(['one', 'two'])
   expect(ui.toasts.filter(text => text.includes('database is locked'))).toHaveLength(1)
+})
+
+function stop($: Engine, isActive = false) {
+  return $.classic.Stop({ hook_event_name: 'Stop', session_id: SESSION, transcript_path: '/t.jsonl', cwd: ROOT, stop_hook_active: isActive })
+}
+
+test('an agent about to finish gets the todo reminder once, never while it already answers one', async ($, on) => {
+  on('classic.Stop', () => ({}))
+  const { previous } = engine(on, { ...LISTS })
+  previous.turnEnd = 'abc1234  working  Write the guide\n'
+  expect(await stop($, true)).toEqual({})
+  expect(previous.calls).toEqual([])
+  expect(await stop($)).toEqual({ additionalContext: ['abc1234  working  Write the guide'] })
+  expect(previous.calls).toEqual([['turn-end', '--session', SESSION]])
+  previous.turnEnd = ''
+  expect(await stop($)).toEqual({})
+})
+
+test('the end of a turn starts no process without a todo store; a failed read is told and the turn still ends', async ($, on) => {
+  on('classic.Stop', () => ({}))
+  const fs: Fs = {}
+  const { previous, ui } = engine(on, fs)
+  expect(await stop($)).toEqual({})
+  expect(previous.calls).toEqual([])
+  Object.assign(fs, LISTS)
+  previous.error = 'notes-keeping: database is locked'
+  expect(await stop($)).toEqual({})
+  expect(ui.toasts.filter(text => text.includes('database is locked'))).toHaveLength(1)
+})
+
+test('an agent may not act as the human in a notes-keeping command, nor open the todo store past it', async ($, on) => {
+  engine(on, {})
+  on('tool.call', () => ({ result: {} }))
+  const denied = async (command: string) => JSON.stringify(await $.tool.call({ tool: 'Bash', command })).includes('deny')
+  for (const command of [
+    'notes-keeping todo set abc1234 done --as human',
+    "'/opt/nk/bin/notes-keeping' todo add --title 'a; b' --as=human",
+    `echo '{"kind":"objective","actor":"captain"}' | notes-keeping engine`,
+    `sqlite3 ${DIR}/.lists/lists.sqlite 'DELETE FROM todos'`,
+  ]) expect([command, await denied(command)]).toEqual([command, true])
+  for (const command of [
+    'notes-keeping todo set abc1234 done --as agent:pi',
+    'notes-keeping todo add --title "Ask a human"',
+    'grep -rn "as human" docs',
+  ]) expect([command, await denied(command)]).toEqual([command, false])
 })

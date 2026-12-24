@@ -427,3 +427,34 @@ test('context --changes tells once what others changed in the list, never what t
   f.run(now, 'context', '--full')
   expect(f.run(now, 'context', '--changes').out).toBe('')
 })
+
+test('turn-end reminds once per change: a title older than the todos, and what is still marked working', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  const [now, other] = [{ cwd, session: 'now' }, { cwd, session: 'other' }]
+  const remind = () => f.run(now, 'turn-end').out
+  expect(f.run(now, 'turn-end')).toMatchObject({ code: 0, out: '' })
+  expect(f.run({ cwd }, 'turn-end').code).toBe(2)
+
+  const { id } = f.json(now, 'todo', 'add', '--title', 'Write the guide')
+  const untitled = remind()
+  expect(untitled).toContain(`'${cli}' notes title TEXT --session now`)
+  expect(untitled).not.toContain('todo set')
+  expect(remind()).toBe('')
+
+  f.json(now, 'todo', 'set', id, 'working')
+  f.json(now, 'notes', 'title', 'guide started')
+  const working = remind()
+  expect(working).toContain(`${id}  working  Write the guide`)
+  expect(working).toContain(`'${cli}' todo set ID done --session now`)
+  expect(working).not.toContain('notes title')
+  expect(remind()).toBe('')
+
+  f.json(now, 'todo', 'set', id, 'done')
+  f.json(now, 'notes', 'title', 'guide written')
+  expect(remind()).toBe('')
+
+  f.run(other, 'notes', 'load')
+  f.json(other, 'todo', 'set', id, 'working')
+  expect(remind()).toBe('')
+})
