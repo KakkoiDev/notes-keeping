@@ -238,6 +238,8 @@ Without marked or copied text, the same key lists the waiting notes and the kept
 Up and Down (or `k` and `j`) move, `e` edits a note, `x` removes, `u` undoes the last removal, Esc or `q` closes. The
 text a note is on shows under the selected note.
 
+`?` in either popup lists its keys and says how notes reach the agent.
+
 - A note names the conversation it is for by its title. pi and Claude Code name theirs on the tmux pane when they start, Codex
   with your first message. In a pane where none is named, it is the newest conversation of the pane's project that has a
   list, and the popup says so.
@@ -269,7 +271,8 @@ Top to bottom:
 | --- | --- |
 | `s` | Move to prompt: put every waiting note into the prompt box and record them in `# Chat`; the keyboard moves to the prompt with them, so Enter sends them (ctrl+x tab returns to the panel) |
 | `u` | after a `[remove]`: puts back the note or kept text removed last |
-| `b` | from a note opened by its mark in the transcript: back to the list |
+| `b` | from a note opened by its mark in the transcript: back to the list; from the help: back to where you were |
+| `?` | Help: how to send the notes, and every key of the panel |
 
 Every key is also clickable, and a click leaves the keyboard in the panel. Notes added from a terminal appear there within 5 seconds.
 

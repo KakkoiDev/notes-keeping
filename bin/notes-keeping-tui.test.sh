@@ -120,7 +120,7 @@ def lines_of(draw, *args):
     assert '\x1b' not in last, repr(last)
     return last.split('\r\n')
 PY
-export PYTHONPATH="$PYTHONPATH:$H" TUI="$ROOT/bin/notes-keeping-tui"
+export H PYTHONPATH="$PYTHONPATH:$H" TUI="$ROOT/bin/notes-keeping-tui"
 
 # The list: the layout, then every height, size and selected entry: what does not fit is counted, a title has an entry under
 # it, and the keys stay on the last line.
@@ -144,7 +144,7 @@ assert drawn(2, 1, 0, 11) == [
     '*Kept (1)*',
     '  kept 0',
     '', '', '',
-    '*e* Edit   *x* Remove   *Up/Down* Move   *Esc* Close',
+    '*e* Edit   *x* Remove   *Up/Down* Move   *?* Help   *Esc* Close',
 ], drawn(2, 1, 0, 11)
 # The quote is under the selected note only, a kept text is not edited, and undo is there once something was removed.
 assert drawn(1, 1, 1, 12, 'Removed.', True) == [
@@ -154,13 +154,13 @@ assert drawn(1, 1, 1, 12, 'Removed.', True) == [
     '*Kept (1)*',
     '[> kept 0]',
     '', '', '', '', '', '',
-    'Removed.  *u* Undo   *x* Remove   *Esc* Close',
+    'Removed.  *u* Undo   *x* Remove   *?* Help   *Esc* Close',
 ], drawn(1, 1, 1, 12, 'Removed.', True)
 empty = drawn(0, 0, 0, 12, todos=3, session='')
 assert empty[:5] == ['*Notes waiting (0)*', '  ~No note waits.~', '', '*Kept (0)*', '  ~Nothing kept.~'], empty
-assert re.fullmatch(r'~3 open todos, the newest conversation of .*~', empty[-2]) and empty[-1] == '*Esc* Close', empty
+assert re.fullmatch(r'~3 open todos, the newest conversation of .*~', empty[-2]) and empty[-1] == '*?* Help   *Esc* Close', empty
 assert drawn(1, 0, 0, 12, todos=1)[-2] == '~1 open todo~'
-assert drawn(1, 0, 0, 12, problem='note 1 is already sent')[-2:] == ['note 1 is already sent', '*e* Edit   *x* Remove   *Up/Down* Move   *Esc* Close']
+assert drawn(1, 0, 0, 12, problem='note 1 is already sent')[-2:] == ['note 1 is already sent', '*e* Edit   *x* Remove   *Up/Down* Move   *?* Help   *Esc* Close']
 
 assert '  ~... 2 notes, 1 kept text below~' in drawn(5, 1, 0, 9), drawn(5, 1, 0, 9)
 assert '  ~... 1 note above, 1 kept text below~' in drawn(3, 2, 3, 9), drawn(3, 2, 3, 9)
@@ -179,6 +179,84 @@ for rows in range(6, 40):
                 for total, shown, word in ((notes, r'\bnote \d', 'note'), (kept, r'\bkept \d', 'kept text')):
                     seen = sum(bool(re.search(shown, line)) for line in lines)
                     assert seen + sum(int(n) for n in re.findall(rf'(\d+) {word}', sign)) == total, case
+PY
+
+# The help: ? in a popup lists every key that does something there, and how a note reaches the agent. On a small screen it has pages.
+python3 - <<'PY'
+import contextlib
+import os
+from screen import lines_of, module, screen
+
+NAMES = {module.UP: 'Up', '\x1bOA': 'Up', module.DOWN: 'Down', '\x1bOB': 'Down', '\x1b': 'Esc', '\x03': 'Ctrl+C'}
+KEYS = [chr(code) for code in range(1, 127)] + [module.UP, module.DOWN, module.LEFT, module.RIGHT, '\x1bOA', '\x1bOB', *module.HOME, *module.END]
+SEND = [
+    '*Send notes to the agent*',
+    '  Your next message in the chat takes every waiting note along.',
+    "  In Claude Code's Notes panel, s puts them in the prompt box first.",
+]
+PICKED = os.path.join(os.environ['H'], 'picked')
+
+class Waits(Exception):
+    pass
+
+def after(popup, keys, size=(75, 14)):
+    """Presses the keys in a popup. Answers what is on the screen, what was asked of the store, and whether the popup is still open."""
+    screen(*size)
+    pressed, asked, state = iter(keys), [], ['closed']
+    def read_key():
+        try:
+            return next(pressed)
+        except StopIteration:
+            raise Waits from None
+    def store(*args):
+        asked.append(args)
+        return True, 'Done.'
+    module.read_key, module.store_command = read_key, store
+    module.raw_screen = contextlib.nullcontext
+    module.read_held = lambda session: {'title': 'work', 'open': 0, 'kept': [{'id': 9, 'text': 'kept'}],
+                                        'notes': [{'id': n, 'quote': f'quote {n}', 'text': f'note {n}'} for n in range(4)]}
+    module.edit_note = lambda *args: asked.append('edit')
+    module.pane_message = lambda *args: None
+    with open(PICKED, 'w') as handle:
+        handle.write('picked text')
+    def run():
+        try:
+            popup()
+        except Waits:
+            state[0] = 'open'
+    return lines_of(run), asked, state[0]
+
+def the_list():
+    module.list_popup('session')
+
+def pick():
+    module.pick_popup('server', '%1', 'session', PICKED)
+
+for popup, first in ((the_list, ['j', 'x']), (pick, [])):
+    before = after(popup, first)
+    assert '*?* Help' in before[0][-1], before[0]
+    shown, asked, state = after(popup, [*first, '?'])
+    assert shown[:3] == SEND and shown[-1] == '*any key* Back' and len(shown) == 14, shown
+    assert (asked, state) == (before[1], 'open')
+    listed = {name for line in shown[5:-1] if line for name in line.split('*')[1].split(', ')}
+    # A key with nothing bound to it only takes the message of the last change away.
+    idle = after(popup, [*first, '\x01'])
+    bound = {NAMES.get(key, key) for key in KEYS if key != '?' and after(popup, [*first, key]) != idle}
+    assert len(bound) > 2 and bound | {'?'} == listed, (bound, listed)
+    # Any key goes back to the popup, Esc too, and does nothing else.
+    for key in ('\x1b', 'x', 'i'):
+        assert after(popup, [*first, '?', key]) == idle, key
+    # What does not fit comes on the next page.
+    pages = [after(popup, [*first, '?'], (75, 8))[0]]
+    while pages[-1][-1] == '*any key* More':
+        pages.append(after(popup, [*first, *'?' * (len(pages) + 1)], (75, 8))[0])
+    assert len(pages) > 1 and all(len(page) == 8 for page in pages) and pages[-1][-1] == '*any key* Back', pages
+    assert [line for page in pages for line in page[:-1] if line] == [line for line in shown[:-1] if line], pages
+
+# In a narrow popup the last line leaves keys out, never the help or the way out.
+for columns in range(30, 75):
+    last = after(the_list, ['j', 'x'], (columns, 14))[0][-1]
+    assert last.endswith('*?* Help   *Esc* Close') and len(last.replace('*', '')) < columns, (columns, last)
 PY
 
 # The editor: what is drawn is what is saved, with the keys on the last line and the text between.
@@ -309,6 +387,7 @@ printf 'ok   two panes map to distinct notes\n'
 printf 'ok   event replay writes once\n'
 printf 'ok   no-selection opens the list of notes and kept texts\n'
 printf 'ok   the list counts the notes and kept texts that do not fit\n'
+printf 'ok   ? lists every key of a popup and how a note reaches the agent\n'
 printf 'ok   the note editor draws what it saves, keeps its keys on the last line and asks before it drops a text\n'
 printf 'ok   clipboard preview requires a fresh one-shot arm and rejects a race\n'
 printf 'ok   a service left by an older version can be stopped, no other process is\n'
