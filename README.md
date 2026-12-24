@@ -34,7 +34,7 @@ In pi, todos, previous notes, notes and kept texts work as described under [Comm
 - The agent is reminded once, before it finishes, of a todo it left `working` or a title it did not update.
 - The agent cannot run a command `--as human` or write in the notes folder. This stops mistakes, not intent.
 
-There is no panel and no selection key in pi: add a note from another terminal in the same project with `notes-keeping note add`. It goes to the project's newest conversation that has a list; `--session ID` names another, and `/session` in pi shows the ID.
+There is no panel in pi. For a note on selected text, use the [tmux key](#selected-text-in-tmux-for-any-agent). Outside tmux, run `notes-keeping note add` in another terminal in the same project. It goes to the project's newest conversation that has a list; `--session ID` names another, and `/session` in pi shows the ID.
 
 ### Codex CLI
 
@@ -55,7 +55,7 @@ The installer updates one marked block in `~/.tmux.conf` and loads that block in
 
 ### Codex notes popup
 
-Press the tmux prefix, then Shift+N. A range marked in tmux copy mode opens Notes with that text as an in-memory draft. The shortcut captures the range directly. A copy made with a supported tmux copy key in the last 30 seconds also prefills Notes. With neither kind of selection, the popup starts on Todos. All paths open the workspace for the source pane's note.
+In a pane that runs Codex, press the tmux prefix, then Shift+N. A range marked in tmux copy mode opens Notes with that text as an in-memory draft. The shortcut captures the range directly. A copy made with a supported tmux copy key in the last 30 seconds also prefills Notes. With neither kind of selection, the popup starts on Todos. All paths open the workspace for the source pane's note.
 
 On macOS, press Prefix then Shift+P to arm one clipboard preview for the current pane for 30 seconds. Copy in Codex, then press Prefix and Shift+N. For `/copy` or Ctrl+O, press Enter when the Codex copy picker appears. The next popup shortcut consumes the arm. A changed clipboard opens Notes with a preview. The clipboard is shared across apps, so check the text before queuing or saving. Ordinary opens keep focusing Todos.
 
@@ -203,7 +203,23 @@ notes-keeping note send                 # print the waiting notes and mark them 
 - A note or kept text is at most 4,000 characters, a quote 20,000. An agent adds one only when you ask.
 - Only you change or remove one: these commands refuse an agent. A sent note cannot be edited.
 
-In Claude Code, `n` and `i` on selected text write here, and the panel's Notes view lists both. Text that older versions
+### Selected text in tmux, for any agent
+
+```sh
+notes-keeping tmux install              # once; not needed after install-codex
+```
+
+1. Mark text in tmux copy mode, or copy it there with the mouse or a copy key in the last 30 seconds.
+2. Press the tmux prefix, then Shift+N. A popup shows the text.
+3. `n` writes a note on it, Ctrl+S saves the note. `i` keeps the text. Esc cancels.
+
+- The popup says which conversation it is for. pi and Claude Code name theirs on the tmux pane when they start. In a
+  pane where none is named, it is the newest conversation of the pane's project that has a list.
+- The name stays on the pane after the agent ends, until another pi or Claude Code starts there.
+- A note goes out with your next message in pi and Claude Code. For another agent, `notes-keeping note send` prints it.
+- A pane that runs Codex opens the [Codex notes popup](#codex-notes-popup) instead.
+
+In Claude Code, `n` and `i` on selected text write here too, and the panel's Notes view lists both. Text that older versions
 put under `# Important` stays in the session notes file and is shown there too.
 
 ## The panel

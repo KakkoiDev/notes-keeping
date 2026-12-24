@@ -4601,6 +4601,24 @@ async function bandText($: Engine): Promise<string> {
   return text
 }
 
+test('in tmux the conversation is named on its pane, also after /clear; a run without a screen names nothing', async ($, on) => {
+  shell.vars = { TMUX_PANE: '%7' }
+  const session = { id: SESSION }
+  const { clock, git } = engine(on, {}, {}, undefined, undefined, session)
+  const named = () => git.calls.filter(argv => argv[0] === 'tmux')
+  await $.session.start({ ...START, isInteractive: false })
+  await clock.advance(1200)
+  expect(named()).toEqual([])
+  await $.session.start(START)
+  await clock.advance(5000)
+  expect(named()).toEqual([['tmux', 'set-option', '-p', '-t', '%7', '@notes-keeping-session', SESSION]])
+  await $.session.end({ sessionId: SESSION, reason: 'clear', resume: { id: SESSION } })
+  session.id = NEXT_ID
+  await clock.advance(1200)
+  expect(named().at(-1)?.at(-1)).toBe(NEXT_ID)
+  expect(named()).toHaveLength(2)
+})
+
 test('a new conversation shows the previous notes of its directory until the first message', async ($, on) => {
   const sent = submitting(on)
   const { clock, previous } = engine(on, {})
@@ -4772,6 +4790,16 @@ test('the Notes view lists the waiting notes and the kept texts of the store; re
   held.notes.push({ id: 2, quote: 'from tmux', text: 'why?', row: null, at: null, session: SESSION, isGone: false })
   await clock.advance(5_000)
   expect((await pane.find({ key: 'reply:1' }))?.props).toMatchObject({ value: 'why?' })
+
+  // Or as soon as the view opens, by its key or by the command.
+  await pane.press({ key: 'view:todos' })
+  held.kept.push({ id: 2, text: 'kept from tmux', isGone: false })
+  await pane.press({ key: 'view:queue' })
+  expect(await pane.find({ type: 'Text', text: 'kept from tmux' })).toBeDefined()
+  await pane.press({ key: 'view:todos' })
+  held.kept.push({ id: 3, text: 'also from tmux', isGone: false })
+  await run($, 'replies')
+  expect(await pane.find({ type: 'Text', text: 'also from tmux' })).toBeDefined()
   await pane.unmount()
 })
 
