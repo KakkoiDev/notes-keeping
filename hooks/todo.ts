@@ -12,16 +12,13 @@ export type Candidate = { text: string; isSure: boolean; id?: string }
 export type Verdict = { label: string; p: number; probs: Record<string, number> }
 export type Decision = { status: Status; label: string; p: number }
 // What the todo list remembers between runs: candidate lines already judged, the status the AI last wrote
-// per item, the items whose status the captain set (by hand or click), which the log flags when Laya changes them,
+// per item, the items whose status the captain set (by hand or by command), which the log flags when Laya changes them,
 // the items a label was asked for, each asked once, the status the bridge last reported per linked item, and the status
 // the captain clicked per item, which Laya leaves alone while the item keeps it. pauses: the pause reason the bridge last
 // reported per linked item.
 export type Memory = { seen: string[]; ai: Record<string, Status>; pins: string[]; labeled: string[]; bridge: Record<string, Status>; pauses?: Record<string, string> }
 
 export const STATUSES: readonly Status[] = ['todo', 'in-progress', 'done', 'declined', 'blocked', 'paused']
-// A click cycles these; blocked is set by firstmate through the bridge, paused by the pause key or the bridge, and a click
-// on a blocked or paused item sets it to todo.
-const CYCLE: readonly Status[] = ['todo', 'in-progress', 'done', 'declined']
 export const EMPTY: Memory = { seen: [], ai: {}, pins: [], labeled: [], bridge: {} }
 // A line is dropped as background only when Laya is this sure it is not a task.
 export const BACKGROUND_FLOOR = 0.8
@@ -158,10 +155,6 @@ export function items(body: string): Item[] {
   return parse(body).flatMap(line => ('item' in line ? [line.item] : []))
 }
 
-export function cycle(status: Status): Status {
-  return CYCLE[(CYCLE.indexOf(status) + 1) % CYCLE.length] ?? 'todo'
-}
-
 function oneLine(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
@@ -264,19 +257,6 @@ function updateBlocks(updates: string): { text: string; id?: string; at: number;
     const whole = part.map(({ line }) => line).join('\n').trim()
     return [{ text: head(lines.slice(at).map(({ line }) => line)), id: splitId(first.line).id, at: first.at, whole }]
   })
-}
-
-// The [UPDATE] header lines followed by no text up to the next header: they make no candidate.
-export function emptyUpdates(updates: string): string[] {
-  const empty: string[] = []
-  let header: string | undefined
-  for (const line of [...updates.split('\n'), '[UPDATE]']) {
-    if (UPDATE_TAG.test(line.trim())) {
-      if (header !== undefined) empty.push(header)
-      header = line.trim()
-    } else if (line.trim() !== '') header = undefined
-  }
-  return empty
 }
 
 // Items added before the text was kept whole carry it cut at MAX_TEXT: a line matches under either key.
@@ -485,9 +465,9 @@ export function pin(memory: Memory, key: string): Memory {
   return memory.pins.includes(key) ? memory : { ...memory, pins: [...memory.pins, key] }
 }
 
-// A click on an item, by id or text key, sets its next status; the caller pins it. reason: the pause reason, for a change
+// Sets the status of an item, by id or text key; the caller pins it. reason: the pause reason, for a change
 // to paused. The write gives every item an id.
-export function cycleItem(body: string, key: string, change: (status: Status) => Status = cycle, reason?: string): string {
+export function cycleItem(body: string, key: string, change: (status: Status) => Status, reason?: string): string {
   const isIt = (item: Item) => idOf(item) === key || keyOf(item.text) === key
   return format(withIds(parse(body).map(line => ('item' in line && isIt(line.item) ? { item: withStatus(line.item, change(line.item.status), reason) } : line))))
 }

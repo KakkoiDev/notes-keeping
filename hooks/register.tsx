@@ -1,13 +1,12 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ChatNote, Fleet, FleetRow, Kept, Notes, Offer, Opened, Pair, Select, SubLine, Todo, View, WorkShown } from '../types'
+import type { ChatNote, Kept, Notes, Offer, Pair, Select, View } from '../types'
 import { inline, markedParts } from './anchor'
 import type { MarkedPart } from './anchor'
 import type { ActorId } from './actors'
-import { actorLabel } from './actors'
 import type { Entry } from './logs'
-import { addsItem, historyOf, importLegacy, logRow, overdue, pickedEntry, readRows, recordedEntry, unpicked } from './logs'
+import { addsItem, ageOf, importLegacy, logRow, overdue, pickedEntry, recordedEntry, unpicked } from './logs'
 import { revisionOf } from './mutation'
 import {
   AGENT_TAG,
@@ -23,7 +22,6 @@ import {
   carryOver,
   chatNotes,
   create,
-  dropEmptyUpdate,
   fileName,
   inject,
   injectPrevious,
@@ -38,32 +36,22 @@ import {
   stamp,
   stampIds,
   summary,
-  updateLine,
   withoutLogs,
 } from './notes'
-import { EMPTY, bridgeMoves, candidateKeys, candidates, changeLine, cleanLabel, context, cycle, cycleItem, diffSnapshot, emptyUpdates, format, idFor, idOf, isBackground, items, keyOf, labelPrompt, legend, markOf, moved, parse, pausedContext, pin, reconcile, row, settle, shown, snapshotOf, sourceOf, updateOf, why, withIds, withoutIds } from './todo'
-import type { Applied, Candidate, Change, Item, Memory, Move, Status, Verdict } from './todo'
-import { TodoSlot, blockedFirst, hiddenFor, isShown, nextFilter, nextShown, rowId, rowKey, selectedOf, stepStatus } from './todos'
-import type { Landing } from './todos'
-import { WorkSlot, ageOf, answerText, copyText, details, unlinkedRows, nameOf, reportHead, selectedRow, todoLines, unlinkedText, workerBlock, reportRowOf } from './work'
+import { EMPTY, bridgeMoves, candidateKeys, candidates, changeLine, cleanLabel, context, cycleItem, diffSnapshot, format, idFor, idOf, isBackground, items, keyOf, labelPrompt, markOf, moved, parse, pausedContext, pin, reconcile, row, settle, shown, snapshotOf, updateOf, withIds, withoutIds } from './todo'
+import type { Candidate, Change, Item, Memory, Move, Status, Verdict } from './todo'
 import type { Task } from './worklist'
 import { commandDenial, denial, isUnder } from './guard'
-import { changedText, countsOf, dayOf, offerContext, type Line } from './offer'
+import { changedText, countsOf, dayOf, offerContext, todoLine, type Line } from './offer'
 
 const NAME = 'notes-keeping'
 const PANE = 'notes-keeping'
-// The answer field's key, one per Work row: the engine keeps a field's text by key, so a shared key would open the next
-// row's field with the text left in the last one.
-const workReplyKey = (task: string): string => `work:reply:${task}`
 const SELECT = 'notes-keeping-select'
 const TITLE = 'Notes'
 const DIR = '.notes-keeping'
 // An engine action with no handler mounted at the prompt; a Global binding of the chord in the user's keybindings.json presses it.
 const ACTION = 'app:cycleDiffBase'
 const CHORD = 'ctrl+q'
-// Only the diff panel Claude Code drew before cc-plugin-diff handles it, so a PaneField binding of it reaches the update box's editor Button.
-const EDITOR_ACTION = 'app:toggleDiffNoiseFilter'
-const EDITOR_CHORD = 'ctrl+e'
 const GIT_MS = 10_000
 const POLL_MS = 600
 const REFRESH_MS = 5_000
@@ -73,9 +61,6 @@ const PASTE_MS = 2_000
 const PREVIEW = 60
 const HISTORY_CAP = 20
 const HISTORY_USAGE = '/notes-keeping history <n|file|path>'
-// The most of a report the Work report view draws.
-const REPORT_CHARS = 60_000
-const NOTE = 'note:'
 // The engine's mark opening a reply on macOS, as Claude Code 2.1.314 draws it.
 const BULLET = '⏺ '
 const HEAD_CHARS = 200
@@ -117,7 +102,6 @@ const LABEL_MODEL = 'haiku'
 const LABEL_MS = 20_000
 // Where Laya and bridge moves were logged before the # Logs section; read once per notes file, never written.
 const LEGACY_LOG = 'todo-changes.log'
-const LOG_ROWS = 200
 // An executable under the session root, run only when present: `status` reports linked items' statuses, `notify` takes changes on stdin,
 // `pending` hands out the updates firstmate queued for a notes file and `answer` takes the outcome of one on stdin.
 const BRIDGE = 'config/notes-keeping-bridge'
@@ -133,15 +117,15 @@ const USAGE = [
   '  important [text]           keep text, or the selected text',
   '  reply <text>               queue the selected text and your reply; they go out with your next message',
   '  paste [--from <source>] [text]  queue pasted text (the clipboard when no text) to go out with your next message',
-  '  note <text>                add a note to the last pasted text; the queue view edits it',
-  '  replies                    open the panel at the queue: every reply editable, s moves all into the prompt',
-  '  todo [sync]                show the todo list; sync runs Laya over the objectives and the last reply now',
+  '  note <text>                add a note to the last pasted text; the notes panel edits it',
+  '  replies                    same as show',
+  '  todo [sync]                list the todos; sync runs Laya over the objectives and the last reply now',
+  '  todo <number> <status>     set an item of the notes file: todo, in-progress, done, declined or paused <reason>',
   '  tasks list|create|edit     work with the shared local task list',
   '  history [n|file|path]      list or continue earlier notes. An absolute or ~/ path imports an external note',
-  `  show | hide                open or close the notes panel (also ${CHORD}) at the todo list; t todos, o objectives (u update, e editor), c chat, q notes and kept texts, h history, l logs, s send queue`,
+  `  show | hide                open or close the notes panel (also ${CHORD}): the waiting notes and the kept texts`,
   '  debug                      the selection poll: how often it ran, when last, the live selection, and why recent ones opened no pane',
   `${CHORD} works once ~/.claude/keybindings.json binds it: { "bindings": [{ "context": "Global", "bindings": { "${CHORD}": "${ACTION}" } }] }`,
-  `${EDITOR_CHORD} in the update box opens the editor on the new update once it binds { "context": "PaneField", "bindings": { "${EDITOR_CHORD}": "${EDITOR_ACTION}" } }`,
   'Session-note writes start a notes file when the session has none.',
 ].join('\n')
 
@@ -154,31 +138,10 @@ const queue = atom({ plugin: 'notes-keeping', key: 'queue' } as const, [] as Pai
 const kept = atom({ plugin: 'notes-keeping', key: 'kept' } as const, [] as Kept[])
 // What u in the panel puts back: the note or kept text removed last.
 const removed = atom({ plugin: 'notes-keeping', key: 'removed' } as const, null as { noun: 'note' | 'keep'; id: number } | null)
-const editing = atom({ plugin: 'notes-keeping', key: 'editing' } as const, false)
-const draft = atom({ plugin: 'notes-keeping', key: 'draft' } as const, '')
-// The text the Paste view holds; sending its notes leaves it there.
-const pasteText = atom({ plugin: 'notes-keeping', key: 'pasteText' } as const, '')
-const view = atom({ plugin: 'notes-keeping', key: 'view' } as const, 'todos' as View)
+const view = atom({ plugin: 'notes-keeping', key: 'view' } as const, 'notes' as View)
 const isNotesOpen = atom({ plugin: 'notes-keeping', key: 'isNotesOpen' } as const, false)
-const picked = atom({ plugin: 'notes-keeping', key: 'picked' } as const, null as Opened | null)
-const cursor = atom({ plugin: 'notes-keeping', key: 'cursor' } as const, null as string | null)
-const todoCursor = atom({ plugin: 'notes-keeping', key: 'todoCursor' } as const, null as string | null)
-const hidden = atom({ plugin: 'notes-keeping', key: 'hidden' } as const, [] as Status[])
-// The todo item the Item view shows, by its row id.
-const todoOpen = atom({ plugin: 'notes-keeping', key: 'todoOpen' } as const, null as string | null)
-// The row z asked a pause reason for, while its field is open.
-const todoPausing = atom({ plugin: 'notes-keeping', key: 'todoPausing' } as const, null as string | null)
 // The note the Note view shows, by its id.
 const noteOpen = atom({ plugin: 'notes-keeping', key: 'noteOpen' } as const, null as string | null)
-// The last `bridge fleet` read; null while the session root has no bridge.
-const fleet = atom({ plugin: 'notes-keeping', key: 'fleet' } as const, null as Fleet | null)
-const workShown = atom({ plugin: 'notes-keeping', key: 'workShown' } as const, [] as WorkShown[])
-const workCursor = atom({ plugin: 'notes-keeping', key: 'workCursor' } as const, null as string | null)
-// The fleet row the Work item view shows, by its task id.
-const workOpen = atom({ plugin: 'notes-keeping', key: 'workOpen' } as const, null as string | null)
-const workAnswering = atom({ plugin: 'notes-keeping', key: 'workAnswering' } as const, false)
-// The view v was pressed in, where b goes back to from the report reader.
-const reportFrom = atom({ plugin: 'notes-keeping', key: 'reportFrom' } as const, 'work-item' as View)
 
 function message(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).split('\n')[0] ?? 'unknown error'
@@ -190,11 +153,6 @@ function bindKey(sessionId: string): string {
 
 function headKey(sessionId: string): string {
   return `head:${sessionId}`
-}
-
-// Set by an attach from the panel: the next prompt carries the attached file.
-function attachedKey(sessionId: string): string {
-  return `attached:${sessionId}`
 }
 
 // Set by a compaction of the main conversation: the next prompt carries the whole notes file.
@@ -220,12 +178,6 @@ let isTold = false
 let ticks = 0
 let lastTick = 0
 const outcomes: { at: number; text: string }[] = []
-let landing: Landing | undefined
-// Current pane order. External todo changes rebuild it; a marker click updates its source so that click redraws in place.
-// Module reload drops it, causing a fresh blocked-first build.
-let todoLayout: { path: string; source: string; order: string[] } | undefined
-// Steps the selected to-do of the last Todos draw; the key strip's Left and Right reach it through ui.message.
-let stepSelected: ((by: 1 | -1) => unknown) | undefined
 
 async function boundPath($: EngineInterface): Promise<string | undefined> {
   const id = await $.session.id()
@@ -386,7 +338,7 @@ async function bridgeOf($: EngineInterface): Promise<string | undefined> {
   return (await $.fs.exists(bridge)) ? bridge : undefined
 }
 
-async function runBridge($: EngineInterface, bridge: string, verb: 'status' | 'notify' | 'pending' | 'answer' | 'fleet' | 'picked', arg: string | readonly string[], stdin = ''): Promise<string> {
+async function runBridge($: EngineInterface, bridge: string, verb: 'status' | 'notify' | 'pending' | 'answer' | 'picked', arg: string | readonly string[], stdin = ''): Promise<string> {
   const done = await $.process.run([bridge, verb, ...(typeof arg === 'string' ? [arg] : arg)], { stdin, timeoutMs: BRIDGE_MS })
   if (done.exitCode !== 0) throw new Error(`bridge ${verb} failed: ${done.stderr.trim().split('\n').pop() || done.exitCode}`)
   return done.stdout
@@ -781,39 +733,31 @@ async function syncTodo($: EngineInterface, answer: string): Promise<void> {
   if (next !== undefined) await syncTodo($, next)
 }
 
-// A click or Enter sets the next status, f and p the next or previous one: the captain's, logged and sent as theirs.
-// It counts as hand-set: Laya leaves it. A change that leaves the line as it was writes nothing. reason: the pause reason z
-// asked for, written on the item and logged.
-async function clickItem($: EngineInterface, key: string, change: (status: Status) => Status = cycle, reason?: string): Promise<void> {
+// Sets the status of one item, by its place in the list, logged and sent as the actor's. It counts as hand-set: Laya leaves
+// it. Says what changed; undefined when there is no such item.
+async function setItem($: EngineInterface, number: number, to: Status, reason: string, actor: ActorId): Promise<string | undefined> {
   const path = await boundPath($)
-  if (path === undefined) return
+  if (path === undefined) return undefined
   const bridge = await bridgeOf($)
-  let unblocked: string | undefined
-  const changes = await locked(async () => {
+  const done = await locked(async () => {
     const md = await readText($, path)
     const before = items(sections(md).todo)
-    const body = cycleItem(sections(md).todo, key, change, reason)
-    if (body === cycleItem(sections(md).todo, key, status => status)) return []
+    const was = before[number - 1]
+    if (was === undefined) return undefined
+    const key = idOf(was)
+    const body = cycleItem(sections(md).todo, key, () => to, to === 'paused' ? reason : undefined)
     const after = items(body)
-    const isIt = (item: Item) => idOf(item) === key || keyOf(item.text) === key
-    const was = before.find(isIt)
-    const now = after.find(isIt)
-    if (was?.status === 'blocked' && now?.status !== 'blocked') unblocked = shown(now ?? was)
-    if (todoLayout?.path === path) todoLayout = { ...todoLayout, source: body }
+    const now = after[number - 1] ?? was
     const found = await changesSince($, path, before, after)
     const at = await $.clock.now()
-    const entries = foundEntries(found, at)
-    const lines = foundLines(found)
-    if (was !== undefined && now !== undefined) {
-      entries.push({ at, actor: 'captain', action: 'status', item: now, from: was.status, to: now.status, ...(now.reason === undefined ? {} : { note: now.reason }) })
-      lines.push(changeLine({ item: now, from: was.status, to: now.status }, 'captain'))
-    }
-    await save($, path, await logged($, path, stampIds(setTodo(md, body), after), entries), 'todo')
+    const change = { item: now, from: was.status, to }
+    const entries: Entry[] = [...foundEntries(found, at), { at, actor, action: 'status', ...change, ...(now.reason === undefined ? {} : { note: now.reason }) }]
+    warn($, told('', await save($, path, await logged($, path, stampIds(setTodo(md, body), after), entries), 'todo')))
     await remember($, path, after, pin(await readMemory($, path), key))
-    return lines
+    return { said: `${shown(now)}: ${was.status} -> ${to}`, lines: [...foundLines(found), changeLine(change, actor)] }
   })
-  if (bridge !== undefined) await notify($, bridge, path, changes)
-  if (unblocked !== undefined) $.ui.toast(`${unblocked} is no longer blocked.`)
+  if (done !== undefined && bridge !== undefined) await notify($, bridge, path, done.lines)
+  return done?.said
 }
 
 function told(text: string, said: readonly string[]): string {
@@ -895,12 +839,22 @@ async function init($: EngineInterface, args: string, actor: ActorId): Promise<s
   return told(`Notes started: ${path}`, said)
 }
 
-async function todoCommand($: EngineInterface, args: string): Promise<string> {
+const SETTABLE: readonly Status[] = ['todo', 'in-progress', 'done', 'declined', 'paused']
+
+// The todos of the store, then those of the notes file with the number that sets their status.
+async function todoCommand($: EngineInterface, args: string, actor: ActorId): Promise<string> {
   if (args === 'sync') await syncTodo($, '')
-  else if (args !== '') return 'Usage: /notes-keeping todo [sync]'
+  else if (args !== '') {
+    const [, number, to, reason = ''] = /^(\d+)\s+(\S+)\s*([\s\S]*)$/.exec(args) ?? []
+    const status = SETTABLE.find(one => one === to)
+    if (status === undefined || (status === 'paused') !== (reason !== '')) return `Usage: /notes-keeping todo [sync | <number> ${SETTABLE.join('|')} <reason>]; only paused takes a reason, and needs one`
+    return (await setItem($, Number(number), status, reason, actor)) ?? `No item ${number} in the notes file.`
+  }
   const path = await boundPath($)
   const list = path === undefined ? [] : items(sections(await readText($, path)).todo)
-  return list.length === 0 ? 'No todo items yet.' : list.map(item => row(item)).join('\n')
+  const stored = (await hasLists($)) ? await lists<Line[]>($, ['todo', 'list']) : []
+  const parts = [stored.map(todoLine), list.length === 0 ? [] : ['In the notes file:', ...list.map((item, i) => `${i + 1}  ${row(item)}`)]]
+  return parts.filter(part => part.length > 0).map(part => part.join('\n')).join('\n\n') || 'No todo items yet.'
 }
 
 async function sharedTasks($: EngineInterface, operation: object): Promise<Task[] | Task | undefined> {
@@ -1142,30 +1096,6 @@ async function clipboardText($: EngineInterface): Promise<string> {
   return pasted?.exitCode === 0 ? pasted.stdout.trim() : ''
 }
 
-// A fleet row's report path: as the bridge names it, or relative to the session root, the firstmate home.
-async function reportPath($: EngineInterface, report: string): Promise<string> {
-  return report.startsWith('/') ? report : `${await $.session.root()}/${report}`
-}
-
-// e on a fleet row: its report in the editor popup the notes file opens in.
-async function editReport($: EngineInterface, report: string): Promise<void> {
-  const path = await reportPath($, report)
-  const editor = (await $.env.get('VISUAL')) || (await $.env.get('EDITOR'))
-  if (!editor || !(await $.env.get('TMUX'))) {
-    await $.process.run(['open', path], { timeoutMs: GIT_MS })
-    return
-  }
-  const popup = $.process.spawn({ argv: ['tmux', 'display-popup', '-E', '-w', '90%', '-h', '90%', `${editor} ${editorTarget(editor, path, undefined)}`] })
-  for await (const _ of popup) continue
-  await popup.result
-}
-
-// A report as the pane draws it: cut at REPORT_CHARS with a line saying so; undefined when it could not be read.
-function clipReport(text: string | undefined): string | undefined {
-  if (text === undefined || text === '') return undefined
-  return text.length <= REPORT_CHARS ? text : `${text.slice(0, REPORT_CHARS)}\n\n(cut at ${REPORT_CHARS} characters; e opens the whole file)`
-}
-
 async function selected($: EngineInterface): Promise<string> {
   return ((await $.ui.selection())?.text ?? '').trim()
 }
@@ -1213,7 +1143,6 @@ async function rewordQueued($: EngineInterface, at: number, user: string): Promi
 }
 
 let openTodos = 0
-let queued: readonly Pair[] = []
 
 // The queue counted by kind: replies to Claude's text and notes on pasted text.
 function queuedText(list: readonly Pair[]): string | undefined {
@@ -1228,52 +1157,8 @@ function queuedText(list: readonly Pair[]): string | undefined {
   return open.length + waiting.length === 0 ? undefined : `notes: ${[...open, ...waiting].join(' · ')}`
 }
 
-// The text cut where each part first occurs, in order of place; a part not found, or overlapping one before it, is not marked.
-function marks(text: string, parts: readonly string[]): { text: string; isMarked: boolean }[] {
-  const found = [...new Set(parts)]
-    .map(part => ({ at: text.indexOf(part), end: text.indexOf(part) + part.length }))
-    .filter(one => one.at !== -1 && one.end > one.at)
-    .sort((a, b) => a.at - b.at)
-  const out: { text: string; isMarked: boolean }[] = []
-  let at = 0
-  for (const one of found) {
-    if (one.at < at) continue
-    if (one.at > at) out.push({ text: text.slice(at, one.at), isMarked: false })
-    out.push({ text: text.slice(one.at, one.end), isMarked: true })
-    at = one.end
-  }
-  if (at < text.length) out.push({ text: text.slice(at), isMarked: false })
-  return out
-}
-
 function showQueue($: EngineInterface, list: readonly Pair[]): void {
-  queued = list
   $.ui.status(queuedText(list))
-}
-
-// Todo item labels by item id, the names fleet rows linked to an item take.
-function labelsOf(current: Notes | null): Record<string, string> {
-  const labels: Record<string, string> = {}
-  for (const item of current === null ? [] : items(current.sections.todo)) if (item.id !== undefined) labels[item.id] = shown(item)
-  return labels
-}
-
-let isToldNoFleet = false
-
-// Each refresh reads the fleet. A bridge from before calls left the plugin still prints a row per captain call: dropped here.
-async function watchFleet($: EngineInterface): Promise<void> {
-  const bridge = await bridgeOf($)
-  if (bridge === undefined) return
-  let raw: Pick<Fleet, 'rows'>
-  try {
-    raw = JSON.parse(await runBridge($, bridge, 'fleet', (await keptPath($)) ?? '')) as Pick<Fleet, 'rows'>
-  } catch (error) {
-    if (!isToldNoFleet) $.ui.toast(`notes-keeping: ${message(error)}`)
-    isToldNoFleet = true
-    return
-  }
-  const now = await $.clock.now()
-  await update($, fleet, () => ({ rows: raw.rows.filter(row => row.word !== 'call'), at: now }))
 }
 
 // The selection is answered: the same text does not raise the pane again until it changes.
@@ -1299,15 +1184,6 @@ async function queueReply($: EngineInterface, agent: string, user: string, row?:
   showQueue($, next)
   $.ui.invalidate('ui.render')
   await finish($, agent)
-}
-
-// A note on a part of the Paste view's text: queued as pasted text with the note, then the notes panel is back at that view.
-async function queuePasted($: EngineInterface, part: string, user: string): Promise<void> {
-  const whole = await read($, pasteText)
-  const next = await update($, queue, list => [...list, { agent: part, user, pasted: whole === part ? {} : { whole } }])
-  showQueue($, next)
-  await finish($, part)
-  await showNotes($, 'paste')
 }
 
 // Moves every queued reply into the prompt box; the user presses Enter. Nothing is sent from here. The replies leave the
@@ -1351,11 +1227,10 @@ async function sendQueue($: EngineInterface): Promise<void> {
 }
 
 // An open notes pane holding the keyboard refuses the selection pane's focus and keeps it a tab behind, so it closes first.
-// Text selected in the Paste view opens the note box at once.
-async function openSelect($: EngineInterface, selection: string, row: string | undefined, isPasted = false): Promise<void> {
+async function openSelect($: EngineInterface, selection: string, row: string | undefined): Promise<void> {
   if ((await $.ui.panes()).some(pane => pane.id === PANE)) await hideNotes($)
-  await update($, select, () => ({ mode: isPasted ? 'reply' : 'menu', selection, ...(row === undefined ? {} : { row }), isPlaced: false, hadFocus: false, ...(isPasted ? { isPasted: true as const } : {}) }))
-  const opened = await $.ui.open({ id: SELECT, title: isPasted ? 'Note' : 'Selection', focus: true, closeOnEscape: true, rows: 4 })
+  await update($, select, () => ({ mode: 'menu', selection, ...(row === undefined ? {} : { row }), isPlaced: false, hadFocus: false }))
+  const opened = await $.ui.open({ id: SELECT, title: 'Selection', focus: true, closeOnEscape: true, rows: 4 })
   await update($, select, current => (current === null ? null : { ...current, isPlaced: opened.isPlaced }))
   isReflowed = true
   if (!opened.isPlaced && !isTold) {
@@ -1376,61 +1251,9 @@ async function refresh($: EngineInterface): Promise<void> {
   await publish($, path, await readText($, path))
 }
 
-// hx takes file:line, vi-family editors +line; another editor opens the file at its top.
-function editorTarget(editor: string, path: string, line: number | undefined): string {
-  const quoted = `'${path.replaceAll("'", "'\\''")}'`
-  if (line === undefined) return quoted
-  const name = editor.trim().split(/\s+/)[0]?.split('/').pop() ?? ''
-  if (name === 'hx' || name === 'helix') return `${quoted}:${line}`
-  if (['vi', 'vim', 'nvim', 'nano', 'emacs', 'kak'].includes(name)) return `+${line} ${quoted}`
-  return quoted
-}
-
-// The engine keeps the terminal, so the editor runs in a tmux popup; `display-popup -E` returns when the editor exits.
-// From the update box the file gets a new [UPDATE] holding the box's text first, the editor opens on it, and it is dropped if left empty.
-async function openEditor($: EngineInterface, isUpdate = false): Promise<void> {
-  const editor = (await $.env.get('VISUAL')) || (await $.env.get('EDITOR'))
-  if (!editor) {
-    $.ui.toast(`${NAME}: set $VISUAL or $EDITOR to open the notes file in your editor.`)
-    return
-  }
-  if (!(await $.env.get('TMUX'))) {
-    $.ui.toast(`${NAME}: e opens the editor in a tmux popup; this session runs outside tmux.`)
-    return
-  }
-  const { path, said } = await bound($)
-  const when = stamp(await $.clock.now())
-  const line = isUpdate
-    ? await locked(async () => {
-        const md = addUpdate(await readText($, path), when, await read($, draft))
-        await persist($, path, md, 'update draft', false)
-        const at = updateLine(md, when)
-        return at === undefined ? undefined : at + 1
-      })
-    : undefined
-  const wasEmpty = emptyUpdates(sections(await readText($, path)).updates)
-  const popup = $.process.spawn({ argv: ['tmux', 'display-popup', '-E', '-w', '90%', '-h', '90%', `${editor} ${editorTarget(editor, path, line)}`] })
-  let errors = ''
-  for await (const chunk of popup) if (chunk.stream === 'stderr') errors += chunk.text
-  const ended = await popup.result
-  if (ended.code !== 0 && errors.trim() !== '') $.ui.toast(`${NAME}: the editor popup failed: ${errors.trim().split('\n')[0]}`)
-  if (isUpdate) await update($, editing, () => false)
-  const written = await locked(async () => {
-    const md = await readText($, path)
-    const kept = isUpdate ? dropEmptyUpdate(md, when) : md
-    const isKept = isUpdate && kept === md && updateLine(md, when) !== undefined
-    for (const header of emptyUpdates(sections(kept).updates).filter(one => !wasEmpty.includes(one))) {
-      $.ui.toast(`${NAME}: ${header} has no text; no todo item is made from it.`)
-    }
-    return persist($, path, kept, isKept ? 'update' : 'editor', true)
-  })
-  warn($, told('', [...said, ...written]))
-  void syncTodo($, '')
-}
-
-async function showNotes($: EngineInterface, at: View = 'todos'): Promise<void> {
+async function showNotes($: EngineInterface, at: View = 'notes'): Promise<void> {
   await refresh($)
-  if (at === 'queue') await showHeld($)
+  if (at === 'notes') await showHeld($)
   await update($, view, () => at)
   await $.ui.open({ id: PANE, title: TITLE, focus: true, closeOnEscape: true })
   await update($, isNotesOpen, () => true)
@@ -1439,7 +1262,6 @@ async function showNotes($: EngineInterface, at: View = 'todos'): Promise<void> 
 // A close the mod asks for itself does not pass through its own ui.close hook.
 async function hideNotes($: EngineInterface): Promise<void> {
   await $.ui.close({ id: PANE })
-  await update($, editing, () => false)
   await update($, isNotesOpen, () => false)
 }
 
@@ -1469,19 +1291,13 @@ async function poll($: EngineInterface): Promise<string> {
     }
     await finish($, current.selection)
     isReflowed = false
-    // Esc or the close mark on the note box of pasted text goes back to the Paste view.
-    if (current.isPasted === true && selectPane === undefined) await showNotes($, 'paste')
     return `${current.mode} lost the keyboard, closed: ${current.selection}`
   }
   if (current !== null && isFocused && !current.hadFocus) await update($, select, () => ({ ...current, hadFocus: true }))
   // A selection with no transcript row lies in a pane or the prompt: while a pane of this plugin is shown it is the pane's text.
   const picked = await $.ui.selection()
   const isInPane = picked !== undefined && picked.requestId === undefined && panes.some(pane => (pane.id === PANE || pane.id === SELECT) && pane.isShown)
-  // In the Paste view, a selection within the pasted text is one to note.
-  const pasted = await read($, pasteText)
-  const inPasted = (picked?.text ?? '').trim()
-  const isPasted = isInPane && inPasted !== '' && panes.some(pane => pane.id === PANE && pane.isShown) && (await read($, view)) === 'paste' && pasted.includes(inPasted)
-  const text = isInPane && !isPasted ? '' : (picked?.text ?? '').trim()
+  const text = isInPane ? '' : (picked?.text ?? '').trim()
   // The first selection read after the dock opens or closes is the old one, moved by the reflow: it counts as answered.
   if (isReflowed) {
     isReflowed = false
@@ -1509,8 +1325,8 @@ async function poll($: EngineInterface): Promise<string> {
     return `still changing: ${text}`
   }
   if (!(await isReleased($, text))) return `held, the clipboard has not taken it: ${text}`
-  await openSelect($, text, picked?.requestId, isPasted)
-  return `opened${isPasted ? ' on pasted text' : ''}: ${text}`
+  await openSelect($, text, picked?.requestId)
+  return `opened: ${text}`
 }
 
 // Keeps an outcome only when it differs from the last one, so a quiet poll leaves one line.
@@ -1612,12 +1428,11 @@ export const register: Register = on => {
         const panes = await $.ui.panes()
         if (panes.some(pane => pane.id === PANE)) {
           await refresh($)
-          if ((await read($, view)) === 'queue') await showHeld($)
+          if ((await read($, view)) === 'notes') await showHeld($)
         }
         await watchTodo($)
         await drainQueue($)
         await watchPickups($)
-        await watchFleet($)
         await syncLinks($)
       })
     }
@@ -1651,36 +1466,13 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // The row the focus ring stands on is the note a, in the History list, attaches, and the todo item f and p step.
-  on('ui.focus', { requestId: PANE }, async ($, e, next) => {
-    if (e.element?.startsWith(NOTE) === true) await update($, cursor, () => e.element?.slice(NOTE.length) ?? null)
-    const id = rowId(e.element ?? '')
-    if (id !== undefined) await update($, todoCursor, () => id)
-    const task = e.element?.startsWith('work:') === true ? e.element.slice('work:'.length) : undefined
-    if (task !== undefined && (await read($, fleet))?.rows.some(row => row.task === task) === true) await update($, workCursor, () => task)
-    return next(e)
-  })
-
-  // A click on the pane presses its Button but leaves the keyboard where it was: after the press the pane takes it back,
-  // and a click on a todo row's marker selects that row. An open before the press runs drops the press.
+  // A click on the pane presses its Button but leaves the keyboard where it was: after the press the pane takes it back.
+  // An open before the press runs drops the press.
   on('ui.press', { requestId: PANE }, async ($, e, next) => {
     const isFocused = (await $.ui.panes()).find(pane => pane.id === PANE)?.isFocused !== false
-    const id = /^todo(?:#\d+)?:/.test(e.element) ? rowId(e.element) : undefined
-    if (id !== undefined) {
-      await update($, todoCursor, () => id)
-      await $.ui.focus({ requestId: PANE, key: e.element }).catch(() => undefined)
-    }
     const done = await next(e)
     if (!isFocused) await $.ui.open({ id: PANE, title: TITLE, focus: true, closeOnEscape: true })
     return done
-  })
-
-  // Left and Right on the key strip step the selected to-do, through the path f and p use.
-  on('ui.message', { element: 'status:arrows' }, async ($, e, next) => {
-    const data = e.data
-    const by = typeof data === 'object' && data !== null && !Array.isArray(data) ? (data as { step?: unknown }).step : undefined
-    if (by === 1 || by === -1) await stepSelected?.(by)
-    return next(e)
   })
 
   on('ui.close', async ($, e, next) => {
@@ -1691,17 +1483,8 @@ export const register: Register = on => {
         await update($, select, () => null)
       }
       isReflowed = true
-      // Esc or the close mark on the note box of pasted text goes back to the Paste view; the testing kit cannot raise this close.
-      if (current?.isPasted === true) {
-        const done = await next(e)
-        await showNotes($, 'paste')
-        return done
-      }
     }
-    if (e.id === PANE) {
-      await update($, editing, () => false)
-      await update($, isNotesOpen, () => false)
-    }
+    if (e.id === PANE) await update($, isNotesOpen, () => false)
     return next(e)
   })
 
@@ -1749,15 +1532,13 @@ export const register: Register = on => {
           await update($, queue, rows => rows.map((row, j) => (j === at ? { ...row, user: row.user === '' ? rest : `${row.user}\n${rest}` } : row)))
           return { text: 'Note added to the pasted text.' }
         }
-        case 'replies':
-          await showNotes($, 'queue')
-          return {}
         case 'todo':
-          return { text: await todoCommand($, rest) }
+          return { text: await todoCommand($, rest, actor) }
         case 'tasks':
           return { text: await worklistCommand($, rest) }
         case 'history':
           return await history($, rest, actor)
+        case 'replies':
         case 'show':
           await showNotes($)
           return {}
@@ -1842,16 +1623,13 @@ export const register: Register = on => {
     const paused = isWhole ? pausedContext(sections(md).todo) : undefined
     const added = isWhole ? [inject(md, path), ...(paused === undefined ? [] : [paused])] : todo === undefined ? [] : [`${todo}\n${logsHint(path)}`]
     added.push(...shared)
-    // The file the notes continue: once after a panel attach, and again with the whole notes file.
+    // The file the notes continue goes with the whole notes file.
     // Only a notes file of the folder: the line can be edited by hand to name any path.
-    const attachedAt = attachedKey(id)
-    const isAttached = e.isMeta !== true && (await $.store.get(attachedAt)) === true
     const continued = sections(md).continuation
-    if ((isWhole || isAttached) && continued !== undefined && (await listNotes($)).includes(continued)) {
+    if (isWhole && continued !== undefined && (await listNotes($)).includes(continued)) {
       const previous = `${await notesDir($)}/${continued}`
       added.push(injectPrevious(await readText($, previous), previous))
     }
-    if (isAttached) await $.store.delete(attachedAt)
     if (added.length === 0) return next({ ...e, text })
     return next({ ...e, text, context: [...(e.context ?? []), ...added] })
   })
@@ -1876,7 +1654,7 @@ export const register: Register = on => {
           onPress={() => toggleNotes($)}
         />
         {waiting === 0 ? null : <Button key="send-queue" plain dimColor label={`[send queue: ${waiting}]`} onPress={() => sendQueue($)} />}
-        {waiting === 0 ? null : <Button key="edit-queue" plain dimColor label="[edit queue]" onPress={() => showNotes($, 'queue')} />}
+        {waiting === 0 ? null : <Button key="edit-queue" plain dimColor label="[edit queue]" onPress={() => showNotes($)} />}
       </Box>
     )
   })
@@ -1991,17 +1769,17 @@ export const register: Register = on => {
       return (
         <Box flexDirection="column">
           <Text dimColor wrap="wrap">
-            {current.isPasted === true ? '[PASTED]' : AGENT_TAG} {current.selection}
+            {AGENT_TAG} {current.selection}
           </Text>
           <Input
             key="reply"
             label={USER_TAG}
-            placeholder={current.isPasted === true ? 'your note on it; it goes out with your next message' : 'your reply; it goes out with your next message'}
+            placeholder="your reply; it goes out with your next message"
             submitLabel="queue"
             autoFocus
             onSubmit={async (value: string) => {
               if (value.trim() === '') return
-              await (current.isPasted === true ? queuePasted($, current.selection, value.trim()) : queueReply($, current.selection, value.trim(), current.row))
+              await queueReply($, current.selection, value.trim(), current.row)
             }}
           />
         </Box>
@@ -2023,628 +1801,14 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const table = $.ui.resolve(e)
-    const { Box, Button, Markdown, Text } = table
+    const { Box, Button, Text } = table
     // The mobile app draws no field.
     const Input = 'Input' in table ? table.Input : undefined
-    // Mobile and vscode draw no Client, so no arrow strip there.
-    const Client = 'Client' in table ? table.Client : undefined
-    const current = await read($, notes)
-    const isEditing = await read($, editing)
-    const at = await read($, view)
+    const s = (await read($, notes))?.sections
     const list = await read($, queue)
-    const keptTexts = await read($, kept)
-    const undo = await read($, removed)
-    const s = current?.sections
-    const late = overdue(unpicked(s?.logs ?? ''), await $.clock.now())
-    const unordered: Todo[] = s === undefined ? [] : items(s.todo).map(item => ({ id: keyOf(item.text), status: item.status, text: `${shown(item)}${why(item)}` }))
-    const path = current?.path ?? ''
-    const source = s?.todo ?? ''
-    const ids = new Set(unordered.map(item => item.id))
-    if (todoLayout?.path !== path || todoLayout.source !== source || todoLayout.order.length !== ids.size || todoLayout.order.some(id => !ids.has(id))) {
-      todoLayout = { path, source, order: blockedFirst(unordered).map(item => item.id) }
-    }
-    const byId = new Map(unordered.map(item => [item.id, item]))
-    const rows = todoLayout.order.flatMap(id => byId.get(id) ?? [])
-    const hasObjectives = s !== undefined && s.objectives !== ''
-    const go = (to: View) => async () => {
-      await update($, editing, () => false)
-      await update($, picked, () => null)
-      if (to === 'queue') await showHeld($)
-      await update($, view, () => to)
-    }
-    const tab = (key: string, hotkey: string, label: string, to: View) => (
-      <Button key={`view:${key}`} plain hotkey={hotkey} dimColor={at !== to} label={label} onPress={go(to)} />
-    )
-    const step = await read($, picked)
-    const work = await read($, fleet)
-    const hide = await read($, hidden)
-    const unlinked = work === null ? undefined : unlinkedText(work)
-    const back = at === 'history' && step !== null ? async () => {
-          await update($, picked, () => (step.step === 'confirm' ? { ...step, step: 'preview' } : null))
-        } : at === 'work-item' ? go('work') : at === 'work-report' ? go(await read($, reportFrom)) : go('todos')
-    const nav = (
-      <Box key="nav" flexDirection="row" flexWrap="wrap" columnGap={2} marginBottom={1}>
-        {tab('todos', 't', 'Todos', 'todos')}
-        {tab('paste', 'n', 'Paste', 'paste')}
-        {tab('objectives', 'o', 'Objectives', 'objectives')}
-        {tab('chat', 'c', 'Chat', 'chat')}
-        {tab('queue', 'q', `Notes (${list.length})`, 'queue')}
-        {late.length === 0 ? null : <Button key="unread" plain label={`${late.length} unread by firstmate`} onPress={go('queue')} />}
-        {tab('history', 'h', 'History', 'history')}
-        {tab('logs', 'l', 'Logs', 'logs')}
-        <Button key="send" plain hotkey="s" label="Send queue" onPress={() => sendQueue($)} />
-        {at === 'todos' ? null : <Button key="view:back" plain hotkey="b" label="Back" onPress={back} />}
-      </Box>
-    )
-    const selected = selectedOf(rows, hide, await read($, todoCursor))
-    // Selects `id` after `write` changes which rows show, and moves the ring there. The engine keeps the ring at its
-    // position through the redraw that drops or adds rows, and a focus on a row already drawn lands before that
-    // redraw; the row is drawn under a key not drawn before, which the focus waits for.
-    const handOver = async (id: string | undefined, write: () => Promise<unknown>) => {
-      if (id !== undefined) landing = { id, count: (landing?.count ?? 0) + 1 }
-      const key = id === undefined ? undefined : rowKey(id, landing)
-      await write()
-      await update($, todoCursor, () => id ?? null)
-      // The engine answers {} or { deny }; `claude plugin test` has no ring and rejects.
-      if (key !== undefined) await $.ui.focus({ requestId: PANE, key }).catch(() => undefined)
-    }
-    const change = async (id: string, to: (status: Status) => Status, reason?: string) => {
-      const item = rows.find(row => row.id === id)
-      const write = () => clickItem($, id, to, reason)
-      await (item !== undefined && hide.includes(to(item.status)) ? handOver(nextShown(rows, id, hide), write) : write())
-    }
-    stepSelected = by => (selected === undefined ? undefined : change(selected, status => stepStatus(status, by)))
-    const pausing = await read($, todoPausing)
-    const clockNow = await $.clock.now()
-    const subLines: Record<string, SubLine[]> = {}
-    const selectedItem = s === undefined ? undefined : items(s.todo).find(item => keyOf(item.text) === selected)
-    const reportRow = work === null || selectedItem?.id === undefined ? undefined : reportRowOf(work.rows, selectedItem.id)
-    if (work !== null && s !== undefined) for (const item of items(s.todo)) if (item.id !== undefined) subLines[keyOf(item.text)] = todoLines(work.rows, item.id, item.status, clockNow)
-    const pauseField =
-      pausing === null || Input === undefined ? undefined : (
-        <Input
-          key="todo:pause-reason"
-          label={`Why pause ${rows.find(row => row.id === pausing)?.text ?? 'it'}?`}
-          placeholder="the reason, kept on the item; Enter pauses it, Enter on an empty field cancels"
-          submitLabel="pause"
-          autoFocus
-          onSubmit={async (value: string) => {
-            await update($, todoPausing, () => null)
-            if (value.trim() !== '') await change(pausing, () => 'paused', value)
-          }}
-        />
-      )
-    const hideOnly = async (now: Status[]) => {
-      const at = rows.find(item => item.id === selected)
-      const id = selectedOf(rows, now, at !== undefined && now.includes(at.status) ? (nextShown(rows, at.id, now) ?? null) : (selected ?? null))
-      await handOver(id, () => update($, hidden, () => now))
-    }
-    const slot = (
-      <TodoSlot
-        key="todos"
-        Box={Box}
-        Button={Button}
-        Text={Text}
-        Client={Client}
-        todos={rows}
-        hidden={hide}
-        selected={selected}
-        landing={landing}
-        onCycle={id => change(id, cycle)}
-        onOpen={async id => {
-          await update($, todoOpen, () => id)
-          await update($, view, () => 'item')
-        }}
-        onStep={(id, by) => change(id, status => stepStatus(status, by))}
-        onSelect={async id => {
-          await update($, todoCursor, () => id)
-          // The engine answers {} or { deny }; `claude plugin test` has no ring and rejects.
-          await $.ui.focus({ requestId: PANE, key: rowKey(id, landing) }).catch(() => undefined)
-        }}
-        pause={pauseField}
-        lines={subLines}
-        keys={[
-          reportRow === undefined ? null : (
-            <Button
-              key="todo:report"
-              plain
-              hotkey="v"
-              label="report"
-              onPress={async () => {
-                await update($, workOpen, () => reportRow.task)
-                await update($, workAnswering, () => false)
-                await update($, reportFrom, () => 'todos')
-                await update($, view, () => 'work-report')
-              }}
-            />
-          ),
-        ]}
-        onPause={async id => {
-          if (Input === undefined) return $.ui.toast('Pause from a terminal or desktop: this surface draws no field for the reason.')
-          await update($, todoPausing, () => id)
-          // The engine answers {} or { deny }; `claude plugin test` has no ring and rejects.
-          await $.ui.focus({ requestId: PANE, key: 'todo:pause-reason' }).catch(() => undefined)
-        }}
-        onToggle={status => status === 'blocked' ? undefined : hideOnly(hide.includes(status) ? hide.filter(other => other !== status) : [...hide, status])}
-        onFilter={() => hideOnly(hiddenFor(nextFilter(hide)))}
-      />
-    )
-    const hint = (text: string) => (
-      <Text key="hint" dimColor>
-        {text}
-      </Text>
-    )
-    const body = (title: string, text: string) => (
-      <Box key="body" flexDirection="column">
-        <Text bold>{title}</Text>
-        <Text dimColor={text === ''}>{text === '' ? '(empty)' : withoutIds(text)}</Text>
-      </Box>
-    )
-    let content
-    // An open answer field, drawn first in the pane (see the return below).
-    let field: unknown = null
-    if ((at === 'work' || at === 'work-item' || at === 'work-report') && work !== null) {
-      const now = await $.clock.now()
-      const labels = labelsOf(current)
-      const showWork = await read($, workShown)
-      const shownRows = unlinkedRows(work.rows, showWork)
-      const task = at === 'work' ? selectedRow(shownRows, await read($, workCursor)) : await read($, workOpen)
-      const row = work.rows.find(one => one.task === task)
-      // The row an answer goes to, one that waits on firstmate; the reader offers none.
-      const target = at !== 'work-report' && row !== undefined && row.flag !== '' ? row : undefined
-      const isAnswering = (await read($, workAnswering)) && target !== undefined && Input !== undefined
-      const item = row === undefined || row.todos[0] === undefined || s === undefined ? undefined : items(s.todo).find(one => one.id === row.todos[0])
-      const reportText =
-        at !== 'work-report' || row === undefined || row.report === null ? undefined : clipReport(await readText($, await reportPath($, row.report)).catch(() => undefined))
-      field =
-        row === undefined || !isAnswering || target === undefined || Input === undefined ? null : (
-          <Input
-            key={workReplyKey(target.task)}
-            label={target.answer ?? target.task}
-            placeholder="your answer; Enter puts it in the prompt, you send it"
-            submitLabel="fill"
-            autoFocus
-            onSubmit={async (value: string) => {
-              if (value.trim() === '') return
-              const filled = await $.prompt.fill({ text: answerText(target, value.trim()), mode: 'insert' })
-              if (!filled.isFilled) $.ui.toast('The prompt box cannot take the answer now.')
-              await update($, workAnswering, () => false)
-            }}
-          />
-        )
-      const actions =
-        row === undefined || field !== null ? null : (
-          <Box key="work-actions" flexDirection="row" flexWrap="wrap" columnGap={2}>
-            {target === undefined ? null : <Button
-                key="work:answer"
-                plain
-                hotkey="a"
-                label="answer"
-                onPress={async () => {
-                  await update($, workAnswering, () => true)
-                  // The engine answers {} or { deny }; `claude plugin test` has no ring and rejects.
-                  await $.ui.focus({ requestId: PANE, key: workReplyKey(target.task) }).catch(() => undefined)
-                }}
-              />}
-            {at === 'work' ? null : <Button
-              key="work:copy"
-              plain
-              hotkey="y"
-              label={at === 'work-report' ? 'copy report path' : row.pr !== null ? 'copy PR link' : row.report !== null ? 'copy report path' : 'copy task id'}
-              onPress={async () => {
-                const text = at === 'work-report' && row.report !== null ? row.report : copyText(row)
-                const copied = await $.ui.copy({ text })
-                $.ui.toast(copied.isCopied ? `Copied ${text}` : `notes-keeping: the copy did not take (${copied.reason})`)
-              }}
-            />}
-            {row.report === null || at === 'work-report' ? null : (
-              <Button
-                key="work:view"
-                plain
-                hotkey="v"
-                label="read report"
-                onPress={async () => {
-                  await update($, workOpen, () => row.task)
-                  await update($, workAnswering, () => false)
-                  await update($, reportFrom, () => at)
-                  await update($, view, () => 'work-report')
-                }}
-              />
-            )}
-            {row.report === null || at === 'work' ? null : <Button key="work:edit" plain hotkey="e" label="report in editor" onPress={() => editReport($, row.report ?? '')} />}
-            {row.pr === null || at === 'work' ? null : <Button key="work:pr" plain hotkey="u" label="open PR" onPress={() => $.process.run(['open', row.pr ?? ''], { timeoutMs: GIT_MS })} />}
-            {row.live && row.window !== null && at === 'work-item' ? <Button key="work:go" plain hotkey="g" label="go to worker" onPress={() => $.process.run(['tmux', 'switch-client', '-t', row.window ?? ''], { timeoutMs: GIT_MS })} /> : null}
-          </Box>
-        )
-      content =
-        at === 'work' ? (
-          <Box key="content" flexDirection="column">
-            <WorkSlot
-              Box={Box}
-              Button={Button}
-              Text={Text}
-              fleet={work}
-              labels={labels}
-              shown={showWork}
-              selected={row?.task}
-              now={now}
-              onOpen={async (one: string) => {
-                await update($, workOpen, () => one)
-                await update($, workAnswering, () => false)
-                await update($, view, () => 'work-item')
-              }}
-              onToggle={(what: WorkShown) => update($, workShown, list => (list.includes(what) ? list.filter(other => other !== what) : [...list, what]))}
-            />
-            {actions}
-          </Box>
-        ) : at === 'work-report' && row !== undefined ? (
-          <Box key="content" flexDirection="column">
-            {reportHead(row, now, item === undefined ? undefined : { label: shown(item), mark: markOf(item.status) }).map((line, i) => (
-              <Text key={`work-head:${i}`} bold={i === 0} dimColor={i === 1}>
-                {line}
-              </Text>
-            ))}
-            <Box key="work-report-body" flexDirection="column" marginY={1}>
-              {reportText === undefined ? (
-                <Text>{`Cannot read ${row.report ?? 'a report'}: e opens it in the editor, y copies the path`}</Text>
-              ) : (
-                <Markdown key="work:report-text" text={reportText} />
-              )}
-            </Box>
-            {actions}
-          </Box>
-        ) : row === undefined ? (
-          <Box key="content" flexDirection="column">
-            <Text dimColor>This row is no longer in the fleet.</Text>
-            {hint('b goes back')}
-          </Box>
-        ) : (
-          <Box key="content" flexDirection="column">
-            {details(row, nameOf(row, labels), now, item === undefined ? undefined : shown(item)).map((line, i) => (
-              <Text key={`work-line:${i}`}>{line}</Text>
-            ))}
-            {item === undefined ? null : (
-              <Button
-                key="work:item"
-                plain
-                hotkey="d"
-                label="open the todo item"
-                onPress={async () => {
-                  await update($, todoOpen, () => keyOf(item.text))
-                  await update($, view, () => 'item')
-                }}
-              />
-            )}
-            {actions}
-          </Box>
-        )
-    } else if (at === 'history') {
-      const dir = await notesDir($)
-      const own = current?.path
-      const names = (await listNotes($)).filter(name => own === undefined || !own.endsWith(`/${name}`))
-      const open = (name: string, to: Opened['step']) => async () => {
-        await update($, cursor, () => name)
-        await update($, picked, () => ({ name, step: to }))
-      }
-      if (step !== null && step.step === 'confirm') {
-        content = (
-          <Box key="content" flexDirection="column">
-            <Text bold>Attach {step.name}?</Text>
-            <Text>Its objectives, updates and open todo items are copied into this session's notes. Done and declined items stay behind. The copy cannot be undone here; the original is not changed.</Text>
-            <Box flexDirection="row" gap={2}>
-              <Button
-                key="confirm"
-                plain
-                hotkey="y"
-                label="Yes, attach"
-                onPress={async () => {
-                  warn($, told('', (await attach($, step.name, 'captain')).said))
-                  await $.store.set(attachedKey(await $.session.id()), true)
-                  $.ui.toast(`Attached ${step.name}: its objectives, updates and open todo items are copied here; the original is unchanged.`)
-                  await update($, picked, () => null)
-                  await update($, view, () => 'todos')
-                }}
-              />
-              <Button key="cancel" plain hotkey="n" autoFocus label="No, cancel" onPress={() => update($, picked, () => ({ ...step, step: 'preview' }))} />
-            </Box>
-            {hint('y attaches, n or b cancels')}
-          </Box>
-        )
-      } else if (step !== null) {
-        const t = sections(await readText($, `${dir}/${step.name}`).catch(() => ''))
-        content = (
-          <Box key="content" flexDirection="column">
-            <Text bold>{step.name}</Text>
-            <Button key="attach" plain hotkey="a" label="Attach this note" onPress={open(step.name, 'confirm')} />
-            {body('Objectives', [t.continuation === undefined ? '' : `Continuation of: ${t.continuation}\n\n`, t.objectives].join('').trim())}
-            {body('Updates', t.updates)}
-            {body('Todo', t.todo)}
-            {body('Important', t.important)}
-            {body('Chat', t.chat)}
-            {hint('Read-only. a attaches it after a confirmation, b goes back to the list')}
-          </Box>
-        )
-      } else {
-        const rows = await Promise.all(
-          names.slice(0, HISTORY_CAP).map(async name => {
-            const line = summary(await readText($, `${dir}/${name}`).catch(() => ''))
-            const parts = nameParts(name)
-            return { name, label: `${parts === undefined ? name : `${parts.date} ${parts.time}  ${parts.project}  ${parts.shortId}`}  ${line.slice(0, PREVIEW)}` }
-          }),
-        )
-        const marked = await read($, cursor)
-        content = (
-          <Box key="content" flexDirection="column">
-            <Text bold>Earlier notes ({names.length})</Text>
-            {rows.length === 0 ? <Text dimColor>No earlier notes.</Text> : null}
-            {rows.map((row, i) => (
-              <Button key={`${NOTE}${row.name}`} plain autoFocus={i === 0 ? true : undefined} dimColor={marked !== row.name} label={row.label} onPress={open(row.name, 'preview')} />
-            ))}
-            {names.length > HISTORY_CAP ? <Text dimColor>{`(${names.length - HISTORY_CAP} older not listed)`}</Text> : null}
-            {rows.length === 0 ? null : (
-              <Button
-                key="attach"
-                plain
-                hotkey="a"
-                label="Attach selected"
-                onPress={async () => {
-                  const name = marked !== null && names.includes(marked) ? marked : undefined
-                  if (name === undefined) $.ui.toast('Select a note first: Up and Down move, Enter shows it.')
-                  else await update($, picked, () => ({ name, step: 'confirm' }))
-                }}
-              />
-            )}
-            {hint('Up and Down pick a note, Enter shows what it holds, a attaches the picked one after a confirmation. b goes back')}
-          </Box>
-        )
-      }
-    } else if (at === 'paste') {
-      const text = await read($, pasteText)
-      const parts = list.filter(pair => pair.pasted !== undefined).map(pair => pair.agent)
-      content =
-        text === '' ? (
-          <Box key="content" flexDirection="column">
-            {Input === undefined ? (
-              <Text dimColor>Paste from a terminal or desktop: this surface draws no field.</Text>
-            ) : (
-              <Input
-                key="paste:text"
-                label="Paste"
-                placeholder="paste the text here (a Slack message, an email); Enter keeps it"
-                submitLabel="keep"
-                rows={6}
-                autoFocus
-                onSubmit={async (value: string) => {
-                  if (value.trim() !== '') await update($, pasteText, () => value.trim())
-                }}
-              />
-            )}
-            {hint('Paste, then Enter keeps the text here. Select a part of it to note it.')}
-          </Box>
-        ) : (
-          <Box key="content" flexDirection="column">
-            <Text key="paste:shown">
-              {marks(text, parts).map((one, i) =>
-                one.isMarked ? (
-                  <Text key={`paste:mark:${i}`} inverse>
-                    {one.text}
-                  </Text>
-                ) : (
-                  one.text
-                ),
-              )}
-            </Text>
-            <Button key="paste:clear" plain hotkey="x" label="Clear" onPress={() => update($, pasteText, () => '')} />
-            {hint('Select a part to note it; noted parts stay highlighted until sent. s or your next message sends the notes, the text stays. x clears the text, b goes back')}
-          </Box>
-        )
-    } else if (at === 'queue') {
-      content = (
-        <Box key="content" flexDirection="column">
-          {late.length === 0 ? null : (
-            <Box key="unpicked" flexDirection="column" marginBottom={1}>
-              <Text bold>{`Not picked up by firstmate (${late.length})`}</Text>
-              {late.map(one => (
-                <Text key={`unpicked:${one.request}`} wrap="truncate-end">{`  ${one.summary} · recorded ${ageOf(Math.floor(one.at / 1000), clockNow)} ago`}</Text>
-              ))}
-            </Box>
-          )}
-          <Text bold>Queued replies ({list.length})</Text>
-          {list.length === 0 ? <Text dimColor>No replies queued.</Text> : null}
-          {list.map((pair, i) => (
-            <Box key={`queued:${i}`} flexDirection="column" marginBottom={1}>
-              <Text dimColor wrap="truncate-end">
-                {pair.pasted === undefined ? AGENT_TAG : queuedBlock({ ...pair, user: '' }, false).split('\n')[0]} {pair.agent.replace(/\s+/g, ' ')}
-              </Text>
-              {Input === undefined ? (
-                <Text>{`${USER_TAG} ${pair.user}`}</Text>
-              ) : (
-                <Input
-                  key={`reply:${i}`}
-                  label={USER_TAG}
-                  value={pair.user}
-                  submitLabel="keep"
-                  onSubmit={async (value: string) => {
-                    if (value.trim() === '') return
-                    await rewordQueued($, i, value.trim())
-                  }}
-                />
-              )}
-              <Button
-                key={`remove:${i}`}
-                plain
-                dimColor
-                label="[remove]"
-                onPress={async () => {
-                  if (pair.saved !== undefined) return changeHeld($, 'note', pair.saved, 'remove')
-                  showQueue($, await update($, queue, rows => rows.filter((_, j) => j !== i)))
-                }}
-              />
-            </Box>
-          ))}
-          <Text bold>Kept ({keptTexts.length})</Text>
-          {keptTexts.length === 0 ? <Text dimColor>Nothing kept.</Text> : null}
-          {keptTexts.map(({ id, text }) => (
-            <Box key={`kept:${id}`} flexDirection="row" columnGap={2}>
-              <Box flexGrow={1} flexShrink={1}>
-                <Text wrap="wrap">{text}</Text>
-              </Box>
-              <Button key={`drop:${id}`} plain dimColor label="[remove]" onPress={() => changeHeld($, 'keep', id, 'remove')} />
-            </Box>
-          ))}
-          {undo === null ? null : <Button key="undo" plain hotkey="u" label="Undo remove" onPress={() => changeHeld($, undo.noun, undo.id, 'restore')} />}
-          {s === undefined || s.important === '' ? null : body('Important, from the notes file', s.important)}
-          {hint('Tab to a reply, edit it, Enter keeps it. [remove] drops it. s moves the replies into the prompt, b goes back.')}
-        </Box>
-      )
-    } else if (at === 'objectives') {
-      const goals = s === undefined ? '' : [s.continuation === undefined ? '' : `Continuation of: ${s.continuation}\n\n`, s.objectives].join('').trim()
-      const isBoxOpen = isEditing && Input !== undefined
-      const control =
-        isBoxOpen ? (
-          <Input
-            key="objectives"
-            label="Objectives"
-            placeholder={hasObjectives ? 'an update to the objectives' : 'the objectives of this session'}
-            submitLabel="keep"
-            autoFocus
-            onInput={async (value: string) => {
-              await update($, draft, () => value)
-            }}
-            onSubmit={async (value: string) => {
-              try {
-                if (value.trim() !== '') warn($, await objectives($, value.trim(), 'captain'))
-                await update($, editing, () => false)
-              } catch (error) {
-                await update($, draft, () => value)
-                $.ui.toast(`notes-keeping: ${message(error)}`)
-              }
-            }}
-          />
-        ) : (
-          <Button
-            key="objectives"
-            plain
-            hotkey="u"
-            label={hasObjectives ? 'Update objectives' : 'Set objectives'}
-            onPress={async () => {
-              await update($, draft, () => '')
-              await update($, editing, () => true)
-            }}
-          />
-        )
-      content = (
-        <Box key="content" flexDirection="column">
-          {control}
-          <Button
-            key="editor"
-            plain
-            hotkey="e"
-            {...(isBoxOpen && hasObjectives ? { action: EDITOR_ACTION } : {})}
-            label="Open in editor"
-            onPress={() => openEditor($, isBoxOpen && hasObjectives)}
-          />
-          {body('Objectives', goals)}
-          {body('Updates', s?.updates ?? '')}
-          {hint(
-            isBoxOpen && hasObjectives
-              ? `Enter keeps it, ${EDITOR_CHORD} writes it in your editor`
-              : `${hasObjectives ? 'u adds an update under Updates' : 'u sets the objectives'}, Enter keeps it, e opens the notes file in your editor, b goes back`,
-          )}
-        </Box>
-      )
-    } else if (at === 'logs') {
-      const all = readRows(s?.logs ?? '').reverse()
-      content = (
-        <Box key="content" flexDirection="column">
-          <Text bold>Logs ({all.length}), newest first</Text>
-          {all.length === 0 ? <Text dimColor>No actions logged yet.</Text> : null}
-          {all.slice(0, LOG_ROWS).map((one, i) => (
-            <Text key={`log:${i}`} wrap="truncate-end">
-              {[one.time.replace('T', ' ').replace(/Z$/, ''), actorLabel(one.actor), one.item.replace(/^id:[a-z0-9]+ /, ''), one.change === '-' ? one.note : one.change].join('  ')}
-            </Text>
-          ))}
-          {all.length > LOG_ROWS ? <Text dimColor>{`(${all.length - LOG_ROWS} older in the # Logs section of the notes file)`}</Text> : null}
-          {hint('Read-only. Times are UTC. b goes back')}
-        </Box>
-      )
-    } else if (at === 'item') {
-      const openId = await read($, todoOpen)
-      const item = s === undefined ? undefined : items(s.todo).find(one => keyOf(one.text) === openId)
-      const from = s === undefined || item === undefined ? undefined : sourceOf(s, item)
-      const now = await $.clock.now()
-      const linkedRows = work === null || item?.id === undefined ? [] : work.rows.filter(row => !row.gone && row.todos.includes(item.id ?? ''))
-      const history = item?.id === undefined ? [] : historyOf(s?.logs ?? '', item.id, actorLabel)
-      const itemReport = work === null || item?.id === undefined ? undefined : reportRowOf(work.rows, item.id)
-      const withPr = linkedRows.find(row => row.pr !== null)
-      const withWindow = linkedRows.find(row => row.live && row.window !== null)
-      const shownItems = s === undefined ? [] : items(s.todo).filter(one => one.id !== undefined && !hide.includes(one.status))
-      const atShown = shownItems.findIndex(one => keyOf(one.text) === openId)
-      const openNext = (by: 1 | -1) => async () => {
-        const to = shownItems[atShown + by]
-        if (atShown === -1 || to === undefined) return
-        await update($, todoOpen, () => keyOf(to.text))
-        await update($, todoCursor, () => keyOf(to.text))
-      }
-      content =
-        item === undefined ? (
-          <Box key="content" flexDirection="column">
-            <Text dimColor>This item is no longer in the todo list.</Text>
-            {hint('b goes back')}
-          </Box>
-        ) : (
-          <Box key="content" flexDirection="column">
-            <Text bold>{item.label ?? 'Item'}</Text>
-            <Text>{`${legend(item.status)}${why(item)}`}</Text>
-            <Text>{item.text}</Text>
-            {from === undefined ? (
-              <Text dimColor>No objective or update holds this item: it was written in the todo list.</Text>
-            ) : (
-              body(from.section === 'objectives' ? 'From the objectives' : 'From an update', from.text)
-            )}
-            {linkedRows.map(row => (
-              <Box key={`worker:${row.task}`} flexDirection="column" marginTop={1}>
-                {workerBlock(row, now).map((line, i) => (
-                  <Text key={`worker:${row.task}:${i}`} bold={i === 0}>
-                    {line}
-                  </Text>
-                ))}
-              </Box>
-            ))}
-            {history.length === 0 ? null : (
-              <Box key="history" flexDirection="column" marginTop={1}>
-                <Text bold>History</Text>
-                {history.map((line, i) => (
-                  <Text key={`history:${i}`}>{line}</Text>
-                ))}
-              </Box>
-            )}
-            <Box key="item-keys" flexDirection="row" flexWrap="wrap" columnGap={2}>
-              {itemReport === undefined ? null : (
-                <Button
-                  key="item:report"
-                  plain
-                  hotkey="v"
-                  label="report"
-                  onPress={async () => {
-                    await update($, workOpen, () => itemReport.task)
-                    await update($, workAnswering, () => false)
-                    await update($, reportFrom, () => 'item')
-                    await update($, view, () => 'work-report')
-                  }}
-                />
-              )}
-              {itemReport === undefined ? null : <Button key="item:edit" plain hotkey="e" label="editor" onPress={() => editReport($, itemReport.report ?? '')} />}
-              {withPr === undefined ? null : <Button key="item:pr" plain hotkey="u" label="PR" onPress={() => $.process.run(['open', withPr.pr ?? ''], { timeoutMs: GIT_MS })} />}
-              {withWindow === undefined ? null : <Button key="item:go" plain hotkey="g" label="go to worker" onPress={() => $.process.run(['tmux', 'switch-client', '-t', withWindow.window ?? ''], { timeoutMs: GIT_MS })} />}
-              <Button key="item:next" plain hotkey="f" label="next status" onPress={() => change(keyOf(item.text), status => stepStatus(status, 1))} />
-              <Button key="item:prev" plain hotkey="p" label="previous status" onPress={() => change(keyOf(item.text), status => stepStatus(status, -1))} />
-              {shownItems[atShown + 1] === undefined ? null : <Button key="item:down" plain hotkey="j" label="next to-do" onPress={openNext(1)} />}
-              {atShown < 1 ? null : <Button key="item:up" plain hotkey="k" label="previous to-do" onPress={openNext(-1)} />}
-            </Box>
-          </Box>
-        )
-    } else if (at === 'note') {
+    const send = <Button key="send" plain hotkey="s" label="Send queue" onPress={() => sendQueue($)} />
+    const hint = (text: string) => <Text dimColor>{text}</Text>
+    if ((await read($, view)) === 'note') {
       const openId = await read($, noteOpen)
       const one = (await allNotes($)).find(note => note.id === openId)
       const isQueued = list.some(pair => pair.note?.id === openId)
@@ -2654,8 +1818,16 @@ export const register: Register = on => {
         $.ui.toast('Queued note updated.')
         $.ui.invalidate('ui.render')
       }
-      content = (
-        <Box key="content" flexDirection="column">
+      const back = async () => {
+        await showHeld($)
+        await update($, view, () => 'notes')
+      }
+      return (
+        <Box flexDirection="column">
+          <Box flexDirection="row" columnGap={2} marginBottom={1}>
+            {send}
+            <Button key="view:back" plain hotkey="b" label="Back" onPress={back} />
+          </Box>
           {one === undefined ? <Text dimColor>This note is no longer in the notes file or the queue.</Text> : null}
           {one === undefined ? null : <Text dimColor>{`${AGENT_TAG} ${one.agent}`}</Text>}
           {one === undefined || isQueued ? null : <Text>{`${USER_TAG} ${one.user}`}</Text>}
@@ -2664,31 +1836,75 @@ export const register: Register = on => {
           {hint(isQueued ? 'Enter updates it. b goes back' : 'Read-only. b goes back')}
         </Box>
       )
-    } else if (at === 'chat') {
-      content = body('Chat', s?.chat ?? '')
-    } else {
-      content = (
-        <Box key="content" flexDirection="column">
-          {slot}
-          {unlinked === undefined ? null : (
-            <Box key="unlinked" flexDirection="row" columnGap={2}>
-              <Text dimColor>{unlinked}</Text>
-              <Button key="view:work" plain hotkey="w" label="show" onPress={go('work')} />
-            </Box>
-          )}
-          {current === null ? <Text dimColor>No notes for this session yet; the first write starts them.</Text> : <Text dimColor wrap="truncate-start">{current.path}</Text>}
-          {hint('t todos, n paste, o objectives (u adds an update there), c chat, q notes and kept texts, h history, l logs, s send queue, Esc closes')}
-        </Box>
-      )
     }
-    // The engine's keyboard ring is a position among the pane's Buttons and Inputs, kept through a redraw. Drawn first,
-    // the answer field keeps position 0 while the unread badge or a worker row comes or goes above where
-    // it would stand, so the ring stays on it and its keys never press a Button.
+    const keptTexts = await read($, kept)
+    const undo = await read($, removed)
+    const now = await $.clock.now()
+    const late = overdue(unpicked(s?.logs ?? ''), now)
     return (
       <Box flexDirection="column">
-        {field}
-        {nav}
-        {content}
+        <Box flexDirection="row" marginBottom={1}>
+          {send}
+        </Box>
+        {late.length === 0 ? null : (
+          <Box key="unpicked" flexDirection="column" marginBottom={1}>
+            <Text bold>{`Not picked up by firstmate (${late.length})`}</Text>
+            {late.map(one => (
+              <Text key={`unpicked:${one.request}`} wrap="truncate-end">{`  ${one.summary} · recorded ${ageOf(one.at, now)} ago`}</Text>
+            ))}
+          </Box>
+        )}
+        <Text bold>Queued replies ({list.length})</Text>
+        {list.length === 0 ? <Text dimColor>No replies queued.</Text> : null}
+        {list.map((pair, i) => (
+          <Box key={`queued:${i}`} flexDirection="column" marginBottom={1}>
+            <Text dimColor wrap="truncate-end">
+              {pair.pasted === undefined ? AGENT_TAG : queuedBlock({ ...pair, user: '' }, false).split('\n')[0]} {pair.agent.replace(/\s+/g, ' ')}
+            </Text>
+            {Input === undefined ? (
+              <Text>{`${USER_TAG} ${pair.user}`}</Text>
+            ) : (
+              <Input
+                key={`reply:${i}`}
+                label={USER_TAG}
+                value={pair.user}
+                submitLabel="keep"
+                onSubmit={async (value: string) => {
+                  if (value.trim() === '') return
+                  await rewordQueued($, i, value.trim())
+                }}
+              />
+            )}
+            <Button
+              key={`remove:${i}`}
+              plain
+              dimColor
+              label="[remove]"
+              onPress={async () => {
+                if (pair.saved !== undefined) return changeHeld($, 'note', pair.saved, 'remove')
+                showQueue($, await update($, queue, rows => rows.filter((_, j) => j !== i)))
+              }}
+            />
+          </Box>
+        ))}
+        <Text bold>Kept ({keptTexts.length})</Text>
+        {keptTexts.length === 0 ? <Text dimColor>Nothing kept.</Text> : null}
+        {keptTexts.map(({ id, text }) => (
+          <Box key={`kept:${id}`} flexDirection="row" columnGap={2}>
+            <Box flexGrow={1} flexShrink={1}>
+              <Text wrap="wrap">{text}</Text>
+            </Box>
+            <Button key={`drop:${id}`} plain dimColor label="[remove]" onPress={() => changeHeld($, 'keep', id, 'remove')} />
+          </Box>
+        ))}
+        {undo === null ? null : <Button key="undo" plain hotkey="u" label="Undo remove" onPress={() => changeHeld($, undo.noun, undo.id, 'restore')} />}
+        {s === undefined || s.important === '' ? null : (
+          <Box key="important" flexDirection="column">
+            <Text bold>Important, from the notes file</Text>
+            <Text>{withoutIds(s.important)}</Text>
+          </Box>
+        )}
+        {hint('Tab to a reply, edit it, Enter keeps it. [remove] drops it. s moves the replies into the prompt, Esc closes.')}
       </Box>
     )
   })

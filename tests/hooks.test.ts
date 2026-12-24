@@ -1,9 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On, RenderElement } from 'claude-code'
 import type { Engine } from 'claude-code/testing'
-import { actorLabel } from '../hooks/actors'
-import { nextStatus } from '../hooks/todos'
-import { context, idFor, items, pausedContext, withoutIds } from '../hooks/todo'
+import { idFor, items, pausedContext, withoutIds } from '../hooks/todo'
 import { isNotesFile, projectName, sections, stamp } from '../hooks/notes'
 import type { Previous, Todo } from '../hooks/lists'
 import type { Operation, Task } from '../hooks/worklist'
@@ -41,14 +39,12 @@ const bridge: {
   argv: string[][]
   pending: { request: string; text: string; by: string; task: string }[]
   answers: { request: string; answer: unknown }[]
-  fleet: { rows: Record<string, unknown>[] }
-  crew: string
   // When set, status exits 1 with this on stderr.
   statusError: string | undefined
   // The request ids notify printed, in order; when firstmate acknowledged each (UTC), for picked.
   requests: string[]
   picked: Record<string, string>
-} = { links: {}, notified: [], calls: [], argv: [], pending: [], answers: [], fleet: { rows: [] }, crew: '', statusError: undefined, requests: [], picked: {} }
+} = { links: {}, notified: [], calls: [], argv: [], pending: [], answers: [], statusError: undefined, requests: [], picked: {} }
 // The request id the fake bridge prints for its nth note.
 const requestOf = (n: number) => `nk-${String(n).padStart(16, '0')}`
 // What the fake Laya answers; left undefined, the call fails.
@@ -57,8 +53,8 @@ const laya: { answer: ((ask: Ask) => unknown) | undefined; asks: Ask[] } = { ans
 const model: { answer: ((prompt: string) => string) | undefined; asks: string[] } = { answer: undefined, asks: [] }
 // What pbpaste prints; left undefined, the clipboard cannot be read.
 const clipboard: { text: string | undefined } = { text: undefined }
-// The environment past HOME, the commands spawned, what the fake editor writes into the file it opens, and the stderr it fails with.
-const shell: { vars: Record<string, string>; spawned: string[][]; edit: ((text: string) => string) | undefined; error: string | undefined } = { vars: {}, spawned: [], edit: undefined, error: undefined }
+// The environment past HOME.
+const shell: { vars: Record<string, string> } = { vars: {} }
 
 async function flush(): Promise<void> {
   for (let i = 0; i < 5000; i++) await Promise.resolve()
@@ -103,17 +99,12 @@ function engine(
   bridge.argv = []
   bridge.pending = []
   bridge.answers = []
-  bridge.fleet = { rows: [] }
-  bridge.crew = ''
   bridge.statusError = undefined
   bridge.requests = []
   bridge.picked = {}
   model.answer = undefined
   model.asks = []
   clipboard.text = undefined
-  shell.spawned = []
-  shell.edit = undefined
-  shell.error = undefined
   const clock = mock.clock(on, { now: new Date(2026, 9, 26, 10, 58).getTime() })
   mock.store(on, store)
   mock.env(on, { HOME, ...shell.vars })
@@ -124,8 +115,8 @@ function engine(
   const worklist: { tasks: Task[]; requests: Operation[] } = { tasks: [], requests: [] }
   // What `notes list` answers, the calls the store got, and the stderr it fails with: every command, or only the verb in `refused`.
   const previous: { notes: Previous[]; more: boolean; calls: string[][]; error: string | undefined; refused: string | undefined } = { notes: [], more: false, calls: [], error: undefined, refused: undefined }
-  // The conversation's todos others changed, its count of open todos, its notes and its kept texts, as the store holds them.
-  const held: Held = { todos: [], open: 0, notes: [], kept: [] }
+  // The conversation's todos, those others changed, its count of open todos, its notes and its kept texts, as the store holds them.
+  const held: Held = { list: [], todos: [], open: 0, notes: [], kept: [] }
   const ui: Ui = { panes: new Map(), shown: undefined, opened: [], closed: [], status: [], toasts: [], isPlaced: true, isFocusable: true, fills: [], isFillable: true, draft: '', notices: [], copied: [], copyRefused: undefined, rows: {} }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
@@ -208,27 +199,13 @@ function engine(
           ? JSON.stringify(bridge.links)
           : e.argv[1] === 'pending'
             ? JSON.stringify(bridge.pending.splice(0))
-            : e.argv[1] === 'fleet'
-              ? JSON.stringify(bridge.fleet)
-              : e.argv[1] === 'crew'
-                ? bridge.crew
-                : ''
+            : ''
       return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     git.calls.push([...e.argv])
     if (e.argv[3] === 'init') fs[`${DIR}/.git/HEAD`] = 'ref: refs/heads/main\n'
     const stdout = e.argv[3] === 'remote' ? git.remotes : ''
     return { value: { exitCode: 0, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-  })
-  on('process.spawn', async function* (_$, e) {
-    shell.spawned.push([...e.argv])
-    const path = /'(.*)'(?::\d+)?$/.exec(e.argv.at(-1) ?? '')?.[1]
-    if (shell.error !== undefined) {
-      yield { stream: 'stderr' as const, text: shell.error }
-      return { value: { code: 1, signal: null } }
-    }
-    if (path !== undefined && shell.edit !== undefined) fs[path] = shell.edit(fs[path] ?? '')
-    return { value: { code: 0, signal: null } }
   })
   on('model.complete', (_$, e) => {
     model.asks.push(e.prompt)
@@ -291,7 +268,7 @@ function engine(
 }
 
 type HeldNote = { id: number; quote: string; text: string; row: string | null; at: number | null; session: string | null; isGone: boolean }
-type Held = { todos: Todo[]; open: number; notes: HeldNote[]; kept: { id: number; text: string; isGone: boolean }[] }
+type Held = { list: Pick<Todo, 'id' | 'state' | 'title' | 'reason'>[]; todos: Todo[]; open: number; notes: HeldNote[]; kept: { id: number; text: string; isGone: boolean }[] }
 
 // The commands of bin/notes-keeping-lists the plugin runs on one conversation, against `held`.
 function onHeld(held: Held, args: string[]): unknown {
@@ -311,6 +288,7 @@ function onHeld(held: Held, args: string[]): unknown {
   }
   const [noun, verb] = args
   if (noun === 'notes') return { open: held.open, notes: waiting(), kept: held.kept.filter(one => !one.isGone).map(({ id, text }) => ({ id, text })) }
+  if (noun === 'todo') return held.list
   if (noun === 'context') return { todos: held.todos.splice(0), notes: take() }
   if (verb === 'send') return take()
   if (verb === 'add') {
@@ -620,63 +598,9 @@ test('paste with no text takes the clipboard; s moves it with its note into the 
   clipboard.text = undefined
   expect((await run($, 'paste')).text).toBe('Nothing to paste: give text, or copy some first.')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:queue' })
   await pane.input({ key: 'reply:0', text: 'which deploy?' })
   await pane.press({ key: 'send' })
   expect(ui.fills.at(-1)).toEqual({ text: '[PASTED]\nDeploy is red\n[USER] which deploy?', mode: 'insert' })
-  await pane.unmount()
-})
-
-test('the n pane: pasted text stays; a selection in it opens the note box, the noted part is highlighted, the notes go out as queued notes, then the highlights clear; x clears the text', async ($, on) => {
-  const fs: Fs = { [BOUND]: '# Objectives\n\nPlan\n\n## Updates\n\n# Important\n\n# Chat\n' }
-  let selection: string | { text: string } | undefined
-  const sent = submitting(on)
-  const { clock, ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => selection)
-  engineDraws(on)
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'view:paste' }))?.props).toMatchObject({ hotkey: 'n' })
-  await pane.press({ key: 'view:paste' })
-  expect((await pane.find({ key: 'paste:text' }))?.props).toMatchObject({ autoFocus: true })
-  await pane.input({ key: 'paste:text', text: 'Can we ship Friday?\nQA is still open.' })
-  expect(await pane.find({ key: 'paste:text' })).toBeUndefined()
-  expect(await pane.find({ type: 'Text', text: 'Can we ship Friday?' })).toBeDefined()
-
-  selection = { text: 'QA is still open.' }
-  await clock.advance(1800)
-  expect(ui.shown).toBe('notes-keeping-select')
-  const box = await $.ui.mount({ ...SELECT_PANE, surface: 'terminal' })
-  expect((await box.find({ key: 'reply' }))?.props.autoFocus).toBe(true)
-  await box.input({ key: 'reply', text: 'who owns QA?' })
-  await box.unmount()
-  expect(ui.shown).toBe('notes-keeping')
-  expect(ui.status.at(-1)).toBe('notes: 1 note on pasted text queued, sent with your next message. Ctrl+q: edit, remove, send')
-  const marks = async () => (await pane.findAll({ type: 'Text', text: 'QA is still open.' })).filter(one => one.props.inverse === true)
-  expect(await marks()).toHaveLength(1)
-  await clock.advance(1200)
-
-  selection = { text: 'Can we ship Friday?' }
-  await clock.advance(1800)
-  expect(ui.shown).toBe('notes-keeping-select')
-  hostClose(ui, 'notes-keeping-select')
-  await clock.advance(1200)
-  expect(ui.shown).toBe('notes-keeping')
-  expect(await marks()).toHaveLength(1)
-
-  selection = undefined
-  await submit($, 'what should I answer?')
-  const whole = '[PASTED TEXT]\nCan we ship Friday?\nQA is still open.\n[END PASTED TEXT]'
-  const turn = `${whole}\n\n[PASTED]\nQA is still open.\n[USER] who owns QA?\n\nwhat should I answer?`
-  expect(sent.map(row => row.text)).toEqual([turn])
-  expect(fs[BOUND]?.endsWith(`# Chat\n\n${turn.replace(/what should I answer\?$/, '[USER] what should I answer?')}\n`)).toBe(true)
-  expect(await pane.find({ type: 'Text', text: 'Can we ship Friday?' })).toBeDefined()
-  expect(await marks()).toHaveLength(0)
-
-  expect((await pane.find({ key: 'paste:clear' }))?.props).toMatchObject({ hotkey: 'x' })
-  await pane.press({ key: 'paste:clear' })
-  expect(await pane.find({ type: 'Text', text: 'Can we ship Friday?' })).toBeUndefined()
-  expect(await pane.find({ key: 'paste:text' })).toBeDefined()
   await pane.unmount()
 })
 
@@ -860,72 +784,6 @@ test('an attach whose notes write fails can be done again: the items it copies a
   expect(logsOf(fs[BOUND])).toContain(`- ${UTC} | captain | added | ${cell('not yet')} | none -> todo | copied from 2026-10-24-09-00-firstmate-11111111.md`)
 })
 
-test('the panel History view lists other notes newest first; Enter previews one read-only, a asks before attaching, Enter alone never attaches', async ($, on) => {
-  const old = `${DIR}/2026-10-24-09-00-firstmate-11111111.md`
-  const newer = `${DIR}/2026-10-25-18-30-dotfiles-22222222.md`
-  const before = '# Objectives\n\nOld plan\n\n## Updates\n\n[UPDATE] 2026-10-24-10-00\nold change\n\n# Todo\n\n- [x] shipped\n- [-] dropped\n- [~] old change\n- [ ] not yet\n\n# Important\n\n[USER] old fact\n\n# Chat\n'
-  const writes: string[] = []
-  const fs: Fs = new Proxy<Fs>(
-    { [BOUND]: NOTES, [old]: before, [newer]: '# Objectives\n\nYesterday plan\n' },
-    { set: (target, path, text) => (writes.push(String(path)), Reflect.set(target, path, text)) },
-  )
-  const { ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND })
-  engineDraws(on)
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'view:history' }))?.props).toMatchObject({ hotkey: 'h', label: 'History' })
-  await pane.press({ key: 'view:history' })
-  const first = await pane.find({ key: 'note:2026-10-25-18-30-dotfiles-22222222.md' })
-  expect(first?.props.label).toBe('2026-10-25 18:30  dotfiles  22222222  Yesterday plan')
-  expect(first?.props.autoFocus).toBe(true)
-  expect(await pane.find({ key: 'note:2026-10-26-10-50-firstmate-abcdef12.md' })).toBeUndefined()
-
-  await flush()
-  const kept = fs[BOUND]
-  await pane.press({ key: 'attach' })
-  expect(ui.toasts.at(-1)).toContain('Select a note first')
-
-  await pane.press({ key: 'note:2026-10-24-09-00-firstmate-11111111.md' })
-  expect(fs[BOUND]).toBe(kept)
-  expect(await pane.find({ type: 'Text', text: 'Old plan' })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: /^- \[x\] shipped\n- \[-\] dropped/ })).toBeDefined()
-  expect((await pane.find({ key: 'attach' }))?.props).toMatchObject({ hotkey: 'a' })
-
-  await pane.press({ key: 'attach' })
-  expect(fs[BOUND]).toBe(kept)
-  expect(await pane.find({ type: 'Text', text: /^Attach 2026-10-24-09-00-firstmate-11111111.md\?/ })).toBeDefined()
-  expect((await pane.find({ key: 'confirm' }))?.props).toMatchObject({ hotkey: 'y' })
-  expect((await pane.find({ key: 'cancel' }))?.props).toMatchObject({ hotkey: 'n', autoFocus: true })
-
-  await pane.press({ key: 'cancel' })
-  expect(fs[BOUND]).toBe(kept)
-  expect(await pane.find({ key: 'confirm' })).toBeUndefined()
-  await pane.press({ key: 'view:back' })
-  await pane.press({ key: 'attach' })
-  expect(await pane.find({ key: 'confirm' })).toBeDefined()
-
-  await pane.press({ key: 'confirm' })
-  expect(fs[old]).toBe(before)
-  expect(writes).not.toContain(old)
-  expect(fs[BOUND]).toContain('Continuation of: 2026-10-24-09-00-firstmate-11111111.md')
-  expect(fs[BOUND]).toContain('Old plan')
-  expect(fs[BOUND]).toContain('[UPDATE] 2026-10-24-10-00\nold change')
-  expect(fs[BOUND]).toContain('- [~] old change')
-  expect(fs[BOUND]).toContain('- [ ] not yet')
-  expect(fs[BOUND]).not.toContain('shipped')
-  expect(fs[BOUND]).not.toContain('dropped')
-  expect(fs[BOUND]).toContain('The plan')
-  expect(ui.toasts.at(-1)).toContain('the original is unchanged')
-  expect(logsOf(fs[BOUND]).slice(-4)).toEqual([
-    `- ${UTC} | captain | attach | - | - | 2026-10-24-09-00-firstmate-11111111.md`,
-    `- ${UTC} | captain | objective | - | - | copied from 2026-10-24-09-00-firstmate-11111111.md: Old plan`,
-    `- ${UTC} | captain | added | ${cell('old change')} | none -> in-progress | copied from 2026-10-24-09-00-firstmate-11111111.md`,
-    `- ${UTC} | captain | added | ${cell('not yet')} | none -> todo | copied from 2026-10-24-09-00-firstmate-11111111.md`,
-  ])
-  await pane.unmount()
-})
-
 const NOTES = '# Objectives\n\nThe plan\n\n## Updates\n\n[UPDATE] t\nnew goal\n\n# Important\n\n[USER] agreed X\n\n# Chat\n\n[AI_AGENT] q\n[USER] a\n'
 const BOUND = `${DIR}/2026-10-26-10-50-firstmate-abcdef12.md`
 
@@ -1016,8 +874,8 @@ const OLDER = `${DIR}/2026-10-23-08-00-firstmate-00000000.md`
 const OLD = `${DIR}/2026-10-24-09-00-firstmate-11111111.md`
 const OLD_NOTES = '# Objectives\n\nContinuation of: 2026-10-23-08-00-firstmate-00000000.md\n\nOld plan\n\n## Updates\n\n[UPDATE] 2026-10-24-10-00\nold change\n\n# Todo\n\n- [x] shipped\n- [-] dropped\n- [ ] not yet\n\n# Important\n\n[USER] old fact\n\n# Chat\n\n[AI_AGENT] old question\n[USER] old answer\n'
 
-// Attaches OLD through the History view of the panel (h, pick it, a, y) in a fresh session, not a resumed one.
-async function attachInPane($: Engine, on: On, fs: Fs, head: { text: string }) {
+// Attaches OLD with the history command, whose answer already gives Claude the file, in a fresh session, not a resumed one.
+async function attach($: Engine, on: On, fs: Fs, head: { text: string }) {
   const first = head.text
   head.text = ''
   engine(on, fs, { [`session:${SESSION}`]: BOUND }, undefined, head)
@@ -1025,37 +883,14 @@ async function attachInPane($: Engine, on: On, fs: Fs, head: { text: string }) {
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   head.text = first
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:history' })
-  await pane.press({ key: `note:${OLD.split('/').pop()}` })
-  await pane.press({ key: 'attach' })
-  await pane.press({ key: 'confirm' })
-  await pane.unmount()
+  expect((await run($, 'history 1')).text).toContain(`Continuing ${OLD.split('/').pop()}`)
 }
-
-test('the prompt after an attach from the panel carries the attached file whole, labeled as the previous notes, once', async ($, on) => {
-  const head = { text: 'First prompt of the session' }
-  const sent = submitting(on)
-  const fs: Fs = { [BOUND]: NOTES, [OLD]: OLD_NOTES, [OLDER]: '# Objectives\n\nOlder plan\n' }
-  await attachInPane($, on, fs, head)
-  await submit($, 'one')
-  await submit($, 'two')
-
-  const first = sent[0]?.context ?? []
-  const previous = first.find(text => text.includes(OLD_NOTES.trimEnd()))
-  expect(previous).toBeDefined()
-  expect(previous?.startsWith(`Previous session's notes, attached to this session's notes as Continuation of: ${OLD}`)).toBe(true)
-  expect(first.join('\n')).not.toContain('Older plan')
-  expect((sent[1]?.context ?? []).join('\n')).not.toContain('old answer')
-  expect(fs[OLD]).toBe(OLD_NOTES)
-})
 
 test('after a compaction the prompt carries the attached file again while the notes still continue it', async ($, on) => {
   const head = { text: 'First prompt of the session' }
   const sent = submitting(on)
   const fs: Fs = { [BOUND]: NOTES, [OLD]: OLD_NOTES, [OLDER]: '# Objectives\n\nOlder plan\n' }
-  await attachInPane($, on, fs, head)
+  await attach($, on, fs, head)
   await submit($, 'one')
   await submit($, 'two')
   head.text = `This session is being continued from a previous conversation that ran out of context. ${'x'.repeat(300)} summary`
@@ -1066,7 +901,7 @@ test('after a compaction the prompt carries the attached file again while the no
   await submit($, 'five')
 
   const carries = (i: number) => (sent[i]?.context ?? []).some(text => text.includes('[USER] old answer'))
-  expect([0, 1, 2, 3, 4].map(carries)).toEqual([true, false, true, false, false])
+  expect([0, 1, 2, 3, 4].map(carries)).toEqual([false, false, true, false, false])
   const after = (sent[2]?.context ?? []).join('\n')
   expect(after).toContain(`Session notes kept by notes-keeping: ${BOUND}`)
   expect(after).toContain(`Previous session's notes, attached to this session's notes as Continuation of: ${OLD}`)
@@ -1080,7 +915,7 @@ test('a compaction of the main conversation makes the next prompt carry the whol
   const fs: Fs = { [BOUND]: NOTES, [OLD]: OLD_NOTES }
   const compacting = { skip: undefined as string | undefined }
   on('session.compact', (_$, e) => (compacting.skip === undefined ? { messages: e.messages } : { skip: compacting.skip }))
-  await attachInPane($, on, fs, head)
+  await attach($, on, fs, head)
   await submit($, 'one')
   await submit($, 'two')
   const compact = (input: { trigger?: 'manual' | 'precompute'; agentId?: string } = {}) => $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'one', toolUses: [] }], ...input })
@@ -1098,7 +933,7 @@ test('a compaction of the main conversation makes the next prompt carry the whol
   const whole = (i: number) => (sent[i]?.context ?? []).some(text => text.startsWith(`Session notes kept by notes-keeping: ${BOUND}`))
   const previous = (i: number) => (sent[i]?.context ?? []).some(text => text.includes('[USER] old answer'))
   expect([0, 1, 2, 3, 4, 5].map(whole)).toEqual([false, false, true, false, false, false])
-  expect([0, 1, 2, 3, 4, 5].map(previous)).toEqual([true, false, true, false, false, false])
+  expect([0, 1, 2, 3, 4, 5].map(previous)).toEqual([false, false, true, false, false, false])
 })
 
 test('a Continuation of: line edited to name a file that is not a notes file puts nothing of it in context', async ($, on) => {
@@ -1133,7 +968,6 @@ const SELECT_PANE = {
 } as const
 
 const NOTES_PANE = { ...SELECT_PANE, requestId: 'notes-keeping', props: { ...SELECT_PANE.props, title: 'Notes' } } as const
-const REPLIES_PANE = { ...SELECT_PANE, requestId: 'notes-keeping-replies', props: { ...SELECT_PANE.props, title: 'Replies' } } as const
 
 const BAND = {
   plugin: 'notes-keeping',
@@ -1705,15 +1539,12 @@ test('the Notes toggle on an open notes pane the prompt holds the keyboard from 
   const hint = await $.ui.mount({ ...HINT, surface: 'terminal' })
   await hint.press({ key: 'notes-toggle' })
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
   // The person clicks the prompt: it takes the keyboard back from the pane.
   ui.panes.set('notes-keeping', { isFocused: false })
   await hint.press({ key: 'notes-toggle' })
   expect(ui.closed).toEqual([])
   expect(ui.opened).toEqual([{ id: 'notes-keeping', focus: true }, { id: 'notes-keeping', focus: true }])
   expect(ui.panes.get('notes-keeping')?.isFocused).toBe(true)
-  // The pane stays at the view it was left at.
-  expect(await pane.find({ key: 'view:back' })).toBeDefined()
   await pane.unmount()
   expect((await hint.find({ key: 'notes-toggle' }))?.props.label).toBe('Notes: hide (ctrl+q)')
   // Holding the keyboard, the toggle closes it.
@@ -1738,295 +1569,49 @@ test('the Notes toggle closes an open notes pane the prompt holds the keyboard f
   await hint.unmount()
 })
 
-test('o opens the objectives view and u focuses an inline field that sets the objectives, then updates them', async ($, on) => {
-  const fs: Fs = {}
-  engine(on, fs)
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
+test('the panel is the waiting notes and the kept texts: no tab, no todo list, no key of a view that is gone', async ($, on) => {
+  const fs: Fs = { [BOUND]: '# Objectives\n\nSessions: s\n\nShip it\n\n## Updates\n\n# Todo\n\n- [ ] Ship it\n\n# Important\n\n[AI_AGENT] a fact\n\n# Chat\n\n[USER] hello\n', [BRIDGE]: '' }
+  const { clock } = engine(on, fs, { ...SESSION_BOUND })
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await run($, 'show')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'view:objectives' }))?.props).toMatchObject({ hotkey: 'o' })
-  await pane.press({ key: 'view:objectives' })
-  expect((await pane.find({ key: 'objectives' }))?.props).toMatchObject({ hotkey: 'u', label: 'Set objectives' })
-  await pane.press({ key: 'objectives' })
-  expect((await pane.find({ key: 'objectives' }))?.props).toMatchObject({ autoFocus: true })
-  expect((await pane.find({ key: 'objectives' }))?.type).toBe('Input')
-  await pane.input({ key: 'objectives', text: 'Ship it' })
-  expect(fs[NOW]).toContain('# Objectives\n\nSessions: ' + SESSION + '\n\nShip it\n')
-  expect((await pane.find({ key: 'objectives' }))?.props.label).toBe('Update objectives')
-  await pane.press({ key: 'objectives' })
-  await pane.input({ key: 'objectives', text: 'Then this' })
-  expect(bare(fs[NOW])).toContain('## Updates\n\n[UPDATE] 2026-10-26-10-58\nThen this\n')
-  await pane.unmount()
-})
-
-
-test('e in the objectives view opens the notes file in $EDITOR in a tmux popup, then shows and commits what it saved', async ($, on) => {
-  const fs: Fs = { [BOUND]: NOTES }
-  shell.vars = { EDITOR: 'hx', TMUX: '/tmp/tmux-1/default,1,0' }
-  const { git } = engine(on, fs, { [`session:${SESSION}`]: BOUND })
-  shell.edit = text => text.replace('The plan', 'The new plan')
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
-  expect((await pane.find({ key: 'editor' }))?.props).toMatchObject({ hotkey: 'e', label: 'Open in editor' })
-  expect(await pane.find({ type: 'Text', text: 'u adds an update under Updates, Enter keeps it, e opens the notes file in your editor, b goes back' })).toBeDefined()
-  await pane.press({ key: 'editor' })
+  expect((await pane.findAll({ type: 'Button' })).map(button => [button.key, button.props.hotkey])).toEqual([['send', 's']])
+  const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text)
+  expect(texts).toContain('Queued replies (0)')
+  expect(texts).toContain('Kept (0)')
+  expect(texts).toContain('[AI_AGENT] a fact')
+  expect(texts).not.toContain('Ship it')
+  expect(texts).not.toContain('[USER] hello')
+  await clock.advance(5_000)
   await flush()
-  expect(shell.spawned).toEqual([['tmux', 'display-popup', '-E', '-w', '90%', '-h', '90%', `hx '${BOUND}'`]])
-  expect(await pane.find({ type: 'Text', text: 'The new plan' })).toBeDefined()
-  expect(commits(git).at(-1)).toBe('editor: 2026-10-26-10-50-firstmate-abcdef12.md')
+  expect(bridge.calls).toContain('status')
+  expect(bridge.calls).not.toContain('fleet')
   await pane.unmount()
 })
 
-test('an [UPDATE] written in the editor becomes a todo item when the editor closes', async ($, on) => {
-  const fs: Fs = { [BOUND]: NOTES }
-  shell.vars = { EDITOR: 'hx', TMUX: '/tmp/tmux-1/default,1,0' }
-  engine(on, fs, { [`session:${SESSION}`]: BOUND })
-  shell.edit = text => text.replace('# Todo', '[UPDATE] 2026-10-29\nVoice audio input investigation\n\n# Todo')
+test('the todo command lists the todos of the store and of the notes file, and sets a status in the file as the captain', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr\n- [x] Ship the bridge'), [BRIDGE]: '', ...LISTS }
+  const { held } = engine(on, fs, { ...SESSION_BOUND })
+  held.list = [{ id: 't3', state: 'stuck', title: 'Test the limit', reason: 'no key' }]
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
-  await pane.press({ key: 'editor' })
   await flush()
-  expect(bare(fs[BOUND])).toContain('[UPDATE] 2026-10-29\nVoice audio input investigation')
-  expect(items(sections(fs[BOUND] ?? '').todo).map(item => item.text)).toContain('Voice audio input investigation')
-  await pane.unmount()
-})
+  expect((await run($, 'todo')).text).toBe('t3  stuck  Test the limit (no key)\n\nIn the notes file:\n1  [ ] Review this pr\n2  [x] Ship the bridge\n3  [ ] I want to see it live in the sidepanel.')
 
-test('an [UPDATE] left empty in the editor is reported and makes no todo item', async ($, on) => {
-  const fs: Fs = { [BOUND]: NOTES }
-  shell.vars = { EDITOR: 'hx', TMUX: '/tmp/tmux-1/default,1,0' }
-  const { ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND })
-  shell.edit = text => text.replace('# Todo', '[UPDATE] 2026-10-29\n\n# Todo')
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
-  await pane.press({ key: 'editor' })
-  await flush()
-  expect(bare(fs[BOUND])).toContain('[UPDATE] 2026-10-29\n\n# Todo')
-  expect(ui.toasts).toContain('notes-keeping: [UPDATE] 2026-10-29 has no text; no todo item is made from it.')
-  expect(items(sections(fs[BOUND] ?? '').todo).map(item => item.text)).toEqual(['new goal'])
-  await pane.unmount()
-})
+  expect((await run($, 'todo 1 done')).text).toBe('Review this pr: todo -> done')
+  expect(bare(fs[BOUND])).toContain('- [x] Review this pr\n- [x] Ship the bridge')
+  expect(logsOf(fs[BOUND]).at(-1)).toBe(`- ${UTC} | captain | status | ${cell('Review this pr')} | todo -> done`)
+  expect(bridge.notified.at(-1)).toBe(`Review this pr: todo -> done (captain) [id:${idFor('Review this pr', new Set())}]\n`)
 
-test('e prefers $VISUAL over $EDITOR, and quotes a path holding a quote', async ($, on) => {
-  const path = `${DIR}/it's.md`
-  const fs: Fs = { [path]: NOTES }
-  shell.vars = { VISUAL: 'code -w', EDITOR: 'hx', TMUX: '/tmp/tmux-1/default,1,0' }
-  engine(on, fs, { [`session:${SESSION}`]: path })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
-  await pane.press({ key: 'editor' })
-  await flush()
-  expect(shell.spawned.map(argv => argv.at(-1))).toEqual([`code -w '${DIR}/it'\\''s.md'`])
-  await pane.unmount()
-})
+  expect((await run($, 'todo 1 paused the review lane comes first')).text).toBe('Review this pr: done -> paused')
+  expect(bare(fs[BOUND])).toContain('- [/] Review this pr <!-- paused:the review lane comes first -->')
 
-test('e says so when the tmux popup fails', async ($, on) => {
-  const fs: Fs = { [BOUND]: NOTES }
-  shell.vars = { EDITOR: 'hx', TMUX: '/tmp/tmux-1/default,1,0' }
-  const { ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND })
-  shell.error = 'unknown command: display-popup\n'
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
-  await pane.press({ key: 'editor' })
-  await flush()
-  expect(ui.toasts.at(-1)).toBe('notes-keeping: the editor popup failed: unknown command: display-popup')
-  await pane.unmount()
-})
+  const before = fs[BOUND]
+  for (const args of ['1 paused', '1 blocked', '1', 'done', '1 done now']) expect((await run($, `todo ${args}`)).text).toMatch(/^Usage: /)
+  for (const args of ['4 done', '0 done']) expect((await run($, `todo ${args}`)).text).toMatch(/^No item /)
+  expect(fs[BOUND]).toBe(before)
 
-test('e outside tmux says why and opens nothing', async ($, on) => {
-  const fs: Fs = { [BOUND]: NOTES }
-  shell.vars = { EDITOR: 'hx' }
-  const { ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
-  await pane.press({ key: 'editor' })
-  await flush()
-  expect(ui.toasts.at(-1)).toBe('notes-keeping: e opens the editor in a tmux popup; this session runs outside tmux.')
-  expect(shell.spawned).toEqual([])
-  await pane.unmount()
-})
-
-test('e with neither $VISUAL nor $EDITOR set says so and opens nothing', async ($, on) => {
-  const fs: Fs = { [BOUND]: NOTES }
-  shell.vars = { TMUX: '/tmp/tmux-1/default,1,0' }
-  const { ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
-  await pane.press({ key: 'editor' })
-  await flush()
-  expect(ui.toasts.at(-1)).toBe('notes-keeping: set $VISUAL or $EDITOR to open the notes file in your editor.')
-  expect(shell.spawned).toEqual([])
-  await pane.unmount()
-})
-
-test('e from the update box opens the editor on a new [UPDATE] section holding what the box had, and keeps it', async ($, on) => {
-  const fs: Fs = { [BOUND]: NOTES }
-  shell.vars = { EDITOR: 'hx', TMUX: '/tmp/tmux-1/default,1,0' }
-  const { git } = engine(on, fs, { [`session:${SESSION}`]: BOUND })
-  const seen: string[] = []
-  shell.edit = text => {
-    seen.push(text)
-    return text.replace('half a thought', 'half a thought, finished')
-  }
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
-  expect((await pane.find({ key: 'editor' }))?.props.action).toBeUndefined()
-  await pane.press({ key: 'objectives' })
-  await pane.input({ key: 'objectives', text: 'half a thought', kind: 'change' })
-  expect((await pane.find({ key: 'editor' }))?.props).toMatchObject({ hotkey: 'e', action: 'app:toggleDiffNoiseFilter' })
-  expect(await pane.find({ type: 'Text', text: 'Enter keeps it, ctrl+e writes it in your editor' })).toBeDefined()
-  await pane.press({ key: 'editor' })
-  await flush()
-  expect(shell.spawned).toEqual([['tmux', 'display-popup', '-E', '-w', '90%', '-h', '90%', `hx '${BOUND}':11`]])
-  expect(seen.map(bare)).toEqual([expect.stringContaining('## Updates\n\n[UPDATE] t\nnew goal\n\n[UPDATE] 2026-10-26-10-58\nhalf a thought\n\n#')])
-  expect(bare(fs[BOUND])).toContain('new goal\n\n[UPDATE] 2026-10-26-10-58\nhalf a thought, finished\n\n#')
-  expect((await pane.find({ key: 'objectives' }))?.type).toBe('Button')
-  expect(commits(git)).toContain('update: 2026-10-26-10-50-firstmate-abcdef12.md')
-  await pane.unmount()
-})
-
-test('e from an empty update box keeps the section the editor wrote into', async ($, on) => {
-  const fs: Fs = { [BOUND]: NOTES }
-  shell.vars = { EDITOR: 'hx', TMUX: '/tmp/tmux-1/default,1,0' }
-  engine(on, fs, { [`session:${SESSION}`]: BOUND })
-  shell.edit = text => text.replace('[UPDATE] 2026-10-26-10-58\n', '[UPDATE] 2026-10-26-10-58\nwritten in hx\n')
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
-  await pane.press({ key: 'objectives' })
-  await pane.press({ key: 'editor' })
-  await flush()
-  expect(shell.spawned.map(argv => argv.at(-1))).toEqual([`hx '${BOUND}':11`])
-  expect(bare(fs[BOUND])).toContain('new goal\n\n[UPDATE] 2026-10-26-10-58\nwritten in hx\n\n#')
-  expect(items(sections(fs[BOUND] ?? '').todo).map(item => item.text)).toContain('written in hx')
-  await pane.unmount()
-})
-
-test('e from an empty update box drops the section when the editor leaves it empty, and keeps other edits', async ($, on) => {
-  const fs: Fs = { [BOUND]: NOTES }
-  shell.vars = { EDITOR: 'hx', TMUX: '/tmp/tmux-1/default,1,0' }
-  const { git } = engine(on, fs, { [`session:${SESSION}`]: BOUND })
-  shell.edit = text => text.replace('The plan', 'The new plan')
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
-  await pane.press({ key: 'objectives' })
-  await pane.press({ key: 'editor' })
-  await flush()
-  expect(fs[BOUND]).toContain('The new plan')
-  expect(fs[BOUND]).not.toContain('[UPDATE] 2026-10-26-10-58')
-  expect(bare(fs[BOUND])).toContain('## Updates\n\n[UPDATE] t\nnew goal\n\n#')
-  expect(commits(git).at(-1)).toBe('editor: 2026-10-26-10-50-firstmate-abcdef12.md')
-  await pane.unmount()
-})
-
-for (const [editor, argv, said] of [
-  ['nvim', `nvim +11 '${BOUND}'`, 'puts the line as +N for vim'],
-  ['code -w', `code -w '${BOUND}'`, 'leaves the line off for an editor it does not know'],
-] as const) {
-  test(`e from the update box ${said}`, async ($, on) => {
-    const fs: Fs = { [BOUND]: NOTES }
-    shell.vars = { EDITOR: editor, TMUX: '/tmp/tmux-1/default,1,0' }
-    engine(on, fs, { [`session:${SESSION}`]: BOUND })
-    await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-    await run($, 'show')
-    const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-    await pane.press({ key: 'view:objectives' })
-    await pane.press({ key: 'objectives' })
-    await pane.press({ key: 'editor' })
-    await flush()
-    expect(shell.spawned.map(argv => argv.at(-1))).toEqual([argv])
-    await pane.unmount()
-  })
-}
-
-test('e from the box that sets the objectives opens the file as it is', async ($, on) => {
-  const fs: Fs = {}
-  shell.vars = { EDITOR: 'hx', TMUX: '/tmp/tmux-1/default,1,0' }
-  engine(on, fs)
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
-  await pane.press({ key: 'objectives' })
-  await pane.press({ key: 'editor' })
-  await flush()
-  expect(shell.spawned.map(argv => argv.at(-1))).toEqual([`hx '${NOW}'`])
-  expect(fs[NOW]).not.toContain('[UPDATE]')
-  await pane.unmount()
-})
-
-test('the panel opens on the Todos view, t brings it back, and the other views carry no todo list', async ($, on) => {
-  const fs: Fs = { [BOUND]: '# Objectives\n\nSessions: s\n\nShip it\n\n## Updates\n\n# Todo\n\n- [ ] Ship it\n\n# Important\n\n[AI_AGENT] a fact\n\n# Chat\n\n[USER] hello\n' }
-  engine(on, fs, { [`session:${SESSION}`]: BOUND })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect(await pane.find({ type: 'Text', text: 'Todo' })).toBeDefined()
-  expect((await pane.find({ key: 'todo:ship it' }))?.props.label).toBe('[ ]')
-  expect((await pane.find({ key: 'open:ship it' }))?.props.label).toBe('Ship it')
-  expect((await pane.find({ key: 'view:todos' }))?.props).toMatchObject({ hotkey: 't', dimColor: false })
-  expect((await pane.findAll({ type: 'Button' })).map(button => button.key)).toEqual([
-    'view:todos',
-    'view:paste',
-    'view:objectives',
-    'view:chat',
-    'view:queue',
-    'view:history',
-    'view:logs',
-    'send',
-    'show:todo',
-    'show:in-progress',
-    'show:done',
-    'show:declined',
-    'show:blocked',
-    'show:paused',
-    'filter',
-    'todo:ship it',
-    'open:ship it',
-    'select:down',
-    'select:up',
-    'status:next',
-    'status:prev',
-    'item:open',
-    'item:pause',
-  ])
-  expect(await pane.find({ type: 'Text', text: 't todos, n paste, o objectives (u adds an update there), c chat, q notes and kept texts, h history, l logs, s send queue, Esc closes' })).toBeDefined()
-  for (const at of ['view:objectives', 'view:chat', 'view:queue', 'view:logs']) {
-    await pane.press({ key: at })
-    expect(await pane.find({ key: 'todo:ship it' })).toBeUndefined()
-    expect(await pane.find({ type: 'Text', text: 'Todo' })).toBeUndefined()
-  }
-  await pane.press({ key: 'view:queue' })
-  expect(await pane.find({ type: 'Text', text: '[AI_AGENT] a fact' })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: '[USER] hello' })).toBeUndefined()
-  await pane.press({ key: 'view:chat' })
-  expect(await pane.find({ type: 'Text', text: '[USER] hello' })).toBeDefined()
-  await pane.press({ key: 'view:todos' })
-  expect((await pane.find({ key: 'todo:ship it' }))?.props.label).toBe('[ ]')
-  await pane.press({ key: 'view:chat' })
-  expect((await pane.find({ key: 'view:back' }))?.props).toMatchObject({ hotkey: 'b' })
-  await pane.press({ key: 'view:back' })
-  expect(await pane.find({ key: 'view:back' })).toBeUndefined()
-  expect(await pane.find({ key: 'todo:ship it' })).toBeDefined()
-  await pane.unmount()
+  held.list = []
+  expect((await run($, 'todo')).text).toMatch(/^In the notes file:/)
 })
 
 test('the queue view lists every queued reply in its own editable field, removes one, and s sends them all', async ($, on) => {
@@ -2042,7 +1627,7 @@ test('the queue view lists every queued reply in its own editable field, removes
   await hint.press({ key: 'edit-queue' })
   expect(ui.opened.at(-1)).toEqual({ id: 'notes-keeping', focus: true })
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'view:queue' }))?.props).toMatchObject({ hotkey: 'q', label: 'Notes (2)' })
+  expect(await pane.find({ type: 'Text', text: 'Queued replies (2)' })).toBeDefined()
   expect((await pane.find({ key: 'reply:0' }))?.props).toMatchObject({ value: 'one' })
   expect((await pane.find({ key: 'reply:1' }))?.props).toMatchObject({ value: 'two' })
   await pane.input({ key: 'reply:1', text: 'two, reworded' })
@@ -2073,9 +1658,8 @@ test('a queue moved into the prompt goes out once when Enter lands before the mo
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await run($, 'reply one')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:queue' })
   const pressed = pane.press({ key: 'send' })
-  while (ui.fills.length === 0) await Promise.resolve()
+  for (let i = 0; i < 5000 && ui.fills.length === 0; i++) await Promise.resolve()
   await submit($, `${ui.fills.at(-1)?.text}\n\nmine`)
   await pressed
   expect(sent.at(-1)?.text).toBe('[AI_AGENT] Question one\n[USER] one\n\nmine')
@@ -2089,65 +1673,19 @@ test('two quick presses of send queue move the queue into the prompt once', asyn
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await run($, 'reply one')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:queue' })
   await Promise.all([pane.press({ key: 'send' }), pane.press({ key: 'send' })])
   expect(ui.fills).toEqual([{ text: '[AI_AGENT] Question one\n[USER] one', mode: 'insert' }])
   await pane.unmount()
 })
 
-test('the replies command opens the panel at the queue view', async ($, on) => {
+test('the replies command opens the panel', async ($, on) => {
   engine(on, {}, {}, () => 'Question one')
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await run($, 'reply answer')
   await run($, 'replies')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
   expect(await pane.find({ key: 'reply:0' })).toBeDefined()
-  expect((await run($, '')).text).toContain('open the panel at the queue: every reply editable')
-  expect((await run($, '')).text).toContain('t todos, o objectives (u update, e editor), c chat, q notes and kept texts, h history, l logs, s send queue')
-  await pane.unmount()
-})
-
-test('a todo status cycles todo, in-progress, done, declined and back', () => {
-  expect(nextStatus('todo')).toBe('in-progress')
-  expect(nextStatus('in-progress')).toBe('done')
-  expect(nextStatus('done')).toBe('declined')
-  expect(nextStatus('declined')).toBe('todo')
-})
-
-test('u in the objectives view opens an input whose text lands as a new [UPDATE] under ## Updates, and its hint is on screen', async ($, on) => {
-  const fs: Fs = { [BOUND]: '# Objectives\n\nSessions: s\n\nShip it\n\n## Updates\n\n# Important\n\n# Chat\n' }
-  engine(on, fs, { [`session:${SESSION}`]: BOUND })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
-  expect(await pane.find({ type: 'Text', text: 'u adds an update under Updates, Enter keeps it, e opens the notes file in your editor, b goes back' })).toBeDefined()
-  expect((await pane.find({ key: 'objectives' }))?.props).toMatchObject({ hotkey: 'u', label: 'Update objectives' })
-  await pane.press({ key: 'objectives' })
-  expect((await pane.find({ key: 'objectives' }))?.type).toBe('Input')
-  await pane.input({ key: 'objectives', text: 'Add the todo slot' })
-  expect(bare(fs[BOUND])).toContain('## Updates\n\n[UPDATE] 2026-10-26-10-58\nAdd the todo slot\n')
-  expect(fs[BOUND]).toContain('Ship it')
-  const hotkeys = (await pane.findAll({ type: 'Button' })).map(button => button.props.hotkey)
-  expect(new Set(hotkeys).size).toBe(hotkeys.length)
-  await pane.unmount()
-})
-
-test('objectives submit sends only the draft and leaves the input open on a mutation error', async ($, on) => {
-  const fs: Fs = { [BOUND]: NOTES }
-  const { ui, mutation } = engine(on, fs, { [`session:${SESSION}`]: BOUND })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:objectives' })
-  await pane.press({ key: 'objectives' })
-  mutation.objectiveError = 'sample mutation failed'
-  const before = fs[BOUND]
-  await pane.input({ key: 'objectives', text: 'Keep this draft' })
-  expect(mutation.objectives.at(-1)).toMatchObject({ kind: 'objective', text: 'Keep this draft', actor: 'captain' })
-  expect((await pane.find({ key: 'objectives' }))?.type).toBe('Input')
-  expect(ui.toasts.some(toast => toast.includes('sample mutation failed'))).toBe(true)
-  expect(fs[BOUND]).toBe(before)
+  expect((await run($, '')).text).toContain('replies                    same as show')
   await pane.unmount()
 })
 
@@ -2250,8 +1788,8 @@ test('/notes-keeping update adds an item with no Laya call for it, and todo list
   await flush()
   expect(laya.asks.flatMap(ask => ask.lines)).toEqual([{ id: 'plan the todo pane', text: 'Plan the todo pane' }])
   expect(bare(fs[NOW])).toContain('\n# Todo\n\n- [ ] Plan the todo pane\n- [ ] Add a Todo pane\n\n# Important')
-  expect((await run($, 'todo')).text).toBe('[ ] Plan the todo pane\n[ ] Add a Todo pane')
-  expect((await run($, 'todo nonsense')).text).toBe('Usage: /notes-keeping todo [sync]')
+  expect((await run($, 'todo')).text).toBe('In the notes file:\n1  [ ] Plan the todo pane\n2  [ ] Add a Todo pane')
+  expect((await run($, 'todo nonsense')).text).toMatch(/^Usage: \/notes-keeping todo \[sync \| /)
 })
 
 test('without Laya installed the updates still become items, one toast says why, and the lines wait for Laya', async ($, on) => {
@@ -2373,55 +1911,23 @@ test('every prompt carries the todo list; a prompt that carries the whole file d
   }
 })
 
-test('a click on a todo item in the notes pane sets the next status, writes the file and logs it as the captain; Laya leaves the status the captain set', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle'), [PYTHON]: '' }
-  const { git } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya({ 'add a ctrl+q toggle': { label: 'finished', p: 0.96 } })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await flush()
-  laya.asks.length = 0
-  const launched = commits(git).filter(subject => subject.startsWith('todo:')).length
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  const key = 'todo:add a ctrl+q toggle'
-  expect((await pane.find({ key }))?.props.label).toBe('[ ]')
-  expect((await pane.find({ key: 'open:add a ctrl+q toggle' }))?.props.label).toBe('Add a ctrl+q toggle')
-  const seen: string[] = []
-  for (let i = 0; i < 4; i++) {
-    await pane.press({ key })
-    seen.push((fs[BOUND] ?? '').match(/- \[(.)\] Add/)?.[1] ?? '?')
-  }
-  expect(seen).toEqual(['~', 'x', '-', ' '])
-  expect(commits(git).filter(subject => subject.startsWith('todo:'))).toHaveLength(launched + 4)
-
-  expect(logsOf(fs[BOUND])).toEqual(
-    ['todo -> in-progress', 'in-progress -> done', 'done -> declined', 'declined -> todo'].map(change => `- ${UTC} | captain | status | ${cell('Add a ctrl+q toggle')} | ${change}`),
-  )
-
-  // Clicked back to todo, it is the captain's; a sure reply that names it leaves it.
-  await complete($, 'The ctrl+q toggle was reworked and merged.')
-  await flush()
-  expect(bare(fs[BOUND])).toContain('- [ ] Add a ctrl+q toggle')
-  expect(logsOf(fs[BOUND]).at(-1)).toBe(`- ${UTC} | captain | status | ${cell('Add a ctrl+q toggle')} | declined -> todo`)
-  await pane.unmount()
-})
-
-test('the todo list is the Todos view of the notes pane', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [x] Done one\n- [-] Dropped one') }
-  engine(on, fs, { ...SESSION_BOUND })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'todo:done one' }))?.props).toMatchObject({ label: '[x]' })
-  expect((await pane.find({ key: 'open:done one' }))?.props).toMatchObject({ label: 'Done one' })
-  expect((await pane.find({ key: 'todo:dropped one' }))?.props).toMatchObject({ label: '[-]' })
-  expect((await pane.find({ key: 'open:dropped one' }))?.props).toMatchObject({ label: 'Dropped one' })
-  await pane.unmount()
-})
-
 function setTodoFile(body: string): string {
   return CAPTAIN_NOTES.replace('# Important', `# Todo\n\n${body}\n\n# Important`)
 }
+
+test('Laya leaves a status set with the todo command, however sure', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle\n- [ ] Write the docs'), [PYTHON]: '' }
+  engine(on, fs, { ...SESSION_BOUND })
+  fakeLaya({ 'add a ctrl+q toggle': { label: 'started', p: 0.96 }, 'write the docs': { label: 'started', p: 0.96 } })
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
+  await flush()
+  // Back where it was before the turn ends: the file alone does not show that the captain chose it.
+  await run($, 'todo 1 in-progress')
+  await run($, 'todo 1 todo')
+  await complete($, 'Started on the ctrl+q toggle and on the docs.')
+  await flush()
+  expect(bare(fs[BOUND])).toContain('- [ ] Add a ctrl+q toggle\n- [~] Write the docs')
+})
 
 test('a linked item follows its firstmate task: the bridge moves it to in-progress and Laya is not asked about it', async ($, on) => {
   const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr\n- [ ] Write the docs'), [PYTHON]: '', [BRIDGE]: '' }
@@ -2448,27 +1954,16 @@ test('a linked item follows its firstmate task: the bridge moves it to in-progre
 
 test('a linked item whose task could not be started is blocked with the reason logged, and moves on when the task reports', async ($, on) => {
   const fs: Fs = { [BOUND]: setTodoFile('- [ ] Write the docs\n- [ ] Review this pr\n- [x] Ship the release'), [PYTHON]: '', [BRIDGE]: '' }
-  const { ui } = engine(on, fs, { ...SESSION_BOUND })
+  engine(on, fs, { ...SESSION_BOUND })
   fakeLaya()
   bridge.links = { 'review this pr': { status: 'blocked', task: 'pr-review', by: 'firstmate', reason: 'no free worktree slot' } }
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   expect(bare(fs[BOUND])).toContain('- [!] Review this pr')
   expect(logsOf(fs[BOUND])).toContain(`- ${UTC} | firstmate | status | id:${idFor('Review this pr', new Set())} Review this pr | todo -> blocked | pr-review, by firstmate: no free worktree slot`)
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'show:blocked' }))?.props).toMatchObject({ hotkey: '5', label: '[!] blocked: shown' })
-  const initialOrder = (await todoRows(pane)).map(row => row.id)
-  expect(initialOrder.slice(0, 3)).toEqual(['review this pr', 'write the docs', 'ship the release'])
-  expect((await pane.find({ key: 'todo:review this pr' }))?.props.label).toBe('[!]')
-  expect((await pane.find({ key: 'open:review this pr' }))?.props.label).toBe('Review this pr')
-  await pane.press({ key: 'show:blocked' })
-  expect((await pane.find({ key: 'show:blocked' }))?.props.label).toBe('[!] blocked: shown')
-  expect((await todoRows(pane)).map(row => row.id)).toContain('review this pr')
-  await pane.press({ key: 'todo:review this pr' })
-  expect((await pane.find({ key: 'todo:review this pr' }))?.props.label).toBe('[ ]')
-  expect((await todoRows(pane)).map(row => row.id)).toEqual(initialOrder)
-  expect(ui.toasts.at(-1)).toBe('Review this pr is no longer blocked.')
-  await pane.unmount()
+  expect((await run($, 'todo')).text).toContain('2  [!] Review this pr')
+  await run($, 'todo 2 todo')
+  expect(bare(fs[BOUND])).toContain('- [ ] Review this pr')
   bridge.links = { 'review this pr': { status: 'in-progress', task: 'pr-review', by: 'firstmate' } }
   await complete($, 'Nothing.')
   await flush()
@@ -2484,11 +1979,7 @@ test('a linked item firstmate pauses is paused with the reason written on it and
   await flush()
   expect(bare(fs[BOUND])).toContain('- [/] Review this pr <!-- paused:the fix lane comes first -->')
   expect(logsOf(fs[BOUND])).toContain(`- ${UTC} | firstmate | status | id:${idFor('Review this pr', new Set())} Review this pr | todo -> paused | pr-review, by firstmate: the fix lane comes first`)
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'show:paused' }))?.props).toMatchObject({ hotkey: '6', label: '[/] paused: shown' })
-  expect((await pane.find({ key: 'todo:review this pr' }))?.props.label).toBe('[/]')
-  expect((await pane.find({ key: 'open:review this pr' }))?.props.label).toBe('Review this pr (paused: the fix lane comes first)')
-  await pane.unmount()
+  expect((await run($, 'todo')).text).toContain('1  [/] Review this pr')
   bridge.links = { 'review this pr': { status: 'paused', task: 'pr-review', by: 'firstmate', reason: 'still behind the fix lane' } }
   await complete($, 'Nothing.')
   await flush()
@@ -2556,12 +2047,10 @@ test('the bridge is told of new items and of every status change with who made i
   await flush()
   expect(bridge.notified.at(-1)).toBe(`+ [ ] Ship the bridge [id:${idFor('Ship the bridge', new Set())}]\n`)
 
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'todo:ship the bridge' })
+  const at = items(sections(fs[BOUND] ?? '').todo).findIndex(item => item.text === 'Ship the bridge') + 1
+  await run($, `todo ${at} in-progress`)
   await flush()
   expect(bridge.notified.at(-1)).toBe(`Ship the bridge: todo -> in-progress (captain) [id:${idFor('Ship the bridge', new Set())}]\n`)
-  await pane.unmount()
 })
 
 test('a todo note that adds an item is recorded: an update gets one recorded row with the request id notify printed; Laya, firstmate and captain status moves get none', async ($, on) => {
@@ -2583,13 +2072,11 @@ test('a todo note that adds an item is recorded: an update gets one recorded row
   await flush()
   expect(recorded()).toEqual([`- ${UTC} | plugin | recorded | - | - | ${bridge.requests.at(-1)} Ship the bridge`])
 
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'todo:ship the bridge' })
+  const at = items(sections(fs[BOUND] ?? '').todo).findIndex(item => item.text === 'Ship the bridge') + 1
+  await run($, `todo ${at} in-progress`)
   await flush()
   expect(bridge.notified.at(-1)).toContain('(captain)')
   expect(recorded()).toHaveLength(1)
-  await pane.unmount()
 })
 
 // A recorded row written `minutes` before the fake clock's start.
@@ -2597,10 +2084,20 @@ const R1 = 'nk-00000000000000a1'
 const R2 = 'nk-00000000000000a2'
 const recordedAgo = (minutes: number, request: string, summary: string) =>
   `- ${new Date(new Date(2026, 9, 26, 10, 58).getTime() - minutes * 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z')} | captain | recorded | - | - | ${request} ${summary}`
+async function withRows($: Engine, on: On, rows: string[]) {
+  const fs: Fs = { [BOUND]: withLogs(rows), [PYTHON]: '', [BRIDGE]: '' }
+  const { clock } = engine(on, fs, { ...SESSION_BOUND })
+  fakeLaya()
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await flush()
+  await clock.advance(5_000)
+  await flush()
+  return { clock, fs }
+}
 const withLogs = (rows: string[]) => `${setTodoFile('- [ ] **Build the table**: build the fleet table <!-- id:ab12cd3 -->')}\n# Logs\n\n${rows.join('\n')}\n`
 
 test('a picked-up row lands once firstmate acknowledged a recorded note: "picked up by firstmate HH:MM", once, and the bridge is asked only about rows not picked up', async ($, on) => {
-  const { clock, fs } = await work($, on, undefined, { [BOUND]: withLogs([recordedAgo(1, R1, 'answer decide-x: yes')]) })
+  const { clock, fs } = await withRows($, on, [recordedAgo(1, R1, 'answer decide-x: yes')])
   expect(bridge.argv.filter(argv => argv[1] === 'picked').at(-1)).toEqual([BRIDGE, 'picked', R1])
   expect(logsOf(fs[BOUND]).filter(row => row.includes('| picked-up |'))).toEqual([])
   bridge.picked[R1] = '2026-10-26T01:59:30Z'
@@ -2614,29 +2111,10 @@ test('a picked-up row lands once firstmate acknowledged a recorded note: "picked
   expect(bridge.argv.filter(argv => argv[1] === 'picked').length).toBe(asked)
 })
 
-test('the panel header shows "N unread by firstmate" beside the queue count once a recorded item waited 5 minutes without its picked-up row, not before', async ($, on) => {
-  const { clock } = await work($, on, undefined, { [BOUND]: withLogs([recordedAgo(4, R1, 'answer decide-x: yes'), recordedAgo(10, R2, 'Ship the bridge')]) })
+test('the panel opens on a "Not picked up" group listing each item past 5 minutes with its age since recorded; an item leaves once its picked-up row lands', async ($, on) => {
+  const { clock } = await withRows($, on, [recordedAgo(12, R1, 'answer decide-x: yes'), recordedAgo(2, R2, 'Ship the bridge')])
   await run($, 'show')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  const nav = async () => (await pane.findAll({ type: 'Button' })).map(found => String(found.key))
-  expect((await pane.find({ key: 'unread' }))?.props).toMatchObject({ label: '1 unread by firstmate' })
-  expect((await nav()).indexOf('unread')).toBe((await nav()).indexOf('view:queue') + 1)
-  await clock.advance(60_000)
-  await flush()
-  expect((await pane.find({ key: 'unread' }))?.props).toMatchObject({ label: '2 unread by firstmate' })
-  bridge.picked[R1] = '2026-10-26T02:00:00Z'
-  bridge.picked[R2] = '2026-10-26T02:00:00Z'
-  await clock.advance(5_000)
-  await flush()
-  expect(await pane.find({ key: 'unread' })).toBeUndefined()
-  await pane.unmount()
-})
-
-test('the Queue view opens on a "Not picked up" group listing each item past 5 minutes with its age since recorded; an item leaves once its picked-up row lands', async ($, on) => {
-  const { clock } = await work($, on, undefined, { [BOUND]: withLogs([recordedAgo(12, R1, 'answer decide-x: yes'), recordedAgo(2, R2, 'Ship the bridge')]) })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'unread' })
   const texts = async () => (await pane.findAll({ type: 'Text' })).map(found => found.text ?? '')
   const at = (await texts()).indexOf('Not picked up by firstmate (1)')
   expect(at).toBeGreaterThan(-1)
@@ -2819,9 +2297,8 @@ test('a captain change whose notes write fails leaves no change by an unknown wr
   fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
   mutation.replaceError = 'notes changed since they were read'
-  await pane.press({ key: 'todo:review this pr' }).catch(() => undefined)
+  expect((await run($, 'todo 1 done')).text).toContain('notes changed since they were read')
   await flush()
   expect(bare(fs[BOUND])).toContain('- [ ] Review this pr')
   mutation.replaceError = undefined
@@ -2829,7 +2306,6 @@ test('a captain change whose notes write fails leaves no change by an unknown wr
   await flush()
   expect(logsOf(fs[BOUND]).filter(row => row.includes('| status |'))).toEqual([])
   expect(bridge.notified).toEqual([])
-  await pane.unmount()
 })
 
 test('a hand edit whose log write fails is told once, stops no other refresh work, and is logged and sent once writes work', async ($, on) => {
@@ -2839,7 +2315,7 @@ test('a hand edit whose log write fails is told once, stops no other refresh wor
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   const told = ui.toasts.length
-  const fleets = bridge.calls.filter(verb => verb === 'fleet').length
+  const drains = bridge.calls.filter(verb => verb === 'pending').length
   fs[BOUND] = (fs[BOUND] ?? '').replace('- [ ] Review', '- [x] Review')
   mutation.replaceError = 'notes changed since they were read'
   for (let i = 0; i < 2; i++) {
@@ -2847,7 +2323,7 @@ test('a hand edit whose log write fails is told once, stops no other refresh wor
     await flush()
   }
   expect(ui.toasts.slice(told).filter(text => text.includes('a change made in the file'))).toHaveLength(1)
-  expect(bridge.calls.filter(verb => verb === 'fleet').length - fleets).toBe(2)
+  expect(bridge.calls.filter(verb => verb === 'pending').length - drains).toBe(2)
   expect(bridge.notified).toEqual([])
   mutation.replaceError = undefined
   await clock.advance(5_000)
@@ -3017,7 +2493,7 @@ function fakeLabels() {
   model.answer = prompt => `"${(prompt.split('Item: ')[1] ?? '').split(' ').slice(0, 3).join(' ')}."`
 }
 
-test('a new item gets a short label from the model once, written beside its whole text and shown in the panel, the todo command and the context', async ($, on) => {
+test('a new item gets a short label from the model once, written beside its whole text and shown in the todo command and the context', async ($, on) => {
   const sent = submitting(on)
   const fs: Fs = { [BOUND]: CAPTAIN_NOTES, [PYTHON]: '' }
   engine(on, fs, { ...SESSION_BOUND })
@@ -3030,13 +2506,9 @@ test('a new item gets a short label from the model once, written beside its whol
   )
   expect(model.asks).toHaveLength(3)
 
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'open:i want a todo list kept by the plugin' }))?.props.label).toBe('I want a')
-  await pane.press({ key: 'todo:i want a todo list kept by the plugin' })
+  expect((await run($, 'todo')).text).toBe('In the notes file:\n1  [ ] I want a\n2  [ ] ongoing: being worked\n3  [ ] I want to')
+  await run($, 'todo 1 in-progress')
   expect(bare(fs[BOUND])).toContain('- [~] **I want a**: I want a todo list kept by the plugin')
-  await pane.unmount()
-  expect((await run($, 'todo')).text).toBe('[~] I want a\n[ ] ongoing: being worked\n[ ] I want to')
 
   await submit($, 'next')
   expect(sent.at(-1)?.context?.[0]).toContain('- [~] I want a: I want a todo list kept by the plugin')
@@ -3071,12 +2543,9 @@ test('without a label from the model an item shows its text cut short, the whole
   expect(asked).toBeGreaterThan(0)
   expect(ui.toasts.filter(text => text.includes('no label from haiku'))).toHaveLength(1)
 
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  const label = (await pane.find({ key: `open:${long.toLowerCase()}` }))?.props.label as string
-  expect(label.startsWith('Ship the todo labels')).toBe(true)
+  const label = (await run($, 'todo')).text?.split('\n').find(line => line.includes('Ship the todo labels')) ?? ''
+  expect(label).toMatch(/^\d+  \[ \] Ship the todo labels/)
   expect(label.endsWith('…')).toBe(true)
-  await pane.unmount()
 
   await run($, 'todo sync')
   expect(model.asks).toHaveLength(asked)
@@ -3147,7 +2616,7 @@ const SENTRY = 'Investigate the Sentry production alert'
 
 // Audit 2026-10-29, sections 3.1 and 3.5: Laya, leaning "started" with rejected at 0.05, declined the Sentry item on one
 // refusal cue in Claude's reply, firstmate never heard of it, and the captain's four clicks reached firstmate as "(captain)".
-test('the Sentry decline: a refusal word leaves the item, so does Laya however sure of a refusal or a finish; the clicks reach firstmate as the captain', async ($, on) => {
+test('the Sentry decline: a refusal word leaves the item, so does Laya however sure of a refusal or a finish; the captain changes reach firstmate as the captain', async ($, on) => {
   const fs: Fs = { [BOUND]: setTodoFile(`- [ ] ${SENTRY}`), [PYTHON]: '', [BRIDGE]: '' }
   engine(on, fs, { ...SESSION_BOUND })
   let probs = { 'not-mentioned': 0.25, started: 0.6, finished: 0.1, rejected: 0.05 }
@@ -3181,19 +2650,16 @@ test('the Sentry decline: a refusal word leaves the item, so does Laya however s
   expect(bridge.notified.slice(seeded)).toEqual([])
   expect(logsOf(fs[BOUND])).toEqual([])
 
-  // Four clicks go once around the cycle: each is the captain's.
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  for (let i = 0; i < 4; i++) await pane.press({ key: `todo:${SENTRY.toLowerCase()}` })
+  // The captain's own changes, each sent and logged as theirs.
+  for (const to of ['in-progress', 'done', 'declined', 'todo']) await run($, `todo 1 ${to}`)
   await flush()
   expect(bridge.notified.slice(-4)).toEqual(
     ['todo -> in-progress', 'in-progress -> done', 'done -> declined', 'declined -> todo'].map(change => `${SENTRY}: ${change} (captain) [id:${id}]\n`),
   )
   expect(logsOf(fs[BOUND]).map(row => row.split(' | ')[1])).toEqual(['captain', 'captain', 'captain', 'captain'])
-  await pane.unmount()
 })
 
-test('an objective or update from a command the captain did not type is logged as an unknown writer', async ($, on) => {
+test('an objective, update or status from a command the captain did not type is logged as an unknown writer', async ($, on) => {
   const fs: Fs = { [BOUND]: setTodoFile('') }
   engine(on, fs, { ...SESSION_BOUND })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
@@ -3201,6 +2667,8 @@ test('an objective or update from a command the captain did not type is logged a
   await $.command.run({ command: 'notes-keeping', args: 'update From a script', origin: { kind: 'sdk' }, presentation: { isFullscreen: true, columns: 200 } })
   await flush()
   expect(logsOf(fs[BOUND])[0]).toBe(`- ${UTC} | unknown | update | - | - | From a script`)
+  await $.command.run({ command: 'notes-keeping', args: 'todo 2 declined', origin: { kind: 'sdk' }, presentation: { isFullscreen: true, columns: 200 } })
+  expect(logsOf(fs[BOUND]).at(-1)).toBe(`- ${UTC} | unknown | status | ${cell('From a script')} | todo -> declined`)
 })
 
 test('the # Logs section stays out of Claude\'s context and Laya\'s input; every prompt says where it is', async ($, on) => {
@@ -3247,28 +2715,6 @@ test('the first log rows a notes file gets bring its rows from todo-changes.log 
   expect(fs[LOG]).toBe(legacy)
 })
 
-test('l opens the read-only Logs view: newest first, time, who by label, item, from -> to', async ($, on) => {
-  const rows = [
-    `- 2026-10-28T08:49:00Z | laya | status | id:1uxnkut ${SENTRY} | in-progress -> declined | rejected 0.95`,
-    `- 2026-10-28T09:07:22Z | captain | status | id:1uxnkut ${SENTRY} | declined -> todo`,
-    '- 2026-10-28T09:08:00Z | captain | update | - | - | Add a logs tab',
-  ]
-  const fs: Fs = { [BOUND]: `${setTodoFile(`- [ ] ${SENTRY} <!-- id:1uxnkut -->`)}\n# Logs\n\n${rows.join('\n')}\n` }
-  engine(on, fs, { ...SESSION_BOUND })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'view:logs' }))?.props).toMatchObject({ hotkey: 'l', label: 'Logs' })
-  await pane.press({ key: 'view:logs' })
-  expect((await pane.findAll({ type: 'Text' })).map(text => text.text).filter(text => text.startsWith('2026-'))).toEqual([
-    '2026-10-28 09:08:00  Captain (human)  -  Add a logs tab',
-    `2026-10-28 09:07:22  Captain (human)  ${SENTRY}  declined -> todo`,
-    `2026-10-28 08:49:00  Laya (AI classifier, aac6fef/laya-mlx)  ${SENTRY}  in-progress -> declined`,
-  ])
-  expect(await pane.find({ key: `todo:${SENTRY.toLowerCase()}` })).toBeUndefined()
-  await pane.unmount()
-})
-
 test('only the objectives and updates make todo items: lines in # Important, # Chat or # Logs never do, and a hand edit there is no todo change', async ($, on) => {
   const row = `- ${UTC} | captain | update | - | - | to-do: from the logs`
   const fs: Fs = {
@@ -3294,525 +2740,28 @@ test('only the objectives and updates make todo items: lines in # Important, # C
   expect(items(sections(fs[BOUND] ?? '').todo).filter(item => /from|typed/.test(item.text))).toEqual([])
 })
 
-const KEYNAV = '# Objectives\n\nSessions: s\n\n## Updates\n\n# Todo\n\n- [ ] One\n- [~] Two\n- [x] Three\n- [-] Four\n\n# Important\n\n# Chat\n'
-
-// The Todos view of a panel opened on four items, one per status. The kit draws no focus ring: the selection is read
-// from the drawing (the one item not dimmed, the one autoFocus starts on), and the ring following it is checked live.
-async function keynav($: Engine, on: On, extra: Fs = {}) {
-  const fs: Fs = { [BOUND]: KEYNAV, ...extra }
-  const { git } = engine(on, fs, { ...SESSION_BOUND })
-  // Answers the ring helper's $.ui.focus.
-  answerFocus(on)
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await flush()
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  return { fs, git, pane }
-}
-
-// Answers $.ui.focus on an event naming the plugin notes-keeping. Claude Code 2.1.322 matches it with no matcher and
-// skips a { plugin: '*' } hook; 2.1.327 matches it only under { plugin: '*' }.
-function answerFocus(on: On) {
-  on('ui.focus', () => ({ value: {} }) as never)
-  on('ui.focus', { plugin: '*' }, () => ({ value: {} }) as never)
-}
-
-// The person's Up or Down landing the notes pane's focus ring on `element`, as the engine raises it.
-function ring($: Engine, element: string) {
-  return $.ui.focus({ component: 'Pane', requestId: 'notes-keeping', plugin: 'notes-keeping', element, origin: { kind: 'person' } } as never)
-}
-
-function marker(fs: Fs, text: string): string | undefined {
-  return fs[BOUND]?.match(new RegExp(`- \\[(.)\\] ${text}(?: <!-- id:[a-z0-9]+ -->)?\\n`))?.[1]
-}
-
-// The todo rows drawn, in order: `todo:<id>`, or `todo#<n>:<id>` for the row the selection was handed to.
-async function todoRows(pane: Awaited<ReturnType<typeof keynav>>['pane']) {
-  return (await pane.findAll({ type: 'Button' })).flatMap(button => {
-    const id = /^todo(?:#\d+)?:([^]*)$/.exec(button.key ?? '')?.[1]
-    return id === undefined ? [] : [{ id, key: button.key ?? '', props: button.props }]
-  })
-}
-
-// The ids of the rows drawn as selected: the one not dimmed, the one autoFocus starts on.
-async function selectedTodo(pane: Awaited<ReturnType<typeof keynav>>['pane']): Promise<string[]> {
-  const rows = await todoRows(pane)
-  const lit = rows.filter(row => row.props.dimColor === false).map(row => row.id)
-  expect(rows.filter(row => row.props.autoFocus === true).map(row => row.id)).toEqual(lit)
-  return lit
-}
-
-async function selectedKey(pane: Awaited<ReturnType<typeof keynav>>['pane']): Promise<string | undefined> {
-  return (await todoRows(pane)).find(row => row.props.dimColor === false)?.key
-}
-
-test('the Todos view starts the focus ring on the first shown item, and the ringed item is drawn as the selected one', async ($, on) => {
-  const { pane } = await keynav($, on)
-  expect((await pane.findAll({ type: 'Button' })).filter(button => button.props.autoFocus === true).map(button => button.key)).toEqual(['todo:one'])
-  expect(await selectedTodo(pane)).toEqual(['one'])
-  await ring($, 'todo:three')
-  expect(await selectedTodo(pane)).toEqual(['three'])
-  expect((await pane.find({ key: 'todo:three' }))?.props.autoFocus).toBe(true)
-  await pane.unmount()
-})
-
-test('f steps the selected item forward and p back, stopping at declined and at todo; each change notifies the bridge once', async ($, on) => {
-  const { fs, git, pane } = await keynav($, on, { [BRIDGE]: '' })
-  expect((await pane.find({ key: 'status:next' }))?.props).toMatchObject({ hotkey: 'f' })
-  expect((await pane.find({ key: 'status:prev' }))?.props).toMatchObject({ hotkey: 'p' })
-  await ring($, 'todo:one')
-  const notified = bridge.notified.length
-  const writes = commits(git).length
-  const seen: (string | undefined)[] = []
-  for (const key of ['status:next', 'status:next', 'status:next', 'status:next', 'status:prev', 'status:prev', 'status:prev', 'status:prev']) {
-    await pane.press({ key })
-    await flush()
-    seen.push(marker(fs, 'One'))
-  }
-  expect(seen).toEqual(['~', 'x', '-', '-', 'x', '~', ' ', ' '])
-  expect(bridge.notified.slice(notified).map(line => line.replace(/ \[id:[a-z0-9]+\]\n$/, '\n'))).toEqual([
-    'One: todo -> in-progress (captain)\n',
-    'One: in-progress -> done (captain)\n',
-    'One: done -> declined (captain)\n',
-    'One: declined -> done (captain)\n',
-    'One: done -> in-progress (captain)\n',
-    'One: in-progress -> todo (captain)\n',
-  ])
-  expect(commits(git).length - writes).toBe(6)
-  expect(marker(fs, 'Two')).toBe('~')
-  await pane.unmount()
-})
-
-const ARROWS = 'status:arrows'
-
-test('Right steps the selected item forward, stopping at declined; the change notifies the bridge once, as f does', async ($, on) => {
-  const { fs, git, pane } = await keynav($, on, { [BRIDGE]: '' })
-  await ring($, 'todo:one')
-  const notified = bridge.notified.length
-  const writes = commits(git).length
-  const seen: (string | undefined)[] = []
-  for (let i = 0; i < 4; i++) {
-    await pane.key({ key: 'right', in: ARROWS })
-    await flush()
-    seen.push(marker(fs, 'One'))
-  }
-  expect(seen).toEqual(['~', 'x', '-', '-'])
-  expect(bridge.notified.slice(notified).map(line => line.replace(/ \[id:[a-z0-9]+\]\n$/, '\n'))).toEqual([
-    'One: todo -> in-progress (captain)\n',
-    'One: in-progress -> done (captain)\n',
-    'One: done -> declined (captain)\n',
-  ])
-  expect(commits(git).length - writes).toBe(3)
-  expect(logsOf(fs[BOUND]).some(row => row.includes('| captain | status |') && row.includes('One | todo -> in-progress'))).toBe(true)
-  expect(marker(fs, 'Two')).toBe('~')
-  await pane.unmount()
-})
-
-test('Left steps the selected item back, stopping at todo; the change notifies the bridge once, as p does', async ($, on) => {
-  const { fs, git, pane } = await keynav($, on, { [BRIDGE]: '' })
-  await ring($, 'todo:three')
-  const notified = bridge.notified.length
-  const writes = commits(git).length
-  const seen: (string | undefined)[] = []
-  for (let i = 0; i < 4; i++) {
-    await pane.key({ key: 'left', in: ARROWS })
-    await flush()
-    seen.push(marker(fs, 'Three'))
-  }
-  expect(seen).toEqual(['~', ' ', ' ', ' '])
-  expect(bridge.notified.slice(notified).map(line => line.replace(/ \[id:[a-z0-9]+\]\n$/, '\n'))).toEqual([
-    'Three: done -> in-progress (captain)\n',
-    'Three: in-progress -> todo (captain)\n',
-  ])
-  expect(commits(git).length - writes).toBe(2)
-  expect(marker(fs, 'One')).toBe(' ')
-  await pane.unmount()
-})
-
-test('the arrow keys are drawn in the Todos key row as a legend, beside every existing key', async ($, on) => {
-  const { pane } = await keynav($, on)
-  const strip = await pane.find({ key: ARROWS })
-  expect(strip?.props).toMatchObject({ module: 'hooks/arrows.tsx' })
-  for (const key of ['select:down', 'select:up', 'status:next', 'status:prev', 'item:open', 'item:pause']) expect(await pane.find({ key })).toBeDefined()
-  await pane.unmount()
-})
-
-test('z asks why and pauses the selected item with the reason; an empty answer pauses nothing', async ($, on) => {
-  const { fs, git, pane } = await keynav($, on, { [BRIDGE]: '' })
-  expect((await pane.find({ key: 'item:pause' }))?.props).toMatchObject({ hotkey: 'z' })
-  await ring($, 'todo:two')
-  await pane.press({ key: 'item:pause' })
-  expect((await pane.find({ key: 'todo:pause-reason' }))?.props).toMatchObject({ autoFocus: true })
-  await pane.input({ key: 'todo:pause-reason', text: '   ' })
-  await flush()
-  expect(await pane.find({ key: 'todo:pause-reason' })).toBeUndefined()
-  expect(marker(fs, 'Two')).toBe('~')
-  const notified = bridge.notified.length
-  const writes = commits(git).length
-  await pane.press({ key: 'item:pause' })
-  await pane.input({ key: 'todo:pause-reason', text: 'the CI queue is full' })
-  await flush()
-  expect(await pane.find({ key: 'todo:pause-reason' })).toBeUndefined()
-  expect(bare(fs[BOUND])).toContain('- [/] Two <!-- paused:the CI queue is full -->\n')
-  expect(logsOf(fs[BOUND]).some(row => row.includes('| captain | status |') && row.includes('Two | in-progress -> paused | the CI queue is full'))).toBe(true)
-  expect(bridge.notified.slice(notified).map(line => line.replace(/ \[id:[a-z0-9]+\]\n$/, '\n'))).toEqual(['Two: in-progress -> paused (captain)\n'])
-  expect(commits(git).length - writes).toBe(1)
-  expect((await pane.find({ key: 'open:two' }))?.props.label).toBe('Two (paused: the CI queue is full)')
-  await pane.unmount()
-})
-
-test('the row of toggles is the legend Claude reads with the todo list, mark and name, in its order', async ($, on) => {
-  const { pane } = await keynav($, on)
-  const legend = /notes-keeping \((.*?)\)\./.exec(context('- [ ] a') ?? '')?.[1]?.split(', ') ?? []
-  expect(legend).toHaveLength(6)
-  const toggles = (await pane.findAll({ type: 'Button' })).filter(button => button.key?.startsWith('show:') === true)
-  expect(toggles.map(button => button.props.label)).toEqual(legend.map(entry => `${entry}: shown`))
-  const keys = (await pane.findAll({ type: 'Button' })).map(button => button.key ?? '')
-  expect(keys.indexOf('show:declined')).toBeLessThan(keys.findIndex(key => key.startsWith('todo')))
-  await pane.unmount()
-})
-
-// The end column of each toggle in the row as the terminal draws a plain Button with a hotkey (`1: label`), the row's
-// gap between toggles, starting a new line where a wrapping row runs past `columns`.
-function toggleEnds(labels: { hotkey: string; label: string }[], gap: number, wraps: boolean, columns: number): number[] {
-  let at = 0
-  return labels.map(({ hotkey, label }) => {
-    const width = `${hotkey}: ${label}`.length
-    const start = at === 0 ? 0 : at + gap
-    at = wraps && at > 0 && start + width > columns ? width : start + width
-    return at
-  })
-}
-
-// The terminal lines produced by a wrapping row of plain Buttons. A row gap becomes empty lines between wrapped rows.
-function toggleLines(labels: { hotkey: string; label: string }[], props: { gap?: number; columnGap?: number; rowGap?: number }, columns: number): string[] {
-  const columnGap = props.columnGap ?? props.gap ?? 0
-  const rowGap = props.rowGap ?? props.gap ?? 0
-  const rows: string[] = []
-  for (const { hotkey, label } of labels) {
-    const button = `${hotkey}: ${label}`
-    const row = rows.at(-1) ?? ''
-    if (row !== '' && row.length + columnGap + button.length > columns) rows.push(button)
-    else if (row === '') rows.push(button)
-    else rows[rows.length - 1] = `${row}${' '.repeat(columnGap)}${button}`
-  }
-  return rows.flatMap((row, i) => i === rows.length - 1 ? [row] : [row, ...Array<string>(rowGap).fill('')])
-}
-
-test('the wrapped status legend exact terminal output has one space between toggles and no blank rows', async ($, on) => {
-  const { pane } = await keynav($, on)
-  const row = await pane.find({ key: 'filters' })
-  const toggles = (await pane.findAll({ type: 'Button' })).filter(button => button.key?.startsWith('show:') === true || button.key === 'filter')
-  expect(toggleLines(toggles.map(button => ({ hotkey: String(button.props.hotkey ?? ''), label: String(button.props.label ?? '') })), row?.props ?? {}, 70)).toEqual([
-    '1: [ ] todo: shown 2: [~] in-progress: shown 3: [x] done: shown',
-    '4: [-] declined: shown 5: [!] blocked: shown 6: [/] paused: shown',
-    'm: filter: all',
-  ])
-  await pane.unmount()
-})
-
-test('every status toggle, [!] blocked included, fits a sidebar 89 columns wide', async ($, on) => {
-  const { pane } = await keynav($, on)
-  const row = await pane.find({ key: 'filters' })
-  const toggles = (await pane.findAll({ type: 'Button' })).filter(button => button.key?.startsWith('show:') === true)
-  expect(toggles.map(button => button.key)).toContain('show:blocked')
-  const ends = toggleEnds(toggles.map(button => ({ hotkey: String(button.props.hotkey ?? ''), label: String(button.props.label ?? '') })), Number(row?.props.columnGap ?? row?.props.gap ?? 0), row?.props.flexWrap === 'wrap', 89)
-  expect(ends.filter(end => end > 89)).toEqual([])
-  await pane.unmount()
-})
-
-test('keys 1 to 4 hide and show todo, in-progress, done and declined items, and the pane says which are shown and which marker each status is', async ($, on) => {
-  const { pane } = await keynav($, on)
-  const toggles = ['show:todo', 'show:in-progress', 'show:done', 'show:declined']
-  expect(await Promise.all(toggles.map(async key => (await pane.find({ key }))?.props))).toMatchObject([
-    { hotkey: '1', label: '[ ] todo: shown' },
-    { hotkey: '2', label: '[~] in-progress: shown' },
-    { hotkey: '3', label: '[x] done: shown' },
-    { hotkey: '4', label: '[-] declined: shown' },
-  ])
-  await pane.press({ key: 'show:done' })
-  expect((await pane.find({ key: 'show:done' }))?.props.label).toBe('[x] done: hidden')
-  expect((await todoRows(pane)).map(row => row.id)).toEqual(['one', 'two', 'four'])
-  await pane.press({ key: 'show:done' })
-  expect((await pane.find({ key: 'show:done' }))?.props.label).toBe('[x] done: shown')
-  expect((await todoRows(pane)).map(row => row.id)).toEqual(['one', 'two', 'three', 'four'])
-  for (const key of toggles) await pane.press({ key })
-  expect(await todoRows(pane)).toEqual([])
-  expect(await pane.find({ type: 'Text', text: '(4 items, every status hidden)' })).toBeDefined()
-  const hotkeys = (await pane.findAll({ type: 'Button' })).map(button => button.props.hotkey).filter(hotkey => hotkey !== undefined)
-  expect(new Set(hotkeys).size).toBe(hotkeys.length)
-  await pane.unmount()
-})
-
-test('a status change that hides the selected item moves the selection to the next shown item, or to the one before at the end', async ($, on) => {
-  const { fs, pane } = await keynav($, on)
-  await pane.press({ key: 'show:done' })
-  await ring($, 'todo:two')
-  await pane.press({ key: 'todo:two' })
-  await flush()
-  expect(marker(fs, 'Two')).toBe('x')
-  expect((await todoRows(pane)).map(row => row.id)).toEqual(['one', 'four'])
-  expect(await selectedTodo(pane)).toEqual(['four'])
-
-  await pane.press({ key: 'status:prev' })
-  await flush()
-  expect(marker(fs, 'Four')).toBe('x')
-  expect(await selectedTodo(pane)).toEqual(['one'])
-  await pane.unmount()
-})
-
-test('hiding the status of the selected item moves the selection to the next shown item', async ($, on) => {
-  const { pane } = await keynav($, on)
-  await ring($, 'todo:two')
-  await pane.press({ key: 'show:in-progress' })
-  await flush()
-  expect(await selectedTodo(pane)).toEqual(['three'])
-  await pane.unmount()
-})
-
-// The engine keeps the ring at its position through a redraw that drops or adds rows, and a $.ui.focus on a row
-// already drawn lands before that redraw: a key not drawn before is one a focus waits for. The ring landing is
-// checked live; here, that each hand-over draws the selected row under a new key and that key still selects it.
-// A notes file whose items came from a numbered objective with details under it and from an update, plus one written by hand.
-const SOURCED = [
-  '# Objectives',
-  '',
-  'Sessions: s',
-  '',
-  '1. Ship the bridge',
-  '   See the notes',
-  '   - https://example.com/spec',
-  '',
-  '## Updates',
-  '',
-  '[UPDATE] 2026-10-29 08:00',
-  'Project: dotfiles',
-  'Add a pane with two keys.',
-  'Then show it on the phone.',
-  '',
-  '# Todo',
-  '',
-  '- [ ] Ship the bridge',
-  '- [~] Add a pane with two keys.',
-  '- [ ] Written by hand',
-  '',
-  '# Important',
-  '',
-  '# Chat',
-  '',
-].join('\n')
-
-test('a todo row is its marker, which cycles the status, and its text, which opens the item with the objective or update it came from, whole', async ($, on) => {
-  const { fs, git, pane } = await keynav($, on, { [BOUND]: SOURCED })
-  expect((await pane.find({ key: 'todo:ship the bridge' }))?.props.label).toBe('[ ]')
-  expect((await pane.find({ key: 'open:ship the bridge' }))?.props.label).toBe('Ship the bridge')
-  const writes = commits(git).length
-  await pane.press({ key: 'todo:ship the bridge' })
-  await flush()
-  expect(marker(fs, 'Ship the bridge')).toBe('~')
-  expect(logsOf(fs[BOUND]).at(-1)).toBe(`- ${UTC} | captain | status | ${cell('Ship the bridge')} | todo -> in-progress`)
-  expect(commits(git).length - writes).toBe(1)
-
-  // A press on the text writes nothing and opens the item.
-  await pane.press({ key: 'open:ship the bridge' })
-  await flush()
-  expect(commits(git).length - writes).toBe(1)
-  expect(marker(fs, 'Ship the bridge')).toBe('~')
-  expect(await pane.find({ key: 'todo:ship the bridge' })).toBeUndefined()
-  expect(await pane.find({ type: 'Text', text: '[~] in-progress' })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: 'Ship the bridge' })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: 'From the objectives' })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: '1. Ship the bridge\n   See the notes\n   - https://example.com/spec' })).toBeDefined()
-  expect((await pane.find({ key: 'view:back' }))?.props).toMatchObject({ hotkey: 'b' })
-  await pane.press({ key: 'view:back' })
-  expect(await pane.find({ key: 'todo:ship the bridge' })).toBeDefined()
-
-  await pane.press({ key: 'open:add a pane with two keys.' })
-  expect(await pane.find({ type: 'Text', text: 'From an update' })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: '[UPDATE] 2026-10-29 08:00\nProject: dotfiles\nAdd a pane with two keys.\nThen show it on the phone.' })).toBeDefined()
-  await pane.press({ key: 'view:back' })
-
-  await pane.press({ key: 'open:written by hand' })
-  expect(await pane.find({ type: 'Text', text: 'No objective or update holds this item: it was written in the todo list.' })).toBeDefined()
-  await pane.unmount()
-})
-
-test('d opens the selected item, the ring on the text of a row selects it; the key row is the only help, no dim hint repeats it', async ($, on) => {
-  const { pane } = await keynav($, on, { [BOUND]: SOURCED })
-  expect((await pane.find({ key: 'item:open' }))?.props).toMatchObject({ hotkey: 'd' })
-  expect(await pane.find({ type: 'Text', text: /^j and k select/ })).toBeUndefined()
-  await pane.press({ key: 'item:open' })
-  expect(await pane.find({ type: 'Text', text: '1. Ship the bridge\n   See the notes\n   - https://example.com/spec' })).toBeDefined()
-  await pane.press({ key: 'view:back' })
-  await ring($, 'open:add a pane with two keys.')
-  expect(await selectedTodo(pane)).toEqual(['add a pane with two keys.'])
-  await pane.press({ key: 'item:open' })
-  expect(await pane.find({ type: 'Text', text: 'From an update' })).toBeDefined()
-  await pane.unmount()
-})
-
-test('a toggle, or a status change that hides a row, draws the selected row under a key not drawn before, and the ring on it selects it', async ($, on) => {
-  const { pane } = await keynav($, on)
-  const drawn = new Set((await todoRows(pane)).map(row => row.key))
-  const handed = async () => {
-    const key = await selectedKey(pane)
-    expect(key !== undefined && !drawn.has(key)).toBe(true)
-    for (const row of await todoRows(pane)) drawn.add(row.key)
-    return key ?? ''
-  }
-  await pane.press({ key: 'show:done' })
-  await flush()
-  const one = await handed()
-  expect(await selectedTodo(pane)).toEqual(['one'])
-  await ring($, 'todo:two')
-  expect(await selectedTodo(pane)).toEqual(['two'])
-  await ring($, one)
-  expect(await selectedTodo(pane)).toEqual(['one'])
-
-  await ring($, 'todo:two')
-  await pane.press({ key: 'todo:two' })
-  await flush()
-  await handed()
-  expect(await selectedTodo(pane)).toEqual(['four'])
-
-  await pane.press({ key: 'show:done' })
-  await flush()
-  await handed()
-  expect(await selectedTodo(pane)).toEqual(['four'])
-  await pane.unmount()
-})
-
 test('a click in the notes pane while the prompt holds the keyboard hands the keyboard to the pane', async ($, on) => {
-  const fs: Fs = { [BOUND]: KEYNAV }
-  const { ui } = engine(on, fs, { ...SESSION_BOUND })
-  answerFocus(on)
+  const fs: Fs = { [BOUND]: NOTES }
+  const { ui } = engine(on, fs, { ...SESSION_BOUND }, () => 'Question one')
+  engineDraws(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
+  await run($, 'reply one')
+  await run($, 'reply two')
   await run($, 'show')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
   // The person clicks the prompt: it takes the keyboard back from the pane.
   ui.panes.set('notes-keeping', { isFocused: false })
   const opens = ui.opened.length
-  await pane.press({ key: 'todo:three' })
+  await pane.press({ key: 'remove:0' })
   await flush()
-  expect(marker(fs, 'Three')).toBe('-')
+  expect((await pane.find({ key: 'reply:0' }))?.props).toMatchObject({ value: 'two' })
   expect(ui.opened.slice(opens)).toEqual([{ id: 'notes-keeping', focus: true }])
   expect(ui.panes.get('notes-keeping')?.isFocused).toBe(true)
   // A press while the pane already holds the keyboard opens nothing again.
-  await pane.press({ key: 'status:next' })
+  await pane.press({ key: 'remove:0' })
   await flush()
   expect(ui.opened.slice(opens)).toEqual([{ id: 'notes-keeping', focus: true }])
-  await pane.unmount()
-})
-
-test('a click on a todo row selects it, so f and p step the clicked item', async ($, on) => {
-  const { fs, pane } = await keynav($, on)
-  expect(await selectedTodo(pane)).toEqual(['one'])
-  await pane.press({ key: 'todo:two' })
-  await flush()
-  expect(marker(fs, 'Two')).toBe('x')
-  expect(await selectedTodo(pane)).toEqual(['two'])
-  await pane.press({ key: 'status:prev' })
-  await flush()
-  expect(marker(fs, 'Two')).toBe('~')
-  expect(marker(fs, 'One')).toBe(' ')
-  await pane.unmount()
-})
-
-test('in the Todos view j selects the next shown item and k the previous one, staying put at either end', async ($, on) => {
-  const { pane } = await keynav($, on)
-  expect((await pane.find({ key: 'select:down' }))?.props).toMatchObject({ hotkey: 'j' })
-  expect((await pane.find({ key: 'select:up' }))?.props).toMatchObject({ hotkey: 'k' })
-  expect(await selectedTodo(pane)).toEqual(['one'])
-  const seen: string[][] = []
-  for (const key of ['select:down', 'select:down', 'select:down', 'select:down', 'select:up']) {
-    await pane.press({ key })
-    await flush()
-    seen.push(await selectedTodo(pane))
-  }
-  expect(seen).toEqual([['two'], ['three'], ['four'], ['four'], ['three']])
-  // A hidden status is skipped.
-  await pane.press({ key: 'show:in-progress' })
-  await flush()
-  await ring($, 'todo:one')
-  await pane.press({ key: 'select:down' })
-  await flush()
-  expect(await selectedTodo(pane)).toEqual(['three'])
-  await pane.unmount()
-})
-
-test('the shown statuses stay as set when the panel is closed and opened again', async ($, on) => {
-  const { pane } = await keynav($, on)
-  await pane.press({ key: 'show:declined' })
-  await pane.unmount()
-  await run($, 'hide')
-  await run($, 'show')
-  const again = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await again.find({ key: 'show:declined' }))?.props.label).toBe('[-] declined: hidden')
-  expect(await again.find({ key: 'todo:four' })).toBeUndefined()
-  await again.unmount()
-})
-
-test('m in the Todos view cycles the filter through all, one status at a time and back, and the legend names the filter and its key', async ($, on) => {
-  const { fs, pane } = await keynav($, on)
-  const before = fs[BOUND]
-  expect((await pane.find({ key: 'filter' }))?.props).toMatchObject({ hotkey: 'm', label: 'filter: all' })
-  const seen: unknown[] = []
-  for (let i = 0; i < 7; i++) {
-    await pane.press({ key: 'filter' })
-    await flush()
-    seen.push([(await pane.find({ key: 'filter' }))?.props.label, (await todoRows(pane)).map(row => row.id)])
-  }
-  expect(seen).toEqual([
-    ['filter: [ ] todo', ['one']],
-    ['filter: [~] in-progress', ['two']],
-    ['filter: [x] done', ['three']],
-    ['filter: [-] declined', ['four']],
-    ['filter: [!] blocked', []],
-    ['filter: [/] paused', []],
-    ['filter: all', ['one', 'two', 'three', 'four']],
-  ])
-  expect(fs[BOUND]).toBe(before)
-  const hotkeys = (await pane.findAll({ type: 'Button' })).map(button => button.props.hotkey).filter(hotkey => hotkey !== undefined)
-  expect(new Set(hotkeys).size).toBe(hotkeys.length)
-  await pane.unmount()
-})
-
-test('a filter with no item of its status says so, not that every status is hidden', async ($, on) => {
-  const { pane } = await keynav($, on)
-  for (let i = 0; i < 5; i++) await pane.press({ key: 'filter' })
-  await flush()
-  expect(await pane.find({ type: 'Text', text: '(no [!] blocked items)' })).toBeDefined()
-  await pane.unmount()
-})
-
-test('changing the filter leaves the selection on a shown item, and keeps it when it is still shown', async ($, on) => {
-  const { pane } = await keynav($, on)
-  await ring($, 'todo:three')
-  await pane.press({ key: 'filter' })
-  await flush()
-  expect(await selectedTodo(pane)).toEqual(['one'])
-  for (let i = 0; i < 6; i++) await pane.press({ key: 'filter' })
-  await flush()
-  expect((await todoRows(pane)).map(row => row.id)).toEqual(['one', 'two', 'three', 'four'])
-  expect(await selectedTodo(pane)).toEqual(['one'])
-  await ring($, 'todo:three')
-  await pane.press({ key: 'filter' })
-  await pane.press({ key: 'filter' })
-  await pane.press({ key: 'filter' })
-  await flush()
-  expect(await selectedTodo(pane)).toEqual(['three'])
-  await pane.unmount()
-})
-
-test('with statuses toggled by hand the filter reads custom, and m starts at the first status', async ($, on) => {
-  const { pane } = await keynav($, on)
-  await pane.press({ key: 'show:done' })
-  expect((await pane.find({ key: 'filter' }))?.props.label).toBe('filter: custom')
-  await pane.press({ key: 'filter' })
-  await flush()
-  expect((await pane.find({ key: 'filter' }))?.props.label).toBe('filter: [ ] todo')
-  expect((await todoRows(pane)).map(row => row.id)).toEqual(['one'])
   await pane.unmount()
 })
 
@@ -4006,6 +2955,10 @@ test('a reply to text selected in an assistant row marks that text as a link in 
   expect(await pane.find({ type: 'Text', text: '[AI_AGENT] brown fox' })).toBeDefined()
   expect(await pane.find({ type: 'Text', text: '[USER] Much too slow' })).toBeDefined()
   expect(await pane.find({ key: 'note:reply' })).toBeUndefined()
+  expect((await pane.find({ key: 'view:back' }))?.props).toMatchObject({ hotkey: 'b' })
+  await pane.press({ key: 'view:back' })
+  expect(await pane.find({ type: 'Text', text: 'Queued replies (0)' })).toBeDefined()
+  expect(await pane.find({ key: 'view:back' })).toBeUndefined()
   await pane.unmount()
 })
 
@@ -4034,479 +2987,6 @@ test('a reply moved into the prompt with s keeps its anchor in # Chat', async ($
   expect(sections(fs[BOUND] ?? '').chat).toBe(`[AI_AGENT] brown fox${anchor('row-1', 1)}\n[USER] Too slow`)
 })
 
-// A fleet row as `bridge fleet` prints it.
-function fleetRow(task: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
-  return { task, kind: 'ship', title: null, word: 'working', at: null, flag: '', waiting: '', window: `s:fm-${task}`, live: true, gone: false, pr: null, report: null, summary: null, todos: [], answer: null, ...extra }
-}
-// The fake clock's time in seconds, as the bridge stamps rows.
-const SECONDS = Math.floor(new Date(2026, 9, 26, 10, 58).getTime() / 1000)
-const FLEET = {
-  rows: [
-    fleetRow('ask', { title: 'Sentry injected filter', word: 'decision', at: SECONDS - 120, flag: '?', waiting: 'firstmate: new PR body', pr: 'https://x/pull/27970', answer: 'ask pr-body' }),
-    fleetRow('run-a', { title: 'OpenUI POC', at: SECONDS - 60, waiting: 'worker: implementing', todos: ['ab12cd3'] }),
-    fleetRow('old', { word: 'done', at: SECONDS - 900000, waiting: 'PR https://x/pull/1', live: false, gone: true }),
-  ],
-}
-
-async function work($: Engine, on: On, selection: () => string | undefined = () => undefined, extra: Fs = {}) {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] **Build the table**: build the fleet table <!-- id:ab12cd3 -->'), [PYTHON]: '', [BRIDGE]: '', ...extra }
-  const { clock, git, ui } = engine(on, fs, { ...SESSION_BOUND }, selection)
-  answerFocus(on)
-  fakeLaya()
-  bridge.fleet = FLEET
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  await flush()
-  await clock.advance(5_000)
-  await flush()
-  return { clock, git, ui, fs }
-}
-
-const LINKED_WORKER = fleetRow('run-a', {
-  title: 'OpenUI POC', at: SECONDS - 60, waiting: 'worker: implementing', todos: ['ab12cd3'], report: '/fm/data/run-a/report.md', pr: 'https://github.com/acme/webapp/pull/28276',
-  summary: { title: 'OpenUI POC', outcome: 'table built, PR open', ask: null, at: SECONDS - 60 },
-})
-
-async function linkedWith($: Engine, on: On, rows: Record<string, unknown>[], extra: Fs = {}, selection: () => string | undefined = () => undefined) {
-  const { clock, ui, fs } = await work($, on, selection, extra)
-  bridge.fleet = { rows }
-  await clock.advance(5_000)
-  await flush()
-  await run($, 'show')
-  return { pane: await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' }), ui, fs, clock }
-}
-
-async function linked($: Engine, on: On, rows: Record<string, unknown>[]) {
-  return (await linkedWith($, on, rows)).pane
-}
-
-test('a to-do carries its work: a worker line per linked worker', async ($, on) => {
-  const pane = await linked($, on, [LINKED_WORKER])
-  expect(await pane.find({ type: 'Text', text: '      worker working 1m · table built, PR open · PR webapp#28276' })).toBeDefined()
-  await pane.unmount()
-})
-
-// The plugin and the bridge update apart: a bridge from before calls left the plugin still prints them.
-test('captain calls an older bridge still reports are shown nowhere: no line, card, count, key, status line or notification', async ($, on) => {
-  const call = { question: 'Post the reply as drafted?', options: ['Post it', 'Wait'], at: SECONDS - 7200, state: 'open' }
-  const held = (task: string, extra: Record<string, unknown>) =>
-    fleetRow(task, { kind: 'captain', title: 'Harness decisions', word: 'call', at: SECONDS - 7200, flag: '!', waiting: 'you: D1 learned facts', window: null, live: false, answer: `origin-x ${task}`, origin: 'origin-x', call, trail: [], ...extra })
-  const { clock, ui } = await work($, on, undefined, { '/fm/data/run-a/report.md': '# OpenUI POC\n' })
-  const old = {
-    rows: [
-      held('decide-x', { todos: ['ab12cd3'] }),
-      held('lone-y', {}),
-      held('ans-a', { todos: ['ab12cd3'], flag: '', call: { ...call, state: 'answered' }, trail: [{ at: null, who: 'you', text: 'post it' }] }),
-      LINKED_WORKER,
-      fleetRow('run-b', { title: 'Loose worker', at: SECONDS - 60, waiting: 'worker: implementing' }),
-    ],
-    calls: 3,
-    closedToday: 2,
-    closed: [{ task: 'moot-a', title: 'Moot A', evidence: 'fix-b shipped the change' }],
-  }
-  bridge.fleet = old
-  await clock.advance(5_000)
-  await flush()
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  const traces = async () => {
-    const buttons = await pane.findAll({ type: 'Button' })
-    const texts = [...(await pane.findAll({ type: 'Text' })).map(found => found.text ?? ''), ...buttons.map(found => String(found.props.label ?? ''))]
-    return [...texts.filter(text => /\bcalls?\b|answer|Harness decisions|Post the reply|Needs you|Moot A/i.test(text)), ...buttons.filter(button => button.props.hotkey === 'a').map(button => String(button.key))]
-  }
-  expect((await pane.find({ key: 'view:todos' }))?.props).toMatchObject({ label: 'Todos' })
-  expect(await pane.find({ type: 'Text', text: 'Not on a to-do: 1 worker' })).toBeDefined()
-  expect(await traces()).toEqual([])
-  await openItem(pane)
-  expect(await pane.find({ type: 'Text', text: 'Worker · working 1m' })).toBeDefined()
-  expect(await traces()).toEqual([])
-  await pane.press({ key: 'item:report' })
-  expect(await pane.find({ key: 'work:report-text' })).toBeDefined()
-  expect(await traces()).toEqual([])
-  await pane.press({ key: 'view:back' })
-  await pane.press({ key: 'view:back' })
-  await pane.press({ key: 'view:work' })
-  expect(await pane.find({ key: 'work:run-b' })).toBeDefined()
-  expect(await traces()).toEqual([])
-  expect(ui.notices).toEqual([])
-  expect(ui.status.at(-1)).toBeUndefined()
-  await pane.unmount()
-})
-
-test('a to-do whose every linked worker finished, still open, says so with f: mark done at the right edge; the plugin changes no status', async ($, on) => {
-  const pane = await linked($, on, [{ ...LINKED_WORKER, word: 'finished', live: false, window: null, at: SECONDS - 7200, pr: null }])
-  const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text)
-  expect(texts).toContain('      worker finished 2h ago · table built, PR open')
-  expect(texts).toContain(`${'      worker finished, to-do still todo'.padEnd(89 - 'f: mark done'.length)}f: mark done`)
-  expect(bridge.calls.filter(verb => !['fleet', 'status', 'pending', 'notify'].includes(verb))).toEqual([])
-  await pane.unmount()
-})
-
-async function openItem(pane: Awaited<ReturnType<typeof linked>>) {
-  const open = (await pane.findAll({ type: 'Button' })).find(button => String(button.key).startsWith('open:'))
-  await pane.press({ key: String(open?.key) })
-}
-
-
-test('the Item view of a to-do carries its worker block: state and age, report title, outcome; no task id, no path, no missing field', async ($, on) => {
-  const pane = await linked($, on, [LINKED_WORKER])
-  await openItem(pane)
-  const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text)
-  const worker = texts.indexOf('Worker · working 1m')
-  expect(texts.slice(worker, worker + 3)).toEqual(['Worker · working 1m', '  OpenUI POC', '  Outcome: table built, PR open'])
-  expect(texts.some(text => /run-a|report\.md|PR none|no linked todo/.test(text ?? ''))).toBe(false)
-  await pane.unmount()
-})
-
-test('the Item view shows the last three status changes of the item from # Logs, time, change and who', async ($, on) => {
-  const rows = [
-    '- 2026-10-26T01:40:00Z | laya | status | id:ab12cd3 Build the table | todo -> in-progress',
-    '- 2026-10-26T01:41:00Z | firstmate | status | id:ab12cd3 Build the table | in-progress -> todo | run-a',
-    '- 2026-10-26T01:42:00Z | firstmate | status | id:zz99zz9 Other | todo -> done',
-    '- 2026-10-26T01:43:00Z | captain | status | id:ab12cd3 Build the table | todo -> in-progress',
-    '- 2026-10-26T01:44:00Z | firstmate | status | id:ab12cd3 Build the table | in-progress -> done',
-  ]
-  const file = `${setTodoFile('- [ ] **Build the table**: build the fleet table <!-- id:ab12cd3 -->')}\n# Logs\n\n${rows.join('\n')}\n`
-  const { pane } = await linkedWith($, on, [LINKED_WORKER], { [BOUND]: file })
-  await openItem(pane)
-  const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text)
-  const at = texts.indexOf('History')
-  expect(at).toBeGreaterThan(-1)
-  expect(texts.slice(at + 1, at + 4)).toEqual([
-    `  01:41  in-progress -> todo, ${actorLabel('firstmate')}`,
-    `  01:43  todo -> in-progress, ${actorLabel('captain')}`,
-    `  01:44  in-progress -> done, ${actorLabel('firstmate')}`,
-  ])
-  await pane.unmount()
-})
-
-test('v on a to-do reads its worker report: no line starts with a path, the head names the kind and the to-do, b goes back to the list', async ($, on) => {
-  const report = '/fm/data/run-a/report.md'
-  const worker = { ...LINKED_WORKER, kind: 'scout', summary: { title: 'OpenUI POC', outcome: 'table built, PR open', ask: 'Pick the table layout.', at: SECONDS - 60 } }
-  const { pane } = await linkedWith($, on, [worker], { [report]: '# OpenUI POC\n\nOutcome: table built, PR open\n' })
-  expect((await pane.find({ key: 'todo:report' }))?.props).toMatchObject({ hotkey: 'v' })
-  await pane.press({ key: 'todo:report' })
-  const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text ?? '')
-  expect(texts.filter(text => text.startsWith('/'))).toEqual([])
-  expect(texts).toContain(`${'OpenUI POC'.padEnd(89 - '1m ago · b: back'.length)}1m ago · b: back`)
-  expect(texts).toContain('scout · to-do: Build the table [ ]')
-  expect((await pane.find({ key: 'work:report-text' }))?.props).toMatchObject({ text: '# OpenUI POC\n\nOutcome: table built, PR open\n' })
-  await pane.press({ key: 'view:back' })
-  expect(await pane.find({ key: 'todo:report' })).toBeDefined()
-  await pane.unmount()
-})
-
-// A key drawn in the pane: a Button with that hotkey, or a Text that names it as "<key>:" or "<key> ".
-async function drawsKey(pane: Awaited<ReturnType<typeof linked>>, key: string): Promise<boolean> {
-  const buttons = (await pane.findAll({ type: 'Button' })).filter(button => button.props.hotkey === key)
-  const named = new RegExp(`(^|\\s)${key}(:|\\s)`)
-  const texts = (await pane.findAll({ type: 'Text' })).filter(found => named.test(found.text ?? ''))
-  return buttons.length + texts.length > 0
-}
-
-test('a row without a PR draws no u anywhere: Todos, the Item view, the reader, the Work view; no view draws a dim hint naming keys', async ($, on) => {
-  const report = '/fm/data/run-a/report.md'
-  const worker = { ...LINKED_WORKER, pr: null }
-  const { pane } = await linkedWith($, on, [worker, FLEET.rows[0] as Record<string, unknown>], { [report]: '# OpenUI POC\n' })
-  expect(await drawsKey(pane, 'u')).toBe(false)
-  expect(await pane.find({ type: 'Text', text: /^j and k select/ })).toBeUndefined()
-  await openItem(pane)
-  expect(await drawsKey(pane, 'u')).toBe(false)
-  expect(await pane.find({ type: 'Text', text: /^Read-only/ })).toBeUndefined()
-  await pane.press({ key: 'item:report' })
-  expect(await drawsKey(pane, 'u')).toBe(false)
-  expect(await pane.find({ type: 'Text', text: /^y: copy the report path/ })).toBeUndefined()
-  await pane.press({ key: 'view:back' })
-  await pane.press({ key: 'view:back' })
-  await pane.press({ key: 'view:work' })
-  await ring($, 'work:ask')
-  expect(await drawsKey(pane, 'u')).toBe(false)
-  expect(await pane.find({ type: 'Text', text: /^Up and Down select/ })).toBeUndefined()
-  expect(await drawsKey(pane, 'r')).toBe(false)
-  expect(await drawsKey(pane, 'y')).toBe(false)
-  await pane.unmount()
-})
-
-test('the Item view keys act on the to-do: v reads the report, e opens it in the editor, u the PR, g the worker window, f and p step the status', async ($, on) => {
-  const report = '/fm/data/run-a/report.md'
-  const { pane } = await linkedWith($, on, [LINKED_WORKER], { [report]: '# OpenUI POC\n' })
-  await openItem(pane)
-  for (const [key, hotkey] of [['item:report', 'v'], ['item:edit', 'e'], ['item:pr', 'u'], ['item:go', 'g'], ['item:next', 'f'], ['item:prev', 'p']]) {
-    expect((await pane.find({ key }))?.props).toMatchObject({ hotkey })
-  }
-  expect(await drawsKey(pane, 'a')).toBe(false)
-  await pane.press({ key: 'item:next' })
-  expect(await pane.find({ type: 'Text', text: '[~] in-progress' })).toBeDefined()
-  await pane.unmount()
-})
-
-
-
-// Claude Code's terminal keeps an Input's text by its key, across redraws and after the field is gone (2.1.319), so a
-// field one row shares with another opens holding what was typed into the other.
-const OTHER_ASK = fleetRow('ask-b', { title: 'Second ask', word: 'decision', at: SECONDS - 300, flag: '?', waiting: 'firstmate: pick a name', answer: 'ask-b name' })
-
-test('each Work view row has its own answer field: the next row opens a field under another key', async ($, on) => {
-  const { clock } = await work($, on)
-  bridge.fleet = { rows: [...FLEET.rows, OTHER_ASK] }
-  await clock.advance(5_000)
-  await flush()
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:work' })
-  await ring($, 'work:ask')
-  await pane.press({ key: 'work:answer' })
-  const first = (await pane.find({ type: 'Input' }))?.key
-  expect(first).toBeDefined()
-  await pane.input({ key: String(first), text: 'ship the new body' })
-  await ring($, 'work:ask-b')
-  await pane.press({ key: 'work:answer' })
-  const second = (await pane.find({ type: 'Input' }))?.key
-  expect(second).toBeDefined()
-  expect(second).not.toBe(first)
-  await pane.unmount()
-})
-
-// Claude Code's pane keyboard ring is a position among the pane's Buttons, Inputs and Selects, kept through a redraw
-// (2.1.319): a focusable added or dropped before the field moves the ring off it, onto a Button whose hotkey or Enter
-// then acts in place of the field.
-async function focusables(pane: Awaited<ReturnType<typeof linked>>): Promise<string[]> {
-  return (await pane.findAll({})).filter(one => one.type === 'Button' || one.type === 'Input' || one.type === 'Select').map(one => String(one.key))
-}
-
-test('an open answer field keeps its place among the focusables while firstmate changes the panel: the unread badge comes, a worker row comes', async ($, on) => {
-  const { clock } = await work($, on, undefined, { [BOUND]: withLogs([recordedAgo(4, R1, 'Ship the bridge')]) })
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:work' })
-  await ring($, 'work:ask')
-  await pane.press({ key: 'work:answer' })
-  const field = String((await pane.find({ type: 'Input' }))?.key)
-  const at = (await focusables(pane)).indexOf(field)
-  expect(at).toBeGreaterThan(-1)
-  expect(await pane.find({ key: 'unread' })).toBeUndefined()
-  bridge.fleet = { rows: [OTHER_ASK, ...FLEET.rows] }
-  await clock.advance(5 * 60_000)
-  await flush()
-  expect(await pane.find({ key: 'unread' })).toBeDefined()
-  expect(await pane.find({ key: 'work:ask-b' })).toBeDefined()
-  expect((await focusables(pane)).indexOf(field)).toBe(at)
-  await pane.unmount()
-})
-
-
-test('the refresh tick reads bridge fleet with the notes file', async ($, on) => {
-  await work($, on)
-  expect(bridge.argv.filter(call => call[1] === 'fleet')).toEqual([[BRIDGE, 'fleet', BOUND]])
-})
-
-test("a ? row raises no notification and no status line: it is firstmate's move", async ($, on) => {
-  const { clock, ui } = await work($, on)
-  bridge.fleet = { rows: [FLEET.rows[0] as Record<string, unknown>] }
-  ui.notices.length = 0
-  await clock.advance(5_000)
-  await flush()
-  expect(ui.notices).toEqual([])
-  expect(ui.status.at(-1)).toBeUndefined()
-})
-
-test('Work is no tab, w under the list reaches the work without a to-do', async ($, on) => {
-  await work($, on)
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'view:todos' }))?.props).toMatchObject({ hotkey: 't', label: 'Todos' })
-  expect(await pane.find({ type: 'Text', text: 'Not on a to-do: 1 worker' })).toBeDefined()
-  expect((await pane.find({ key: 'view:work' }))?.props).toMatchObject({ hotkey: 'w', label: 'show' })
-  expect(await pane.find({ key: 'show:todo' })).toBeDefined()
-  await pane.press({ key: 'view:work' })
-  expect(await pane.find({ key: 'view:work' })).toBeUndefined()
-  await pane.unmount()
-})
-
-test('with every live worker on a to-do, the Todos view draws no footer and no w', async ($, on) => {
-  const pane = await linked($, on, [LINKED_WORKER])
-  expect(await pane.find({ type: 'Text', text: /^Not on a to-do/ })).toBeUndefined()
-  expect(await pane.find({ key: 'view:work' })).toBeUndefined()
-  await pane.unmount()
-})
-
-test('without a bridge the panel has no Work tab and runs no fleet read', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] One'), [PYTHON]: '' }
-  const { clock } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
-  await clock.advance(5_000)
-  await flush()
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect(await pane.find({ key: 'view:work' })).toBeUndefined()
-  expect(bridge.calls).toEqual([])
-  await pane.unmount()
-})
-
-test('the Work view lists only the work no open to-do links, its live workers; gone workers are counted, 6 lists them', async ($, on) => {
-  const { clock } = await work($, on)
-  bridge.fleet = FLEET
-  await clock.advance(5_000)
-  await flush()
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:work' })
-  const rows = async () => (await pane.findAll({ type: 'Button' })).filter(button => FLEET.rows.some(row => `work:${row.task}` === button.key))
-  expect((await rows()).map(button => button.key)).toEqual(['work:ask'])
-  const labels = (await rows()).map(button => String(button.props.label))
-  expect(labels[0]).toMatch(/^\? Sentry injected filter +decision +2m  firstmate: new PR body$/)
-  expect(await pane.find({ type: 'Text', text: /^Work without a to-do +read \d\d:\d\d UTC · b: back$/ })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: '1 worker gone without finishing' })).toBeDefined()
-  expect(await pane.find({ key: 'work-show:you' })).toBeUndefined()
-  expect(await pane.find({ type: 'Text', text: /State +Age +Waiting on/ })).toBeUndefined()
-  expect((await pane.find({ key: 'work:gone' }))?.props).toMatchObject({ hotkey: '6' })
-  await pane.press({ key: 'work:gone' })
-  expect((await rows()).map(button => button.key)).toEqual(['work:ask', 'work:old'])
-  await pane.unmount()
-})
-
-test('with every live worker on a to-do, the Work view says so', async ($, on) => {
-  const { clock } = await work($, on)
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:work' })
-  bridge.fleet = { rows: [LINKED_WORKER] }
-  await clock.advance(5_000)
-  await flush()
-  expect(await pane.find({ type: 'Text', text: 'Every live worker is on a to-do.' })).toBeDefined()
-  await pane.unmount()
-})
-
-test('a on a ? row fills the prompt with "<task> <key>: <text>" for the captain to send; nothing is closed from the plugin', async ($, on) => {
-  const { ui } = await work($, on)
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:work' })
-  await ring($, 'work:ask')
-  expect((await pane.find({ key: 'work:answer' }))?.props).toMatchObject({ hotkey: 'a' })
-  await pane.press({ key: 'work:answer' })
-  // A key not drawn before, which the plugin's $.ui.focus waits for; the fake engine has no ring to check that on.
-  expect((await pane.find({ key: 'work:reply:ask' }))?.type).toBe('Input')
-  await pane.input({ key: 'work:reply:ask', text: 'ship the new body' })
-  expect(ui.fills).toEqual([{ text: 'ask pr-body: ship the new body', mode: 'insert' }])
-  expect(bridge.calls.filter(verb => !['fleet', 'status', 'pending', 'notify'].includes(verb))).toEqual([])
-  await pane.unmount()
-})
-
-test('a is not offered on a row that waits on nobody but its worker', async ($, on) => {
-  const { clock } = await work($, on)
-  bridge.fleet = { rows: [fleetRow('run-b', { at: SECONDS - 60, waiting: 'worker: implementing' })] }
-  await clock.advance(5_000)
-  await flush()
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:work' })
-  await ring($, 'work:run-b')
-  expect(await pane.find({ key: 'work:answer' })).toBeUndefined()
-  await pane.unmount()
-})
-
-test('Enter on a row opens its details; y copies the PR link, g goes to its window; no r re-reads the crew state', async ($, on) => {
-  const { git, ui } = await work($, on)
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:work' })
-  await pane.press({ key: 'work:ask' })
-  expect(await pane.find({ type: 'Text', text: /^Sentry injected filter {2}· {2}ask {2}· {2}ship/ })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: 'last    decision 2m ago: firstmate: new PR body' })).toBeDefined()
-  await pane.press({ key: 'work:copy' })
-  expect(ui.copied).toEqual(['https://x/pull/27970'])
-  expect(await pane.find({ key: 'work:crew' })).toBeUndefined()
-  await pane.press({ key: 'work:go' })
-  expect(git.calls).toContainEqual(['tmux', 'switch-client', '-t', 's:fm-ask'])
-  await pane.unmount()
-})
-
-const REPORT = '/fm/data/cleanroom-poc/report.md'
-const REPORT_TEXT = '# Cleanroom POC\n\nStatus: BLOCKED at step 1.\n\n## What is needed from the captain\n\n1. Start the app.\n'
-const REPORTED = fleetRow('cleanroom-poc', {
-  kind: 'scout', word: 'blocked', at: SECONDS - 600, flag: '?', waiting: 'firstmate: worker gone; last: app down', live: false, pr: 'https://x/pull/9', report: REPORT,
-  summary: { title: 'Cleanroom POC', outcome: 'BLOCKED at step 1.', ask: 'Start the app.', at: SECONDS - 86400 }, answer: 'cleanroom-poc',
-})
-
-test('a row in the Work view with a report carries its title, outcome and ask beneath it', async ($, on) => {
-  const { clock } = await work($, on)
-  bridge.fleet = { rows: [...FLEET.rows, { ...REPORTED, live: true }] }
-  await clock.advance(5_000)
-  await flush()
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:work' })
-  const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text)
-  const at = texts.indexOf('    report 1d  Cleanroom POC: BLOCKED at step 1.')
-  expect(texts.slice(at, at + 2)).toEqual(['    report 1d  Cleanroom POC: BLOCKED at step 1.', '    needs  Start the app.'])
-  const label = String((await pane.find({ key: 'work:cleanroom-poc' }))?.props.label)
-  expect(label).toMatch(/blocked +10m  gone: app down$/)
-  await pane.unmount()
-})
-
-test('v reads the report in the pane, even on a row with a PR; y there copies its path, u opens the PR, e opens the report in the editor, b goes back', async ($, on) => {
-  shell.vars = { EDITOR: 'hx', TMUX: '/tmp/tmux-1/default,1,0' }
-  const { clock, git, ui } = await work($, on, undefined, { [REPORT]: REPORT_TEXT })
-  bridge.fleet = { rows: [{ ...REPORTED, live: true }] }
-  await clock.advance(5_000)
-  await flush()
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:work' })
-  await ring($, 'work:cleanroom-poc')
-  expect((await pane.find({ key: 'work:view' }))?.props).toMatchObject({ hotkey: 'v', label: 'read report' })
-  expect(await pane.find({ key: 'work:pr' })).toBeUndefined()
-  await pane.press({ key: 'work:view' })
-  expect(await pane.find({ type: 'Text', text: `${'Cleanroom POC'.padEnd(89 - '1d ago · b: back'.length)}1d ago · b: back` })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: 'scout' })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: /Needs you/ })).toBeUndefined()
-  expect((await pane.find({ key: 'work:report-text' }))?.props).toMatchObject({ text: REPORT_TEXT })
-  await pane.press({ key: 'work:copy' })
-  expect(ui.copied).toEqual([REPORT])
-  await pane.press({ key: 'work:pr' })
-  expect(git.calls).toContainEqual(['open', 'https://x/pull/9'])
-  await pane.press({ key: 'work:edit' })
-  await flush()
-  expect(shell.spawned).toEqual([['tmux', 'display-popup', '-E', '-w', '90%', '-h', '90%', `hx '${REPORT}'`]])
-  await pane.press({ key: 'view:back' })
-  expect(await pane.find({ key: 'work:cleanroom-poc' })).toBeDefined()
-  await pane.unmount()
-})
-
-test('a report the pane cannot read says so and keeps e and y', async ($, on) => {
-  const { clock } = await work($, on)
-  bridge.fleet = { rows: [{ ...REPORTED, live: true, summary: null }] }
-  await clock.advance(5_000)
-  await flush()
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:work' })
-  await ring($, 'work:cleanroom-poc')
-  await pane.press({ key: 'work:view' })
-  expect(await pane.find({ type: 'Text', text: /^Cannot read .*cleanroom-poc\/report\.md/ })).toBeDefined()
-  expect(await pane.find({ key: 'work:edit' })).toBeDefined()
-  expect(await pane.find({ key: 'work:copy' })).toBeDefined()
-  await pane.unmount()
-})
-
-test('j and k in the Item view open the next and previous shown to-do', async ($, on) => {
-  const { pane } = await linkedWith($, on, [LINKED_WORKER], {
-    [BOUND]: setTodoFile('- [ ] **Build the table**: build the fleet table <!-- id:ab12cd3 -->\n- [x] **Old one**: done already <!-- id:cd34ef5 -->\n- [~] **Ship it**: ship the table <!-- id:ef56ab7 -->'),
-  })
-  await pane.press({ key: 'show:done' })
-  await openItem(pane)
-  expect(await pane.find({ type: 'Text', text: 'Build the table' })).toBeDefined()
-  expect((await pane.find({ key: 'item:down' }))?.props).toMatchObject({ hotkey: 'j' })
-  await pane.press({ key: 'item:down' })
-  expect(await pane.find({ type: 'Text', text: 'Ship it' })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: 'Build the table' })).toBeUndefined()
-  expect((await pane.find({ key: 'item:up' }))?.props).toMatchObject({ hotkey: 'k' })
-  await pane.press({ key: 'item:up' })
-  expect(await pane.find({ type: 'Text', text: 'Build the table' })).toBeDefined()
-  await pane.unmount()
-})
-
 test('a command missing what it needs says so and writes nothing: reply with no selection or no text, important with neither, note with no text', async ($, on) => {
   let selection: string | undefined
   const fs: Fs = {}
@@ -4521,7 +3001,7 @@ test('a command missing what it needs says so and writes nothing: reply with no 
   expect(commits(git)).toEqual([])
   expect((await run($, 'replies')).text).toBeUndefined()
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'view:queue' }))?.props).toMatchObject({ label: 'Notes (0)' })
+  expect(await pane.find({ type: 'Text', text: 'Queued replies (0)' })).toBeDefined()
   await pane.unmount()
 })
 
@@ -4542,35 +3022,6 @@ test('history with no other notes says so; a pick that matches none says so and 
   expect(fs[BOUND]).toBe(before)
 })
 
-test('y in the Work details says why when the copy does not take, and copies nothing', async ($, on) => {
-  const { ui } = await work($, on)
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:work' })
-  await pane.press({ key: 'work:ask' })
-  ui.copyRefused = 'no-clipboard'
-  await pane.press({ key: 'work:copy' })
-  expect(ui.copied).toEqual([])
-  expect(ui.toasts).toContain('notes-keeping: the copy did not take (no-clipboard)')
-  ui.copyRefused = undefined
-  await pane.press({ key: 'work:copy' })
-  expect(ui.toasts).toContain('Copied https://x/pull/27970')
-  await pane.unmount()
-})
-
-test('an answer on a ? row the prompt box refuses is told by a toast; nothing goes to the bridge', async ($, on) => {
-  const { ui } = await work($, on)
-  await run($, 'show')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:work' })
-  await ring($, 'work:ask')
-  await pane.press({ key: 'work:answer' })
-  ui.isFillable = false
-  await pane.input({ key: 'work:reply:ask', text: 'ship the new body' })
-  expect(ui.toasts).toContain('The prompt box cannot take the answer now.')
-  await pane.unmount()
-})
-
 test('send with a prompt box that refuses the fill keeps every reply queued and says so', async ($, on) => {
   const fs: Fs = { [BOUND]: NOTES }
   const { ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => 'Question one')
@@ -4578,12 +3029,11 @@ test('send with a prompt box that refuses the fill keeps every reply queued and 
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await run($, 'reply one')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:queue' })
   ui.isFillable = false
   await pane.press({ key: 'send' })
   expect(ui.toasts).toContain('The prompt box cannot take the replies now; they stay queued.')
   expect((await pane.find({ key: 'reply:0' }))?.props).toMatchObject({ value: 'one' })
-  expect((await pane.find({ key: 'view:queue' }))?.props).toMatchObject({ label: 'Notes (1)' })
+  expect(await pane.find({ type: 'Text', text: 'Queued replies (1)' })).toBeDefined()
   expect(sections(fs[BOUND] ?? '').chat).not.toContain('Question one')
   await pane.unmount()
 })
@@ -4758,7 +3208,7 @@ test('an agent may not act as the human in a notes-keeping command, nor open the
   ]) expect([command, await denied(command)]).toEqual([command, false])
 })
 
-test('the Notes view lists the waiting notes and the kept texts of the store; remove takes one out, u puts it back', async ($, on) => {
+test('the panel lists the waiting notes and the kept texts of the store; remove takes one out, u puts it back', async ($, on) => {
   const { held, ui, clock } = engine(on, { ...LISTS, [BOUND]: NOTES }, { [`session:${SESSION}`]: BOUND })
   engineDraws(on)
   held.open = 12
@@ -4791,13 +3241,8 @@ test('the Notes view lists the waiting notes and the kept texts of the store; re
   await clock.advance(5_000)
   expect((await pane.find({ key: 'reply:1' }))?.props).toMatchObject({ value: 'why?' })
 
-  // Or as soon as the view opens, by its key or by the command.
-  await pane.press({ key: 'view:todos' })
-  held.kept.push({ id: 2, text: 'kept from tmux', isGone: false })
-  await pane.press({ key: 'view:queue' })
-  expect(await pane.find({ type: 'Text', text: 'kept from tmux' })).toBeDefined()
-  await pane.press({ key: 'view:todos' })
-  held.kept.push({ id: 3, text: 'also from tmux', isGone: false })
+  // Or as soon as the command opens the panel.
+  held.kept.push({ id: 2, text: 'also from tmux', isGone: false })
   await run($, 'replies')
   expect(await pane.find({ type: 'Text', text: 'also from tmux' })).toBeDefined()
   await pane.unmount()
@@ -4837,7 +3282,6 @@ test('replies the prompt box refuses still go out with the next message when the
   previous.error = 'notes-keeping: database is locked'
   previous.refused = 'restore'
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await pane.press({ key: 'view:queue' })
   await pane.press({ key: 'send' })
   await pane.unmount()
   await submit($, 'go')

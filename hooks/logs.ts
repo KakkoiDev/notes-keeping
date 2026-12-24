@@ -138,6 +138,12 @@ export function unpicked(logs: string): Unpicked[] {
   })
 }
 
+// The largest whole unit of the time since `at`: 45s, 12m, 3h, 2d.
+export function ageOf(at: number, now: number): string {
+  const s = Math.max(0, Math.floor((now - at) / 1000))
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`
+}
+
 export function overdue(list: readonly Unpicked[], now: number): Unpicked[] {
   return list.filter(one => now - one.at >= PICKUP_MS)
 }
