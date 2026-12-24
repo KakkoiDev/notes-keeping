@@ -15,13 +15,50 @@ import stat
 import subprocess
 import sys
 import termios
+import textwrap
 import time
 import tty
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Iterator, NoReturn
+from typing import Any, Callable, Iterator, NamedTuple, NoReturn
 
+UP, DOWN, RIGHT, LEFT = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"
+HOME, END = ("\x1b[H", "\x1bOH", "\x1b[1~"), ("\x1b[F", "\x1bOF", "\x1b[4~")
+PASTE, PASTE_END = "\x1b[200~", "\x1b[201~"
+
+
+class Bound(NamedTuple):
+    """What a popup does on the keys, their names, and what the help says about it."""
+
+    does: str
+    keys: tuple[str, ...]
+    names: str
+    about: str
+
+
+# The popups act on these keys only, and the help lists them.
+HELP = Bound("help", ("?", "h"), "?, h", "this help")
+LIST_KEYS = (
+    Bound("up", ("k", UP, "\x1bOA"), "Up, k", "the entry above"),
+    Bound("down", ("j", DOWN, "\x1bOB"), "Down, j", "the entry below"),
+    Bound("edit", ("e",), "e", "edit the selected note"),
+    Bound("remove", ("x",), "x", "remove the selected note or kept text"),
+    Bound("undo", ("u",), "u", "put back what was removed last"),
+    HELP,
+    Bound("close", ("\x1b", "q", "\x03"), "Esc, q, Ctrl+C", "close"),
+)
+PICK_KEYS = (
+    Bound("note", ("n",), "n", "write a note on the text"),
+    Bound("keep", ("i",), "i", "keep the text for this conversation"),
+    HELP,
+    Bound("close", ("\x1b", "\x03"), "Esc, Ctrl+C", "cancel"),
+)
+SEND_TITLE = "Send notes to the agent"
+SEND = (
+    "Your next message in the chat takes every waiting note along.",
+    "In Claude Code's Notes panel, s moves them to the prompt box.",
+)
 MAX_BODY = 256 * 1024
 STAMP_SECONDS = 30
 GOES_OUT = "goes out with your next message"
@@ -381,6 +418,25 @@ def raw_screen() -> Iterator[None]:
         termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old)
 
 
+def pressed(bound: tuple[Bound, ...]) -> str | None:
+    """Waits for a key and answers what it does; None when nothing is bound to it."""
+    key = read_key()
+    return next((one.does for one in bound if key in one.keys), None)
+
+
+def show_help(bound: tuple[Bound, ...]) -> None:
+    """How notes reach the agent and the keys of a popup, in pages where they do not fit. The last page leaves on any key."""
+    size = shutil.get_terminal_size()
+    wide = max(len(one.names) for one in bound)
+    lines = [bold(SEND_TITLE), *(f"  {row}" for text in SEND for row in textwrap.wrap(text, max(10, size.columns - 3))), "",
+             bold("Keys"), *(f"  {bold(one.names)}{' ' * (wide - len(one.names))}   {one.about}" for one in bound)]
+    height = max(1, size.lines - 2)
+    for start in range(0, len(lines), height):
+        page = lines[start:start + height]
+        draw([*page, *[""] * (height - len(page)), "", key_line(("any key", "More" if start + height < len(lines) else "Back"))])
+        read_key()
+
+
 def read_held(session: str) -> dict[str, Any]:
     shown = run_store(session, "notes", "show", "--json")
     if shown.returncode != 0:
@@ -414,26 +470,28 @@ def list_popup(session: str) -> None:
             cursor = max(0, min(cursor, len(entries) - 1))
             draw_list(session, held, entries, cursor, message, bool(removed), problem)
             message = problem = ""
-            key = read_key()
-            if key in ("\x1b", "q", "\x03"):
+            does = pressed(LIST_KEYS)
+            if does == "close":
                 return
-            if key in ("j", DOWN, "\x1bOB"):
+            if does == "help":
+                show_help(LIST_KEYS)
+            elif does == "down":
                 cursor += 1
-            elif key in ("k", UP, "\x1bOA"):
+            elif does == "up":
                 cursor -= 1
-            elif key == "e" and entries and entries[cursor][0] == "note":
+            elif does == "edit" and entries and entries[cursor][0] == "note":
                 note = entries[cursor][1]
                 message = edit_note(note_target(session, held), note["quote"], note["text"],
                                     lambda text: store_command(session, "note", "edit", str(note["id"]), f"--text={text}")) or ""
                 entries = None
-            elif key == "x" and entries:
+            elif does == "remove" and entries:
                 kind, entry = entries[cursor]
                 done, said = store_command(session, kind, "remove", str(entry["id"]))
                 if done:
                     removed.append((kind, str(entry["id"])))
                 message, problem = ("Removed.", "") if done else ("", said)
                 entries = None
-            elif key == "u" and removed:
+            elif does == "undo" and removed:
                 done, said = store_command(session, removed[-1][0], "restore", removed[-1][1])
                 if done:
                     restored = removed.pop()
@@ -497,9 +555,14 @@ def draw_list(session: str, held: dict[str, Any], entries: list[tuple[str, dict[
         *([("e", "Edit")] if entries and entries[cursor][0] == "note" else []),
         *([("x", "Remove")] if entries else []),
         *([("Up/Down", "Move")] if entries and not can_undo else []),
+        ("?", "Help"),
         ("Esc", "Close"),
     ]
-    draw([*lines, *[""] * (height - len(lines)), "", below, (f"{message}  " if message else "") + key_line(*keys)])
+    said = f"{message}  " if message else ""
+    # The help lists the keys that a narrow popup has no room for.
+    while len(keys) > 2 and len(said) + sum(len(f"{key} {does}   ") for key, does in keys) - 3 >= size.columns:
+        del keys[-3]
+    draw([*lines, *[""] * (height - len(lines)), "", below, said + key_line(*keys)])
 
 
 def pick_popup(server: str, pane: str, session: str, path: str) -> None:
@@ -509,16 +572,19 @@ def pick_popup(server: str, pane: str, session: str, path: str) -> None:
     with raw_screen():
         while True:
             draw([f"For {conversation(session)}", "", *quote_lines(text), "", sanitized(problem),
-                  key_line(("n", "Note"), ("i", "Keep"), ("Esc", "Cancel"))])
-            key = read_key()
-            if key in ("\x1b", "\x03"):
+                  key_line(("n", "Note"), ("i", "Keep"), ("?", "Help"), ("Esc", "Cancel"))])
+            does = pressed(PICK_KEYS)
+            if does == "close":
                 return
-            if key == "n":
+            if does == "help":
+                show_help(PICK_KEYS)
+                continue
+            if does == "note":
                 message = edit_note(note_target(session, read_held(session)), text, "",
                                     lambda note: store_command(session, "note", "add", f"--quote={text}", f"--text={note}"))
                 if message is None:
                     continue
-            elif key == "i":
+            elif does == "keep":
                 saved, message = store_command(session, "keep", f"--text={text}")
                 if not saved:
                     problem = message
@@ -606,11 +672,6 @@ def quote_lines(quote: str) -> list[str]:
     limit = max(1, min(8, size.lines // 3))
     lines = [dim("".join(text[start:end]).replace("\t", TAB)) for start, end in rows[:limit]]
     return lines if len(rows) <= limit else [*lines, "(Preview only. The full selection will be used.)"]
-
-
-UP, DOWN, RIGHT, LEFT = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"
-HOME, END = ("\x1b[H", "\x1bOH", "\x1b[1~"), ("\x1b[F", "\x1bOF", "\x1b[4~")
-PASTE, PASTE_END = "\x1b[200~", "\x1b[201~"
 
 
 def moved(text: list[str], cursor: int, key: str, width: int) -> int:

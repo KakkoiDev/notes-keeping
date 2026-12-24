@@ -46,6 +46,7 @@ declare module 'claude-code' {
       kept: Kept[]
       removed: { noun: 'note' | 'keep'; id: number } | null
       view: View
+      isHelp: boolean
       isNotesOpen: boolean
       offer: Offer | null
       loaded: Loaded | null

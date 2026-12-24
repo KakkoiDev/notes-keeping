@@ -133,6 +133,27 @@ const USAGE = [
   'Session-note writes start a notes file when the session has none.',
 ].join('\n')
 
+// The keys of the panel's buttons and of the selection pane's; about is what the help says of one. Claude Code
+// 2.1.322 and 2.1.327 draw no panel when a key is a punctuation mark.
+const PANEL_KEYS = {
+  send: { hotkey: 's', label: 'Move to prompt', about: 'puts every waiting note in the prompt box, then Enter there sends them' },
+  undo: { hotkey: 'u', label: 'Undo', about: 'puts back what was removed last' },
+  back: { hotkey: 'b', label: 'Back', about: 'from a note or this help' },
+  help: { hotkey: 'h', label: 'Help', about: 'this list' },
+}
+const SELECT_KEYS = {
+  note: { hotkey: 'n', label: 'Note', about: 'write a note on the text' },
+  keep: { hotkey: 'i', label: 'Keep', about: 'bring the text back after a resume, a compaction and a load' },
+}
+// Keys that Claude Code handles.
+const ENGINE_KEYS = [
+  { hotkey: 'Tab', label: 'Next', about: 'to the next note or button' },
+  { hotkey: 'Enter', label: 'Save', about: 'the note you edit' },
+  { hotkey: 'Esc', label: 'Close', about: 'the panel' },
+  { hotkey: CHORD, label: 'Notes', about: 'shows and hides the panel' },
+]
+const faceOf = ({ hotkey, label }: { hotkey: string; label: string }) => ({ plain: true, hotkey, label }) as const
+
 const notes = atom({ plugin: 'notes-keeping', key: 'notes' } as const, null as Notes | null)
 const select = atom({ plugin: 'notes-keeping', key: 'select' } as const, null as Select | null)
 const handled = atom({ plugin: 'notes-keeping', key: 'handled' } as const, '')
@@ -145,6 +166,8 @@ const kept = atom({ plugin: 'notes-keeping', key: 'kept' } as const, [] as Kept[
 // What u in the panel puts back: the note or kept text removed last.
 const removed = atom({ plugin: 'notes-keeping', key: 'removed' } as const, null as { noun: 'note' | 'keep'; id: number } | null)
 const view = atom({ plugin: 'notes-keeping', key: 'view' } as const, 'notes' as View)
+// The help covers the view it was asked for in, until it is left.
+const isHelp = atom({ plugin: 'notes-keeping', key: 'isHelp' } as const, false)
 const isNotesOpen = atom({ plugin: 'notes-keeping', key: 'isNotesOpen' } as const, false)
 // The note the Note view shows, by its id.
 const noteOpen = atom({ plugin: 'notes-keeping', key: 'noteOpen' } as const, null as string | null)
@@ -1205,6 +1228,7 @@ async function showNotes($: EngineInterface, at: View = 'notes'): Promise<void> 
   await refresh($)
   if (at === 'notes') await showHeld($)
   await update($, view, () => at)
+  await update($, isHelp, () => false)
   await $.ui.open({ id: PANE, title: TITLE, focus: true, closeOnEscape: true })
   await update($, isNotesOpen, () => true)
 }
@@ -1772,8 +1796,8 @@ export const register: Register = on => {
           {`"${preview}"`}
         </Text>
         <Box flexDirection="row" gap={2}>
-          <Button key="reply-open" plain hotkey="n" action={ACTION} label="Note" onPress={() => openReply($, current)} />
-          <Button key="keep" plain hotkey="i" label="Keep" onPress={() => keepSelected($, current.selection)} />
+          <Button key="reply-open" {...faceOf(SELECT_KEYS.note)} action={ACTION} onPress={() => openReply($, current)} />
+          <Button key="keep" {...faceOf(SELECT_KEYS.keep)} onPress={() => keepSelected($, current.selection)} />
           <Text dimColor>Esc Cancel</Text>
         </Box>
       </Box>
@@ -1787,8 +1811,41 @@ export const register: Register = on => {
     const Input = 'Input' in table ? table.Input : undefined
     const s = (await read($, notes))?.sections
     const list = await read($, queue)
-    const send = <Button key="send" plain hotkey="s" label="Move to prompt" onPress={() => sendQueue($)} />
+    const send = <Button key="send" {...faceOf(PANEL_KEYS.send)} onPress={() => sendQueue($)} />
+    const help = <Button key="help" {...faceOf(PANEL_KEYS.help)} onPress={() => update($, isHelp, () => true)} />
     const hint = (text: string) => <Text dimColor>{text}</Text>
+    if (await read($, isHelp)) {
+      const rows = (keys: { hotkey: string; label: string; about: string }[]) => (
+        <Box flexDirection="column" marginBottom={1}>
+          {keys.map(({ hotkey, label, about }) => (
+            <Box key={`help:${hotkey}`} flexDirection="row">
+              <Box width={8} flexShrink={0}>
+                <Text bold>{hotkey}</Text>
+              </Box>
+              <Box flexShrink={1}>
+                <Text wrap="wrap">{`${label}: ${about}`}</Text>
+              </Box>
+            </Box>
+          ))}
+        </Box>
+      )
+      const { send: toPrompt, ...others } = PANEL_KEYS
+      return (
+        <Box flexDirection="column">
+          <Text bold>Send notes to Claude</Text>
+          <Text wrap="wrap">Your next message takes every waiting note along.</Text>
+          {rows([toPrompt])}
+          <Text bold>Keys in this panel</Text>
+          {rows([...Object.values(others), ...ENGINE_KEYS])}
+          <Text bold>Keys on text selected in the chat</Text>
+          {rows(Object.values(SELECT_KEYS))}
+          <Box flexDirection="row" columnGap={3}>
+            <Button key="help:back" {...faceOf(PANEL_KEYS.back)} onPress={() => update($, isHelp, () => false)} />
+            {hint('Esc Close')}
+          </Box>
+        </Box>
+      )
+    }
     if ((await read($, view)) === 'note') {
       const openId = await read($, noteOpen)
       const one = (await allNotes($)).find(note => note.id === openId)
@@ -1813,7 +1870,8 @@ export const register: Register = on => {
           <Box flexDirection="row" columnGap={3} marginTop={1}>
             {isWaiting && Input !== undefined ? hint('Enter Save') : null}
             {isWaiting ? send : null}
-            <Button key="view:back" plain hotkey="b" label="Back" onPress={back} />
+            <Button key="view:back" {...faceOf(PANEL_KEYS.back)} onPress={back} />
+            {help}
             {hint('Esc Close')}
           </Box>
         </Box>
@@ -1892,7 +1950,8 @@ export const register: Register = on => {
           {list.length + keptTexts.length === 0 ? null : hint('Tab Next')}
           {list.length === 0 || Input === undefined ? null : hint('Enter Save')}
           {list.length === 0 ? null : send}
-          {undo === null ? null : <Button key="undo" plain hotkey="u" label="Undo" onPress={() => changeHeld($, undo.noun, undo.id, 'restore')} />}
+          {undo === null ? null : <Button key="undo" {...faceOf(PANEL_KEYS.undo)} onPress={() => changeHeld($, undo.noun, undo.id, 'restore')} />}
+          {help}
           {hint('Esc Close')}
         </Box>
       </Box>

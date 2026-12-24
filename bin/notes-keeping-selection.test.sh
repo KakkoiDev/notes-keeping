@@ -169,6 +169,12 @@ try:
     for part in (b'Notes waiting (1)', b'goes out with your next message', b'Kept (1)', b'Synthetic note', selected.encode()):
         assert part in shown, (part, shown)
     assert b'conversation' not in shown and b'Undo' not in shown, shown
+    # ? shows the help, and any key goes back to the list.
+    keys(b'?')
+    shown = expect(b'Back')
+    assert b'takes every waiting note along' in shown and b'edit the selected note' in shown, shown
+    keys(b'\x1b')
+    expect(b'Close')
     # e opens the note with its text; the list comes back with what was saved.
     keys(b'e')
     expect(b'Ctrl+J')
@@ -181,7 +187,7 @@ try:
     expect(b'Close')
     assert held('selected01-fixture')['notes'][0]['text'] == 'Synthetic note'
     keys(b'x')
-    shown = expect(b'Close')
+    shown = expect(b'Undo')
     assert b'Removed.' in shown and b'No note waits.' in shown and b'Notes waiting (0)' in shown and b'Undo' in shown, shown
     assert held('selected01-fixture')['notes'] == [] and len(held('selected01-fixture')['kept']) == 1
     keys(b'u')
