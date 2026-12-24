@@ -16,7 +16,6 @@ import {
   addSession,
   addTurn,
   queuedBlock,
-  queuedBlocks,
   addUpdate,
   carriedGoals,
   carryOver,
@@ -194,7 +193,6 @@ async function boundPath($: EngineInterface): Promise<string | undefined> {
 
 const revisions = new Map<string, string>()
 let saveSequence = 0
-let standaloneCliReady = false
 const pendingWorklist = new Set<string>()
 // A new conversation whose previous notes have not been looked up. Its first message ends the wait.
 let offerDue = false
@@ -244,8 +242,7 @@ async function writeNote($: EngineInterface, path: string, text: string, subject
     expectedRevision: revisions.get(path),
     commit: shouldCommit,
   })
-  const engine = standaloneCliReady ? ['notes-keeping', 'engine'] : [`${$.plugin.root}/bin/notes-keeping-engine`]
-  const done = await $.process.run([...engine, '--file', path], { stdin: input, timeoutMs: GIT_MS })
+  const done = await $.process.run([`${$.plugin.root}/bin/notes-keeping-engine`, '--file', path], { stdin: input, timeoutMs: GIT_MS })
   if (done.exitCode !== 0) throw new Error(`notes mutation failed: ${(done.stderr.trim() || done.stdout.trim()).split('\n').pop()}`)
   if (done.stdout.trim() === '') {
     await $.fs.write(path, text)
@@ -804,12 +801,11 @@ async function objectives($: EngineInterface, text: string, actor: ActorId): Pro
   const { path, said } = await bound($)
   const at = await $.clock.now()
   const { isSet, written } = await locked(async () => {
-    const engine = standaloneCliReady ? ['notes-keeping', 'engine'] : [`${$.plugin.root}/bin/notes-keeping-engine`]
     const input = JSON.stringify({
       version: 1, kind: 'objective', text, actor, transport: 'claude/native', at,
       eventId: `${Math.floor(at).toString(16).padStart(16, '0')}${(++saveSequence).toString(16).padStart(16, '0')}`,
     })
-    const done = await $.process.run([...engine, '--file', path], { stdin: input, timeoutMs: GIT_MS })
+    const done = await $.process.run([`${$.plugin.root}/bin/notes-keeping-engine`, '--file', path], { stdin: input, timeoutMs: GIT_MS })
     if (done.exitCode !== 0) throw new Error(`notes mutation failed: ${(done.stderr.trim() || done.stdout.trim()).split('\n').pop()}`)
     if (done.stdout.trim() !== '') {
       const result = JSON.parse(done.stdout) as { message: string; warnings?: string[] }
@@ -1211,7 +1207,7 @@ async function sendQueue($: EngineInterface): Promise<void> {
     }
     if (pending.length === 0) return
   }
-  const filled = await $.prompt.fill({ text: queuedBlocks(pending, false).join('\n\n'), mode: 'insert' })
+  const filled = await $.prompt.fill({ text: pending.map(pair => queuedBlock(pair, false)).join('\n\n'), mode: 'insert' })
   if (!filled.isFilled) {
     const back: Pair[] = []
     for (const { saved, ...pair } of pending) {
@@ -1394,11 +1390,6 @@ function isDrawn(surface: string): boolean {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     pendingWorklist.add(await $.session.id())
-    const runtime = await $.process.run(['notes-keeping', 'start', '--quiet'], { timeoutMs: 8_000 }).catch(() => undefined)
-    standaloneCliReady = runtime?.exitCode === 0
-    if (!standaloneCliReady && e.isInteractive) {
-      $.ui.toast(`notes-keeping runtime: ${runtime?.stderr.trim().split('\n').pop() || 'install notes-keeping on PATH to enable the shared runtime'}`)
-    }
     await $.command.register({
       name: NAME,
       description: 'Session notes and shared local tasks',
@@ -1586,7 +1577,7 @@ export const register: Register = on => {
     const pending = [...changes.notes.map(pairOf), ...(isOwn ? (await read($, queue)).filter(pair => pair.saved === undefined) : [])]
     let text = e.text
     if (pending.length > 0) {
-      text = [...queuedBlocks(pending, false), e.text].join('\n\n')
+      text = [...pending.map(pair => queuedBlock(pair, false)), e.text].join('\n\n')
       warn($, told('', await edit($, 'reply', md => addTurn(md, pending, e.text))))
       showQueue($, await update($, queue, list => list.filter(pair => (pair.saved === undefined ? !isOwn : !sent.has(pair.saved)))))
     }

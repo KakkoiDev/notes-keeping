@@ -19,10 +19,9 @@ export type Select = { mode: 'menu' | 'reply'; selection: string; row?: string; 
 // A reply's anchor: the note's id, the transcript row (requestId) the quoted text was selected in, and which occurrence of it in that row.
 export type Note = { id: string; row: string; at: number }
 
-// pasted: agent holds text the captain pasted (from source, when named) and user the notes taken on it; whole, when agent
-// is a part of it, holds the whole pasted text (the tmux workspace notes parts).
+// pasted: agent holds text the captain pasted (from source, when named) and user the notes taken on it.
 // saved: its id in the store of notes; without one it lives only as long as this process.
-export type Pair = { agent: string; user: string; saved?: number; note?: Note; pasted?: { source?: string; whole?: string } }
+export type Pair = { agent: string; user: string; saved?: number; note?: Note; pasted?: { source?: string } }
 
 export type ChatNote = Note & { agent: string; user: string }
 

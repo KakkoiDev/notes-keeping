@@ -88,17 +88,6 @@ function engine(path: string, input: Record<string, unknown>): EngineResult {
   return result
 }
 
-function startRuntime(): void {
-  const options = { encoding: 'utf8' as const, timeout: 8_000 }
-  let done = spawnSync('notes-keeping', ['start', '--quiet'], options)
-  if (done.error?.code === 'ENOENT') {
-    done = spawnSync(join(dirname(executable()), 'notes-keeping-tui'), ['start', '--quiet'], options)
-  }
-  if (done.status !== 0) {
-    console.error(`notes-keeping-codex: runtime startup failed: ${(done.stderr || String(done.error || done.status)).trim()}`)
-  }
-}
-
 function existingSession(id: string): string | undefined {
   if (!existsSync(notesDir())) return undefined
   for (const name of readdirSync(notesDir())) {
@@ -301,7 +290,6 @@ function hook(): void {
   const binding = ensureSession(id, cwd)
   registerPane(binding, event, input.source)
   if (event === 'UserPromptSubmit') return answerContext([...oldTodos(binding.path), changed('context', '--changes')])
-  startRuntime()
   const command = `'${join(dirname(executable()), 'notes-keeping')}'`
   const usage = ["Notes-keeping keeps this conversation's todo list.", ...listCommands(command, id)].join('\n')
   if (input.source === 'resume') return answerContext([changed('context', '--full') || usage])

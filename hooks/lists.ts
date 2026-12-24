@@ -230,8 +230,10 @@ export function editNote(db: Database, caller: Caller, id: number, text: string)
 }
 
 export function removeOwn(db: Database, caller: Caller, noun: 'note' | 'keep', id: number): { id: number } {
-  return changeOwn(db, caller, noun, 'remove', id, null, () =>
-    db.run(noun === 'note' ? 'UPDATE notes SET removed = ? WHERE id = ?' : 'UPDATE kept SET removed = ? WHERE position = ?', [Date.now(), id]))
+  return changeOwn(db, caller, noun, 'remove', id, null, () => {
+    if (noun === 'keep') db.run('UPDATE kept SET removed = ? WHERE position = ?', [Date.now(), id])
+    else if (db.run('UPDATE notes SET removed = ? WHERE id = ? AND sent IS NULL', [Date.now(), id]).changes === 0) throw new ListError(`note ${id} is already sent`)
+  })
 }
 
 // A removed or sent note waits again; a removed kept text is kept again.

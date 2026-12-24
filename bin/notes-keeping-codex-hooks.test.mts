@@ -27,8 +27,7 @@ function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'nk-codex-')))
   scratch.push(root)
   for (const name of ['notes', 'app', 'bin']) mkdirSync(join(root, name))
-  // The runtime of the old popup is not started here.
-  writeFileSync(join(root, 'bin/notes-keeping'), `#!/bin/sh\n[ "$1" = start ] || exec '${cli}' "$@"\n`, { mode: 0o755 })
+  writeFileSync(join(root, 'bin/notes-keeping'), `#!/bin/sh\nexec '${cli}' "$@"\n`, { mode: 0o755 })
   const vars: Vars = {
     ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, NOTES_KEEPING_DIR: join(root, 'notes'), NOTES_KEEPING_CODEX_STATE: join(root, 'state'), PLUGIN_ROOT: ROOT,
     GIT_AUTHOR_NAME: 'test', GIT_AUTHOR_EMAIL: 'test@example.invalid', GIT_COMMITTER_NAME: 'test', GIT_COMMITTER_EMAIL: 'test@example.invalid',

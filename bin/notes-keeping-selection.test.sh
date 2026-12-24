@@ -15,7 +15,7 @@ export PYTHONPATH="$ROOT/tests"
 export TEST_ROOT="$ROOT"
 export TEST_FIXTURE="$fixture"
 export TEST_TMUX="nk-select-$$"
-trap '"$ROOT/bin/notes-keeping" stop >/dev/null 2>&1 || true; tmux -L "$TEST_TMUX" kill-server >/dev/null 2>&1 || true' EXIT
+trap 'tmux -L "$TEST_TMUX" kill-server >/dev/null 2>&1 || true' EXIT
 
 python3 - <<'PY'
 import fcntl
@@ -53,8 +53,6 @@ line = 'before ' + selected + ' after'
 source_command = 'printf "%s\\n" ' + shlex.quote(line) + '; exec sleep 120'
 pane = tmux('new-session', '-d', '-P', '-F', '#{pane_id}', '-s', 'notes', '-c', str(fixture), source_command)
 server = tmux('display-message', '-p', '#{socket_path}')
-session = tmux('display-message', '-p', '#{session_id}')
-target = module.mapping_header(server, pane, session)
 tmux('set-option', '-g', 'prefix', 'C-a')
 tmux('set-option', '-g', 'mode-keys', 'vi')
 copy_log = fixture / 'copy-command.txt'
@@ -67,9 +65,6 @@ subprocess.run(
                                         'hook_event_name': 'SessionStart', 'source': 'startup'}),
     check=True, text=True, env={**env, 'TMUX': server + ',1,0', 'TMUX_PANE': pane},
 )
-opened, _ = module.workspace(target)
-note = module.notes_dir() / opened['target']
-original = note.read_bytes()
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 36, 120, 0, 0))
 client = subprocess.Popen(server_cmd + ['attach-session', '-t', 'notes'], env=env,
@@ -106,37 +101,25 @@ def select_line_part():
     tmux('send-keys', '-t', pane, '-X', '-N', str(len(selected) - 1), 'cursor-right')
     until_format('#{selection_present}', '1')
 
-def close_draft():
-    keys(b'q')
-    expect(b'Discard')
-    keys(b'y')
-    until_format('#{pane_in_mode}', '0')
-    for _ in range(80):
-        commands = subprocess.check_output(['ps', '-axo', 'command='], text=True)
-        if f'{root}/bin/notes-keeping-tui popup ' not in commands:
-            return
-        time.sleep(0.05)
-    raise AssertionError('Notes draft popup did not close')
-
 def held(session):
     shown = subprocess.check_output([cli, 'notes', 'show', '--session', session, '--json'], cwd=fixture, env=env, text=True)
     return json.loads(shown)
 
-def until_closed():
+def until_closed(popup='pick-popup'):
     for _ in range(80):
         commands = subprocess.check_output(['ps', '-axo', 'command='], text=True)
-        if f'{root}/bin/notes-keeping-tui pick-popup ' not in commands:
+        if f'{root}/bin/notes-keeping-tui {popup} ' not in commands:
             assert not list((fixture / 'state/runtime').glob('selection-*')), 'the selected text was left on disk'
             return
         time.sleep(0.05)
     raise AssertionError('the popup did not close')
 
-def open_popup():
+def open_popup(last=b'Cancel'):
     # What an earlier popup drew must not pass for the new one.
     while select.select([master], [], [], 0.3)[0]:
         os.read(master, 65536)
     keys(b'\x01N')
-    return expect(b'Cancel')
+    return expect(last)
 
 def pick():
     select_line_part()
@@ -171,30 +154,58 @@ try:
     assert [(row['quote'], row['text']) for row in found['notes']] == [(selected, 'Synthetic note')], found
     assert [row['text'] for row in found['kept']] == [selected], found
 
-    # Without a selection the workspace opens.
-    subprocess.run([cli, 'stop'], check=True, stdout=subprocess.DEVNULL)
-    keys(b'\x01N')
-    expect(b'No todos in this session.')
-    keys(b'r')
-    expect(b'Open Notes with a marked tmux selection')
-    keys(b'5')
-    expect(b'Empty draft.')
-    keys(b'r')
-    expect(b'Open Notes with a marked tmux selection')
-    keys(b'e')
-    expect(b'Ctrl+S')
-    keys(b'External terminal paste fixture\x13')
-    pasted = expect(b'Draft (in memory only')
-    if b'External terminal paste fixture' not in pasted:
-        expect(b'External terminal paste fixture')
-    close_draft()
-    assert note.read_bytes() == original
+    # Without a selection the popup lists the waiting notes and the kept texts.
+    shown = open_popup(b'Close')
+    for part in (b"this pane's conversation", b'0 open todos', b'1 note waiting', b'NOTES WAITING', b'KEPT', b'Synthetic note', selected.encode()):
+        assert part in shown, (part, shown)
+    keys(b'x')
+    shown = expect(b'Removed.')
+    assert b'No note waits.' in shown and b'0 notes waiting' in shown, shown
+    assert held('selected01-fixture')['notes'] == [] and len(held('selected01-fixture')['kept']) == 1
+    keys(b'u')
+    expect(b'Restored.')
+    assert len(held('selected01-fixture')['notes']) == 1
+    keys(b'\x1b[B')
+    keys(b'x')
+    expect(b'Removed.')
+    assert len(held('selected01-fixture')['notes']) == 1 and held('selected01-fixture')['kept'] == []
+    keys(b'x')
+    expect(b'Removed.')
+    keys(b'u')
+    expect(b'Restored.')
+    keys(b'u')
+    expect(b'Restored.')
+    assert len(held('selected01-fixture')['notes']) == 1 and len(held('selected01-fixture')['kept']) == 1
+    # Undo selects what it restored.
+    keys(b'jx')
+    expect(b'Nothing kept.')
+    keys(b'u')
+    expect(b'Restored.')
+    keys(b'x')
+    expect(b'Nothing kept.')
+    assert len(held('selected01-fixture')['notes']) == 1
+    keys(b'u')
+    expect(b'Restored.')
+    # A note that went out since the popup drew it is not taken back.
+    subprocess.run([cli, 'note', 'send', '--session', 'selected01-fixture'], check=True, cwd=fixture, env=env, stdout=subprocess.DEVNULL)
+    keys(b'\x1b[Ax')
+    expect(b'is already sent')
+    keys(b'u')
+    time.sleep(0.5)
+    assert held('selected01-fixture')['notes'] == [], 'a note that went out waits again'
+    assert len(held('selected01-fixture')['kept']) == 1, 'x removed another entry than the one that was selected'
+    keys(b'\x1b')
+    until_closed('list-popup')
+    assert not list(fixture.rglob('*.sock')) and not list(fixture.rglob('service.pid')), 'a background service was started'
 
     # A pane without Codex.
     pane = tmux('new-window', '-P', '-F', '#{pane_id}', '-c', str(fixture), source_command)
     expect(line.encode())
     keys(b'\x01N')
-    expect(b'mark or copy text first')
+    shown = expect(b'Close')
+    assert b'newest conversation' in shown, shown
+    keys(b'q')
+    until_closed('list-popup')
 
     copy_log.unlink()
     buffers = tmux('list-buffers', '-F', '#{buffer_name}')
@@ -241,7 +252,7 @@ try:
     assert database.execute('SELECT DISTINCT actor FROM log').fetchall() == [('human',)]
     database.close()
     print('ok   in a pane without Codex, marked or copied text becomes a note or a kept text of its conversation')
-    print('ok   in a pane with Codex too; without a selection its workspace opens: empty-draft guidance, and terminal paste without note writes')
+    print('ok   in a pane with Codex too; without a selection the popup lists, removes and restores them, and no service runs')
 finally:
     os.close(master)
     if client.poll() is None:

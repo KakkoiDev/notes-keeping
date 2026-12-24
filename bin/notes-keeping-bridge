@@ -2,8 +2,8 @@
 """notes-keeping-bridge - links the notes-keeping todo list to this firstmate home's tasks.
 
 The notes-keeping plugin runs this file when it exists under the session root (config/ is gitignored, so only this
-home opted in). The plugin runs status, notify, pending, answer and picked, its
-tmux workspace fleet; firstmate the rest.
+home opted in). The plugin runs status, notify, pending, answer and picked;
+firstmate the rest.
 
   status <notes-file|->      print {"<item text>": {"status": "todo" | "blocked" | "paused" | "in-progress" | "done" | null, "task": "<id>"}}
                              Use "-" to supply a worklist snapshot on stdin.
@@ -58,7 +58,7 @@ tmux workspace fleet; firstmate the rest.
                              carries its "reason". Exits 1 when the file cannot be read.
   active                     print the notes file a session asked for pending updates within the last 15 seconds, the
                              latest when several did; exits 1 when none did.
-  fleet <notes-file>         read-only: print {"rows": [...], "gone": <n>} for the tmux workspace. A row per
+  fleet <notes-file>         read-only: print {"rows": [...], "gone": <n>}. A row per
                              state/<task>.meta, and per task linked to an open item of <notes-file> that has none (from
                              the backlog or data/done-archive.md: word finished when done or archived, else stopped; at
                              its report's mtime, else its done date). A captain hold is no row: a call on the captain is
