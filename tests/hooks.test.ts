@@ -1728,8 +1728,8 @@ test('numbered objectives and updates become items; a paragraph, a bullet or a r
 
   expect(ui.toasts.filter(text => !text.includes('no label'))).toEqual([])
 
-  // An item the captain deletes stays deleted.
-  fs[BOUND] = (fs[BOUND] ?? '').replace(`- [ ] ${tag('Ship the filter')}\n`, '')
+  // An item the captain deletes stays deleted, also when its objective line lost its id.
+  fs[BOUND] = (fs[BOUND] ?? '').replace(`- [ ] ${tag('Ship the filter')}\n`, '').replace(tag('Ship the filter'), 'Ship the filter')
   await run($, 'todo sync')
   expect(bare(fs[BOUND])).toContain('# Todo\n\n- [ ] I want to see it live in the sidepanel.\n\n# Important')
 })
@@ -2028,6 +2028,31 @@ test('a refresh with no new bridge report writes nothing, logs nothing and sends
   await flush()
   expect(fs[BOUND]).toBe(written)
   expect(bridge.notified).toHaveLength(sent)
+})
+
+test('a turn that ends during a refresh gets its todo run once the refresh is over', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [BRIDGE]: '' }
+  const { clock } = engine(on, fs, { ...SESSION_BOUND })
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await flush()
+  fs[BOUND] = (fs[BOUND] ?? '').replace('## Updates', '1. Ship the filter\n\n## Updates')
+  let isEnded = false
+  Object.defineProperty(bridge, 'links', {
+    configurable: true,
+    get: () => {
+      if (!isEnded) void complete($, 'Nothing.')
+      isEnded = true
+      return {}
+    },
+  })
+  try {
+    await clock.advance(5_000)
+    await flush()
+  } finally {
+    Object.defineProperty(bridge, 'links', { configurable: true, writable: true, enumerable: true, value: {} })
+  }
+  expect(isEnded).toBe(true)
+  expect(bare(fs[BOUND])).toContain('- [ ] Ship the filter')
 })
 
 test('a refresh applies bridge reports only: it adds no item and does not ask the label model, even with a new objective line and an unlabeled item waiting', async ($, on) => {
