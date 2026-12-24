@@ -1,6 +1,6 @@
 import { afterEach, expect, setDefaultTimeout, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -27,7 +27,7 @@ function fixture() {
   }
   dir('notes')
   const env = (session?: string) => {
-    const { CLAUDE_CODE_SESSION_ID: _, NOTES_KEEPING_SESSION: __, PI_SESSION_ID: ___, ...rest } = process.env
+    const { CLAUDE_CODE_SESSION_ID: _, NOTES_KEEPING_SESSION: __, PI_SESSION_ID: ___, CODEX_THREAD_ID: ____, ...rest } = process.env
     return { ...rest, NOTES_KEEPING_DIR: notes, ...(session === undefined ? {} : { NOTES_KEEPING_SESSION: session }) }
   }
   const run = ({ cwd, session, isAgent }: Where, ...args: string[]) => {
@@ -617,4 +617,14 @@ test("the plugin's command hooks: the whole list after a resume or a compaction,
   expect(whole.additionalContext).toContain(`${id}  new  Write the guide`)
   expect(whole.additionalContext).toContain(`'${cli}' todo set ID working|stuck|done|dropped [--reason TEXT] --session now`)
   expect(hooks.SessionStart[0].matcher).toBe('resume|compact')
+})
+
+test("an agent whose sandbox does not let it write the notes is told what to ask for", () => {
+  const f = fixture()
+  const notes = f.dir('notes')
+  chmodSync(notes, 0o500)
+  const { code, err } = f.run({ cwd: f.dir('app'), session: 's1' }, 'todo', 'add', '--title', 'x')
+  chmodSync(notes, 0o700)
+  expect(code).toBe(1)
+  expect(err).toBe(`notes-keeping: this command may not write ${notes}/.lists (EACCES). If you run in a sandbox, ask the user to allow it.\n`)
 })

@@ -75,8 +75,12 @@ const SCHEMA = [
 // One database, so that a change, its log row and its request id are saved together or not at all.
 export function openLists(root: string): Database {
   const dir = join(root, '.lists')
-  mkdirSync(dir, { recursive: true, mode: 0o700 })
-  chmodSync(dir, 0o700)
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 })
+    chmodSync(dir, 0o700)
+  } catch (error) {
+    throw new ListError(`this command may not write ${dir} (${(error as { code?: string }).code}). If you run in a sandbox, ask the user to allow it.`)
+  }
   const db = new Database(join(dir, 'lists.sqlite'), { strict: true })
   try {
     db.exec('PRAGMA busy_timeout = 10000')

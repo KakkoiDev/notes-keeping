@@ -47,7 +47,13 @@ jobs:
       - name: Shared task and dashboard tests
         run: bun test bin/notes-keeping-lists.test.mts bin/notes-keeping-tasks.test.mts bin/notes-keeping-sync.test.mts bin/notes-keeping-engine.test.mts
       - name: Codex adapter tests
-        run: bin/notes-keeping-codex.test.sh
+        run: |
+          if ! command -v tmux; then
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
+          bin/notes-keeping-codex.test.sh
+          bun test bin/notes-keeping-codex-hooks.test.mts
       - name: Standalone install and update tests
         run: bin/notes-keeping-cli.test.sh
 

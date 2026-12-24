@@ -81,11 +81,11 @@ server, pane = opened[0][:2]
 revision = [10]
 metadata_reads = []
 content_reads = []
-clipboard_drafts = []
+picked = []
 messages = []
 module.clipboard_revision = lambda: metadata_reads.append(revision[0]) or revision[0]
 module.read_clipboard = lambda: content_reads.append(True) or b'fresh clipboard fixture'
-module.open_capture = lambda *args, **kwargs: clipboard_drafts.append((args, kwargs))
+module.open_pick = lambda *args: picked.append(args)
 module.pane_message = lambda *args: messages.append(args[-1])
 
 module.capture(server, pane)
@@ -99,10 +99,8 @@ assert not arm_path.exists() and not content_reads and opened[-1][:2] == (server
 module.arm_clipboard(server, pane)
 revision[0] += 1
 module.capture(server, pane)
-assert len(clipboard_drafts) == len(content_reads) == 1 and not arm_path.exists()
-args, kwargs = clipboard_drafts[0]
-assert args[0]['paneId'] == pane and args[3] == b'fresh clipboard fixture'
-assert kwargs['label'] == 'Clipboard preview'
+assert len(content_reads) == 1 and not arm_path.exists()
+assert picked == [(server, pane, b'fresh clipboard fixture')]
 read_count = len(metadata_reads)
 module.capture(server, pane)
 assert len(content_reads) == 1 and len(metadata_reads) == read_count and opened[-1][:2] == (server, pane)
@@ -123,7 +121,7 @@ module.arm_clipboard(server, pane)
 revision[0] += 1
 module.read_clipboard = changed_during_read
 module.capture(server, pane)
-assert len(clipboard_drafts) == 1 and 'clipboard changed while reading' in messages[-1]
+assert len(picked) == 1 and 'clipboard changed while reading' in messages[-1]
 
 preview = module.linked('See [docs](https://example.com/a) and https://example.com/b.')
 assert preview.count('\x1b]8;;https://') == 2

@@ -1,4 +1,4 @@
-// What an agent may not do to the notes, for the hosts that can stop a tool call: Claude Code and pi. Best effort: it stops
+// What an agent may not do to the notes, for the hosts that can stop a tool call: Claude Code, pi and Codex. Best effort: it stops
 // mistakes, not intent.
 const NAME = 'notes-keeping'
 const FOLDER = '.notes-keeping'

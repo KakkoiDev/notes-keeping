@@ -1,11 +1,12 @@
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Offer } from '../types'
-import { commandDenial, denial, isUnder } from './guard'
-import { countsOf, dayOf, offerContext } from './offer'
+import { commandDenial, denial } from './guard'
+import { offerContext, offerLines } from './offer'
+import { isInNotes } from './real'
 
 // Notes-keeping in pi. The data and the rules are in bin/notes-keeping-lists; this calls it at fixed moments.
 const NAME = 'notes-keeping'
@@ -14,11 +15,6 @@ const TIMEOUT_MS = 10_000
 
 const notesDir = () => process.env.NOTES_KEEPING_DIR || join(homedir(), '.notes-keeping')
 const hasLists = () => existsSync(join(notesDir(), '.lists/lists.sqlite'))
-
-// The real path of a file that may not exist yet.
-function realOf(path: string): string {
-  return existsSync(path) || dirname(path) === path ? realpathSync(path) : join(realOf(dirname(path)), basename(path))
-}
 
 export default function (pi: ExtensionAPI) {
   let offer: Offer | undefined
@@ -51,12 +47,7 @@ export default function (pi: ExtensionAPI) {
     const found = JSON.parse(await lists(ctx, 'notes', 'list', '--json') || 'null') as Offer | null
     if (found === null || found.notes.length === 0) return
     offer = found
-    const width = Math.max(...found.notes.map(note => dayOf(note.at).length))
-    ctx.ui.setWidget(NAME, [
-      `Previous notes in ${basename(ctx.cwd)}`,
-      ...found.notes.map((note, index) => `  ${index + 1}  ${dayOf(note.at).padEnd(width)}  ${note.title}  ${countsOf(note)}`),
-      `Say "load 1", or just start.${found.more ? ' Say "show older notes" for the rest.' : ''}`,
-    ])
+    ctx.ui.setWidget(NAME, offerLines(found, basename(ctx.cwd), 'or just start'))
   })
 
   pi.on('input', async (e, ctx) => {
@@ -107,7 +98,7 @@ export default function (pi: ExtensionAPI) {
     if (e.toolName === 'bash') reason = commandDenial((e.input as { command: string }).command, notesDir())
     if (e.toolName === 'write' || e.toolName === 'edit') {
       const path = resolve(ctx.cwd, (e.input as { path: string }).path.replace(/^~(?=\/)/, homedir()))
-      if (isUnder(path, notesDir()) || isUnder(realOf(path), realOf(notesDir()))) reason = denial(path)
+      if (isInNotes(path, notesDir())) reason = denial(path)
     }
     if (reason !== undefined) return { block: true, reason }
   })

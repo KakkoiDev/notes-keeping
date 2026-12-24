@@ -22,7 +22,6 @@ import fcntl
 import json
 import os
 import pty
-import re
 import select
 import shlex
 import sqlite3
@@ -119,36 +118,42 @@ def close_draft():
         time.sleep(0.05)
     raise AssertionError('Notes draft popup did not close')
 
-try:
-    expect(line.encode())
-    select_line_part()
+def held(session):
+    shown = subprocess.check_output([cli, 'notes', 'show', '--session', session, '--json'], cwd=fixture, env=env, text=True)
+    return json.loads(shown)
+
+def until_closed():
+    for _ in range(80):
+        commands = subprocess.check_output(['ps', '-axo', 'command='], text=True)
+        if f'{root}/bin/notes-keeping-tui pick-popup ' not in commands:
+            assert not list((fixture / 'state/runtime').glob('selection-*')), 'the selected text was left on disk'
+            return
+        time.sleep(0.05)
+    raise AssertionError('the popup did not close')
+
+def open_popup():
+    # What an earlier popup drew must not pass for the new one.
+    while select.select([master], [], [], 0.3)[0]:
+        os.read(master, 65536)
     keys(b'\x01N')
-    direct = expect(b'Draft (in memory only')
-    assert f'Send selection ({len(selected.encode())} bytes)'.encode() in direct, re.findall(rb'Send selection \([^)]*\)', direct)
-    if b'selected fixture URI' not in direct.split(b'Draft (in memory only', 1)[1]:
-        expect(b'selected fixture URI')
+    return expect(b'Cancel')
+
+def pick():
+    select_line_part()
+    return open_popup()
+
+try:
+    # A pane that runs Codex, whose hook names the conversation on it.
+    expect(line.encode())
+    tmux('set-option', '-p', '-t', pane, '@notes-keeping-session', 'selected01-fixture')
+    shown = pick()
+    assert b'selected fixture URI' in shown and b"this pane's conversation" in shown, shown
+    keys(b'n')
+    expect(b'Ctrl+S')
+    keys(b'Synthetic note\x13')
+    until_closed()
     assert not copy_log.exists(), 'direct capture ran the normal copy command'
     assert not tmux('list-buffers', '-F', '#{buffer_name}'), 'direct capture added a paste buffer'
-
-    keys(b'r')
-    composer = expect(b'Your reply')
-    assert b'Reply to selected text' in composer and selected.encode() in composer
-    keys(b'Unsaved reply\x1b')
-    expect(b'Abandon these draft edits')
-    keys(b'y')
-    expect(b'Draft (in memory only')
-    _, queue = module.request({'type': 'queue-read', **target})
-    assert json.loads(queue) == []
-
-    keys(b'r')
-    expect(b'Your reply')
-    keys(b'Synthetic reply\x13')
-    expect(b'Reply queued.')
-    keys(b'8')
-    expect(b'Reply: Synthetic reply')
-    _, queue = module.request({'type': 'queue-read', **target})
-    assert json.loads(queue) == [{'agent': selected, 'user': 'Synthetic reply'}]
-    close_draft()
 
     select_line_part()
     keys(b'y')
@@ -159,12 +164,14 @@ try:
             break
         time.sleep(0.05)
     assert stamp.exists() and copy_log.read_text() == selected
-    keys(b'\x01N')
-    copied = expect(b'Draft (in memory only')
-    if b'selected fixture URI' not in copied.split(b'Draft (in memory only', 1)[1]:
-        expect(b'selected fixture URI')
-    close_draft()
+    open_popup()
+    keys(b'i')
+    until_closed()
+    found = held('selected01-fixture')
+    assert [(row['quote'], row['text']) for row in found['notes']] == [(selected, 'Synthetic note')], found
+    assert [row['text'] for row in found['kept']] == [selected], found
 
+    # Without a selection the workspace opens.
     subprocess.run([cli, 'stop'], check=True, stdout=subprocess.DEVNULL)
     keys(b'\x01N')
     expect(b'No todos in this session.')
@@ -183,31 +190,7 @@ try:
     close_draft()
     assert note.read_bytes() == original
 
-    # A pane without Codex: the text goes to the store, as a note or a kept text.
-    def held(session):
-        shown = subprocess.check_output([cli, 'notes', 'show', '--session', session, '--json'], cwd=fixture, env=env, text=True)
-        return json.loads(shown)
-
-    def until_closed():
-        for _ in range(80):
-            commands = subprocess.check_output(['ps', '-axo', 'command='], text=True)
-            if f'{root}/bin/notes-keeping-tui pick-popup ' not in commands:
-                assert not list((fixture / 'state/runtime').glob('selection-*')), 'the selected text was left on disk'
-                return
-            time.sleep(0.05)
-        raise AssertionError('the popup did not close')
-
-    def open_popup():
-        # What an earlier popup drew must not pass for the new one.
-        while select.select([master], [], [], 0.3)[0]:
-            os.read(master, 65536)
-        keys(b'\x01N')
-        return expect(b'Cancel')
-
-    def pick():
-        select_line_part()
-        return open_popup()
-
+    # A pane without Codex.
     pane = tmux('new-window', '-P', '-F', '#{pane_id}', '-c', str(fixture), source_command)
     expect(line.encode())
     keys(b'\x01N')
@@ -258,7 +241,7 @@ try:
     assert database.execute('SELECT DISTINCT actor FROM log').fetchall() == [('human',)]
     database.close()
     print('ok   in a pane without Codex, marked or copied text becomes a note or a kept text of its conversation')
-    print('ok   real tmux capture, quoted reply, queue and cancel, copy preservation, empty-draft guidance, and terminal paste without note writes')
+    print('ok   in a pane with Codex too; without a selection its workspace opens: empty-draft guidance, and terminal paste without note writes')
 finally:
     os.close(master)
     if client.poll() is None:
