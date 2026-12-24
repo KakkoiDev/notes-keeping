@@ -3,6 +3,7 @@ import { Database } from 'bun:sqlite'
 import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { loadedRows, loadedLines, offerLines, whenOf } from '../hooks/offer'
 
 const cli = join(import.meta.dir, 'notes-keeping')
 const scratch: string[] = []
@@ -204,7 +205,7 @@ test('notes list offers the three newest conversations of the project that hold 
   expect(listed(f, here, '--all').map(note => note.title)).toEqual(['export work, waiting on test data', 'Work 4', 'Work 3', 'Work 1'])
   expect(f.json(here, 'notes', 'list', '--all').more).toBe(false)
   expect(listed(f, { cwd, session: 's2' }, '--all').map(note => note.title)).toEqual(['Work 4', 'Work 3', 'Work 1'])
-  expect(f.run(here, 'notes', 'list').out).toMatch(/^1 {2}\w{3} \d{1,2} \w{3} {2}export work, waiting on test data {2}1 open {2}\[n2\]\n/)
+  expect(f.run(here, 'notes', 'list').out).toMatch(/^1 {2}Today \d\d:\d\d {2}export work, waiting on test data {2}1 open {2}\[n2\]\n/)
   expect(f.run({ cwd: f.dir('empty'), session: 'x' }, 'notes', 'list').out).toBe('No previous notes for this directory.\n')
 })
 
@@ -233,6 +234,96 @@ test('loading brings back the open todos with their reasons, as the same items; 
   expect(text).not.toContain('Fix the header')
 })
 
+test('previous notes show the time for today and the date before; the counts line up after the longest title, in 80 columns', () => {
+  const now = new Date(2026, 11, 24, 16, 0).getTime()
+  const at = (day: number, hour: number, minute: number) => new Date(2026, 11, day, hour, minute).getTime()
+  expect([whenOf(at(24, 9, 5), now), whenOf(at(23, 23, 59), now)]).toEqual(['Today 09:05', 'Wed 23 Dec'])
+  const notes = [
+    { id: 'n3', at: at(24, 15, 40), title: 'export work, waiting on test data', open: 2, kept: 1, waiting: 1 },
+    { id: 'n2', at: at(24, 11, 5), title: 'Look into the slow list page and see what we can do about the index', open: 1, kept: 0, waiting: 0 },
+    { id: 'n1', at: at(3, 9, 20), title: '索引を作り直す', open: 2, kept: 0, waiting: 2 },
+  ]
+  expect(offerLines({ notes, more: true }, 'app', 'or just start', now)).toEqual([
+    'Previous notes in app',
+    '  1  Today 15:40  export work, waiting on test data      2 open, 1 kept, 1 note',
+    '  2  Today 11:05  Look into the slow list page and see…  1 open',
+    '  3  Thu 3 Dec    索引を作り直す                         2 open, 2 notes',
+    'Say "load 1", or just start. Say "show older notes" for the rest.',
+  ])
+  expect(offerLines({ notes: notes.slice(2), more: false }, 'app', 'or just start', now)[1]).toBe('  1  Thu 3 Dec  索引を作り直す  2 open, 2 notes')
+})
+
+test('what a load brought fits five lines; the last one counts the rest', () => {
+  const loaded = { id: 7, at: 0, title: 'export work', todos: ['Export button', 'Get test data'], kept: ['Deploys run\nfrom main only.'], notes: ['per user?'] }
+  expect(loadedLines(loaded)).toEqual([
+    'Loaded: export work  Say "unload it" to undo.',
+    '  Todo   Export button',
+    '  Todo   Get test data',
+    '  Kept   Deploys run from main only.',
+    '  Note   per user?  goes out with your next message',
+  ])
+  const many = { ...loaded, todos: ['1', '2', '3', '4', '5'], kept: ['a', 'b'] }
+  expect(loadedLines(many)).toEqual([
+    'Loaded: export work  Say "unload it" to undo.', '  Todo   1', '  Todo   2', '  Todo   3', '  ... 2 todos, 2 kept texts, 1 note more',
+  ])
+  expect(loadedRows({ ...loaded, todos: ['1', '2'], kept: ['a', 'b', 'c'], notes: [] }).rest).toBe('2 kept texts more')
+  for (const line of loadedLines({ ...loaded, title: 'long '.repeat(40), todos: ['索引'.repeat(60)], notes: ['x'.repeat(200)] }).map(line => Bun.stringWidth(line))) expect(line).toBeLessThanOrEqual(80)
+})
+
+test('the number in the list of previous notes loads them too', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  for (const session of ['a', 'b', 'c', 'd']) f.json({ cwd, session }, 'todo', 'add', '--title', `Todo ${session}`)
+  const now = { cwd, session: 'now' }
+  expect(f.run(now, 'notes', 'list').out).toMatch(/^2  Today \d\d:\d\d  Todo c/m)
+  expect(f.json(now, 'notes', 'load', '2').todos).toMatchObject([{ title: 'Todo c' }])
+  // A number past the three newest is that of notes list --all.
+  expect(f.json({ cwd, session: 'other' }, 'notes', 'load', '4').todos).toMatchObject([{ title: 'Todo a' }])
+  for (const number of ['0', '9']) expect(f.run({ cwd, session: 'third' }, 'notes', 'load', number)).toMatchObject({ code: 1, err: expect.stringContaining(`no previous notes have the number ${number}`) })
+})
+
+test('a title of one or two words is followed by the first open todo; a longer one, also in Japanese, stands alone', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  const titled = (session: string, title: string) => {
+    f.json({ cwd, session }, 'todo', 'add', '--title', 'Fix rounding')
+    f.json({ cwd, session }, 'notes', 'title', title)
+    return listed(f, { cwd, session: 'now' })[0]!.title
+  }
+  expect(titled('a', 'invoices')).toBe('invoices: Fix rounding')
+  expect(titled('b', 'the invoices')).toBe('the invoices: Fix rounding')
+  expect(titled('c', 'invoices half done')).toBe('invoices half done')
+  expect(titled('d', '請求書')).toBe('請求書: Fix rounding')
+  expect(titled('e', '請求書の端数処理を直している途中')).toBe('請求書の端数処理を直している途中')
+  f.json({ cwd, session: 'f' }, 'keep', '--text', 'Deploys')
+  f.json({ cwd, session: 'f' }, 'notes', 'title', 'deploys')
+  expect(listed(f, { cwd, session: 'now' })[0]!.title).toBe('deploys')
+})
+
+test('notes show names the conversation, counts its stuck todos and says what the last load brought', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  const [old, now] = [{ cwd, session: 'old' }, { cwd, session: 'now' }]
+  const { id } = f.json(old, 'todo', 'add', '--title', 'Export button')
+  f.json(old, 'todo', 'add', '--title', 'Get test data')
+  f.json(old, 'todo', 'set', id, 'stuck', '--reason', 'CSV or JSON?')
+  f.json(old, 'keep', '--text', 'Deploys run from main only.')
+  f.json(old, 'note', 'add', '--quote', 'The limit', '--text', 'per user?')
+  f.json(old, 'notes', 'title', 'export work, waiting on test data')
+  expect(f.json(old, 'notes', 'show')).toMatchObject({ title: 'export work, waiting on test data', open: 2, stuck: 1, loaded: null })
+  expect(f.json(now, 'notes', 'show')).toEqual({ title: '', open: 0, stuck: 0, loaded: null, notes: [], kept: [] })
+  f.json(now, 'todo', 'add', '--title', 'My own')
+  f.json(now, 'notes', 'load', '1')
+  const { loaded } = f.json(now, 'notes', 'show')
+  expect(loaded).toEqual({ id: expect.any(Number), at: expect.any(Number), title: 'export work, waiting on test data', todos: ['Export button', 'Get test data'], kept: ['Deploys run from main only.'], notes: ['per user?'] })
+  expect(Date.now() - loaded.at).toBeLessThan(30_000)
+  f.json(now, 'notes', 'unload')
+  expect(f.json(now, 'notes', 'show').loaded).toBeNull()
+  // Loading the same notes again is another load.
+  f.json(now, 'notes', 'load', '1')
+  expect(f.json(now, 'notes', 'show').loaded.id).toBeGreaterThan(loaded.id)
+})
+
 test('unload undoes a load exactly, and a second load replaces the first', () => {
   const f = fixture()
   const cwd = f.dir('app')
@@ -258,7 +349,7 @@ test('a conversation that loaded notes is offered in their place', () => {
   f.json({ cwd, session: 'a' }, 'todo', 'add', '--title', 'First')
   f.json({ cwd, session: 'a' }, 'notes', 'title', 'the export')
   f.json({ cwd, session: 'b' }, 'notes', 'load', 'n1')
-  expect(listed(f, { cwd, session: 'new' })).toMatchObject([{ id: 'n2', title: 'the export', open: 1 }])
+  expect(listed(f, { cwd, session: 'new' })).toMatchObject([{ id: 'n2', title: 'the export: First', open: 1 }])
   f.json({ cwd, session: 'b' }, 'todo', 'add', '--title', 'Second')
   expect(f.json({ cwd, session: 'new' }, 'notes', 'load').todos.map((t: { title: string }) => t.title)).toEqual(['First', 'Second'])
 })
@@ -276,7 +367,7 @@ test('a load that makes no sense is refused', () => {
   }
   refused({ cwd, session: 'a' }, 1, /same conversation/, 'load', 'n1')
   refused({ cwd, session: 'a' }, 1, /already continues this conversation/, 'load', 'n2')
-  refused({ cwd, session: 'c' }, 1, /no notes have the id 1\b/, 'load', '1')
+  refused({ cwd, session: 'c' }, 1, /no previous notes have the number 9 in this directory/, 'load', '9')
   refused({ cwd, session: 'c' }, 1, /no notes have the id n3 in this directory/, 'load', 'n3')
   refused({ cwd: f.dir('empty'), session: 'c' }, 1, /no previous notes/, 'load')
   refused({ cwd }, 2, /--session/, 'load')
@@ -360,7 +451,9 @@ test('a note waits, then goes out once with the next message, with the text it i
   expect(f.json(here, 'note', 'add', '--quote', 'CSV', '--text', 'or JSON?\nI prefer JSON')).toMatchObject({ quote: 'CSV', text: 'or JSON?\nI prefer JSON' })
   expect(f.run({ ...here, session: 's2' }, 'context', '--changes').out).toBe('')
   expect(f.json(here, 'context', '--full').waiting).toBe(2)
-  expect(f.run(here, 'context', '--changes').out).toBe([
+  const sent = f.run(here, 'context', '--changes')
+  expect(sent.err).toBe('2 notes sent.\n')
+  expect(sent.out).toBe([
     'Notes-keeping: the user wrote these notes on parts of your replies. They belong to this message: answer each one. The quoted lines are the text a note is on.',
     '> The limit is 100 a minute.', '> It resets hourly.', 'Is that per user?', '',
     '> CSV', 'or JSON?', 'I prefer JSON', '',
@@ -387,7 +480,7 @@ test('a kept text comes back after a compaction and with a load; waiting notes m
   f.json(old, 'keep', '--text', 'Deploys run from main only.\nNever from a branch.')
   f.json(old, 'note', 'add', '--quote', 'CSV', '--text', 'or JSON?')
   expect(f.run(old, 'context', '--full').out).toContain('- Deploys run from main only.\n  Never from a branch.')
-  expect(f.run(now, 'notes', 'list').out).toContain('0 open · 1 kept · 1 note waiting')
+  expect(f.run(now, 'notes', 'list').out).toContain('0 open, 1 kept, 1 note')
   expect(f.run(now, 'notes', 'load').out).toContain("Notes waiting: 1. They come with the user's next message.")
   expect(f.run(now, 'context', '--changes').out).toContain('> CSV\nor JSON?')
   expect(f.run(old, 'context', '--changes').out).toBe('')
@@ -410,7 +503,7 @@ test('notes show lists what waits and what is kept; the human edits, removes and
   const note = f.json(here, 'note', 'add', '--quote', 'CSV', '--text', 'or JSON?', '--row', 'row-1', '--at', '2')
   const kept = f.json(here, 'keep', '--text', 'Deploys run from main only.')
   const held = () => f.json(here, 'notes', 'show')
-  expect(held()).toEqual({ open: 1, notes: [{ id: note.id, quote: 'CSV', text: 'or JSON?', row: 'row-1', at: 2 }], kept: [{ id: kept.id, text: 'Deploys run from main only.' }] })
+  expect(held()).toEqual({ title: 'Write the guide', open: 1, stuck: 0, loaded: null, notes: [{ id: note.id, quote: 'CSV', text: 'or JSON?', row: 'row-1', at: 2 }], kept: [{ id: kept.id, text: 'Deploys run from main only.' }] })
   expect(f.run(here, 'notes', 'show').out).toBe(`Open todos: 1\nNotes waiting: 1\n${note.id}  "CSV" -> or JSON?\nKept texts: 1\n${kept.id}  Deploys run from main only.\n`)
 
   const change = [['note', 'edit', `${note.id}`, '--text', 'x'], ['note', 'remove', `${note.id}`], ['note', 'restore', `${note.id}`], ['keep', 'remove', `${kept.id}`], ['keep', 'restore', `${kept.id}`]]
@@ -422,7 +515,7 @@ test('notes show lists what waits and what is kept; the human edits, removes and
   expect(held().notes[0].text).toBe('JSON please')
   f.json(here, 'note', 'remove', `${note.id}`)
   f.json(here, 'keep', 'remove', `${kept.id}`)
-  expect(held()).toEqual({ open: 1, notes: [], kept: [] })
+  expect(held()).toEqual({ title: 'Write the guide', open: 1, stuck: 0, loaded: null, notes: [], kept: [] })
   expect(f.run(here, 'context', '--full').out).not.toContain('Deploys run')
   expect(f.run(here, 'context', '--changes').out).toBe('')
   f.json(here, 'note', 'restore', `${note.id}`)

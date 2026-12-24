@@ -4,6 +4,7 @@ import type { Engine } from 'claude-code/testing'
 import { idFor, items, pausedContext, withoutIds } from '../hooks/todo'
 import { isNotesFile, projectName, sections, stamp } from '../hooks/notes'
 import type { Previous, Todo } from '../hooks/lists'
+import type { Loaded } from '../types'
 import type { Operation, Task } from '../hooks/worklist'
 
 const HOME = '/home/me'
@@ -110,7 +111,7 @@ function engine(
   // What `notes list` answers, the calls the store got, and the stderr it fails with: every command, or only the verb in `refused`.
   const previous: { notes: Previous[]; more: boolean; calls: string[][]; error: string | undefined; refused: string | undefined } = { notes: [], more: false, calls: [], error: undefined, refused: undefined }
   // The conversation's todos, those others changed, its count of open todos, its notes and its kept texts, as the store holds them.
-  const held: Held = { list: [], todos: [], open: 0, notes: [], kept: [] }
+  const held: Held = { list: [], todos: [], open: 0, stuck: 0, loaded: null, notes: [], kept: [] }
   const ui: Ui = { panes: new Map(), shown: undefined, opened: [], closed: [], status: [], toasts: [], isPlaced: true, isFocusable: true, fills: [], isFillable: true, draft: '', notices: [], copied: [], copyRefused: undefined, rows: {} }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
@@ -256,7 +257,7 @@ function engine(
 }
 
 type HeldNote = { id: number; quote: string; text: string; row: string | null; at: number | null; session: string | null; isGone: boolean }
-type Held = { list: Pick<Todo, 'id' | 'state' | 'title' | 'reason'>[]; todos: Todo[]; open: number; notes: HeldNote[]; kept: { id: number; text: string; isGone: boolean }[] }
+type Held = { list: Pick<Todo, 'id' | 'state' | 'title' | 'reason'>[]; todos: Todo[]; open: number; stuck: number; loaded: Loaded | null; notes: HeldNote[]; kept: { id: number; text: string; isGone: boolean }[] }
 
 // The commands of bin/notes-keeping-lists the plugin runs on one conversation, against `held`.
 function onHeld(held: Held, args: string[]): unknown {
@@ -275,7 +276,7 @@ function onHeld(held: Held, args: string[]): unknown {
     return notes
   }
   const [noun, verb] = args
-  if (noun === 'notes') return { open: held.open, notes: waiting(), kept: held.kept.filter(one => !one.isGone).map(({ id, text }) => ({ id, text })) }
+  if (noun === 'notes') return { title: '', open: held.open, stuck: held.stuck, loaded: held.loaded, notes: waiting(), kept: held.kept.filter(one => !one.isGone).map(({ id, text }) => ({ id, text })) }
   if (noun === 'todo') return held.list
   if (noun === 'context') return { todos: held.todos.splice(0), notes: take() }
   if (verb === 'send') return take()
@@ -533,9 +534,9 @@ test('a queued reply goes out with the next composer Enter, recorded as one turn
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await run($, 'init Plan')
 
-  expect((await run($, 'reply Merge it')).text).toBe('Reply queued; it goes out with your next message.')
+  expect((await run($, 'reply Merge it')).text).toBe('Note saved; it goes out with your next message.')
   expect(fs[NOW]?.endsWith('# Chat\n')).toBe(true)
-  expect(ui.status.at(-1)).toBe('notes: 1 reply queued, sent with your next message. Ctrl+q: edit, remove, send')
+  expect(ui.status.at(-1)).toBe('1 note goes out with your next message')
 
   await submit($, 'from a script', 'sdk')
   await $.prompt.submit({ text: 'meta', wait: false, isMeta: true, origin: { kind: 'composer' } })
@@ -549,6 +550,7 @@ test('a queued reply goes out with the next composer Enter, recorded as one turn
     'plain',
   ])
   expect(fs[NOW]?.endsWith(`# Chat\n\n[AI_AGENT] Shall I merge?${anchor('row-1', 1)}\n[USER] Merge it\n\n[USER] carry on\n`)).toBe(true)
+  expect(ui.toasts.filter(text => text.includes('sent'))).toEqual(['1 note sent.'])
   expect(ui.status.at(-1)).toBeUndefined()
   expect(commits(git)).toEqual([`init: ${FILE}`, `reply: ${FILE}`])
 })
@@ -562,11 +564,11 @@ test('pasted text and the notes taken on it go out as one message with the next 
 
   expect((await run($, 'note too early')).text).toBe('Paste text first: /notes-keeping paste [--from <source>] <text>.')
   expect((await run($, 'paste --from Slack Can we ship Friday?\nQA is still open.')).text).toBe(
-    'Pasted text queued (from Slack); add notes with /notes-keeping note <text>. It goes out with your next message.',
+    'Pasted text saved (from Slack); add notes with /notes-keeping note <text>. It goes out with your next message.',
   )
   expect((await run($, 'note QA owner is out this week')).text).toBe('Note added to the pasted text.')
   await run($, 'note ask for the QA list')
-  expect(ui.status.at(-1)).toBe('notes: 1 note on pasted text queued, sent with your next message. Ctrl+q: edit, remove, send')
+  expect(ui.status.at(-1)).toBe('1 note goes out with your next message')
 
   await submit($, 'what should I answer?')
 
@@ -582,7 +584,7 @@ test('paste with no text takes the clipboard; s moves it with its note into the 
   engineDraws(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   clipboard.text = 'Deploy is red\n'
-  expect((await run($, 'paste')).text).toBe('Pasted text queued; add notes with /notes-keeping note <text>. It goes out with your next message.')
+  expect((await run($, 'paste')).text).toBe('Pasted text saved; add notes with /notes-keeping note <text>. It goes out with your next message.')
   clipboard.text = undefined
   expect((await run($, 'paste')).text).toBe('Nothing to paste: give text, or copy some first.')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
@@ -974,7 +976,7 @@ function hostClose(ui: ReturnType<typeof engine>['ui'], id: string) {
   if (ui.shown === id) ui.shown = ui.panes.keys().next().value
 }
 
-test('a selection opens a focused pane: i keeps it, n queues a note, x dismisses; each answered text stays down', async ($, on) => {
+test('a selection opens a focused pane: i keeps it, n opens a note, no key but Esc leaves it; each answered text stays down', async ($, on) => {
   const fs: Fs = { [BOUND]: '# Objectives\n\nPlan\n\n## Updates\n\n# Important\n\n# Chat\n' }
   let selection: string | undefined
   const { clock, ui, held } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => selection)
@@ -989,7 +991,9 @@ test('a selection opens a focused pane: i keeps it, n queues a note, x dismisses
   expect(ui.opened).toEqual([{ id: 'notes-keeping-select', focus: true }])
   const first = await $.ui.mount({ ...SELECT_PANE, surface: 'terminal' })
   expect((await first.find({ key: 'keep' }))?.props.hotkey).toBe('i')
-  expect((await first.find({ key: 'dismiss' }))?.props.hotkey).toBe('x')
+  expect(await first.find({ key: 'dismiss' })).toBeUndefined()
+  expect(await first.find({ type: 'Text', text: 'Esc Cancel' })).toBeDefined()
+  expect(await first.find({ type: 'Text', text: '"Keep this fact"' })).toBeDefined()
   expect((await first.find({ key: 'reply-open' }))?.props).toMatchObject({ hotkey: 'n', action: ACTION })
   await first.press({ key: 'keep' })
   expect(held.kept.map(one => one.text)).toEqual(['Keep this fact'])
@@ -1007,7 +1011,7 @@ test('a selection opens a focused pane: i keeps it, n queues a note, x dismisses
   await second.input({ key: 'reply', text: '   ' })
   expect(await second.find({ key: 'reply' })).toBeDefined()
   await second.input({ key: 'reply', text: 'Push now' })
-  expect(ui.status.at(-1)).toBe('notes: 1 reply queued, sent with your next message. Ctrl+q: edit, remove, send')
+  expect(ui.status.at(-1)).toBe('1 note goes out with your next message')
   expect(fs[BOUND]?.endsWith('# Chat\n')).toBe(true)
   await clock.advance(1200)
   expect(await second.find({ key: 'reply' })).toBeUndefined()
@@ -1015,10 +1019,10 @@ test('a selection opens a focused pane: i keeps it, n queues a note, x dismisses
 
   selection = 'Noise'
   await clock.advance(1200)
-  const third = await $.ui.mount({ ...SELECT_PANE, surface: 'terminal' })
-  await third.press({ key: 'dismiss' })
+  await clock.advance(1200)
+  hostClose(ui, 'notes-keeping-select')
+  await clock.advance(1200)
   expect(fs[BOUND]).not.toContain('Noise')
-  await third.unmount()
   const opens = ui.opened.length
   await clock.advance(1200)
   expect(ui.opened).toHaveLength(opens)
@@ -1370,7 +1374,7 @@ test('the reply box shows every line of the selected text, wrapped, and grows th
   expect(ui.rows['notes-keeping-select']).toBe(8)
   const box = await $.ui.mount({ ...SELECT_PANE, surface: 'terminal' })
   const quoted = (await box.findAll({ type: 'Text' })).filter(text => text.text.includes('First line'))
-  expect(quoted.map(text => text.text)).toEqual([`[AI_AGENT] ${picked}`])
+  expect(quoted.map(text => text.text)).toEqual([`"${picked}"`])
   expect(quoted[0]?.props.wrap).toBe('wrap')
   await box.unmount()
 })
@@ -1387,7 +1391,7 @@ test('a reply box on a very long selection stops growing at 12 rows; the rest sc
   await menu.unmount()
   expect(ui.rows['notes-keeping-select']).toBe(12)
   const box = await $.ui.mount({ ...SELECT_PANE, surface: 'terminal' })
-  expect((await box.findAll({ type: 'Text' })).some(text => text.text === `[AI_AGENT] ${picked}`)).toBe(true)
+  expect((await box.findAll({ type: 'Text' })).some(text => text.text === `"${picked}"`)).toBe(true)
   await box.unmount()
 })
 
@@ -1441,7 +1445,7 @@ test('the text a closed dock leaves under the kept selection does not raise the 
   selection = 'ok received'
   await clock.advance(1200)
   const pane = await $.ui.mount({ ...SELECT_PANE, surface: 'terminal' })
-  await pane.press({ key: 'dismiss' })
+  await pane.press({ key: 'keep' })
   await pane.unmount()
   selection = '[USER] Appr'
   await clock.advance(1200)
@@ -1556,9 +1560,10 @@ test('the panel is the waiting notes and the kept texts: no tab, no todo list, n
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await run($, 'show')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.findAll({ type: 'Button' })).map(button => [button.key, button.props.hotkey])).toEqual([['send', 's']])
+  expect((await pane.findAll({ type: 'Button' })).map(button => [button.key, button.props.hotkey])).toEqual([])
   const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text)
-  expect(texts).toContain('Queued replies (0)')
+  expect(texts.at(-1)).toBe('Esc Close')
+  expect(texts).toContain('Notes waiting (0)')
   expect(texts).toContain('Kept (0)')
   expect(texts).toContain('[AI_AGENT] a fact')
   expect(texts).not.toContain('Ship it')
@@ -1595,7 +1600,7 @@ test('the todo command lists the todos of the store and of the notes file, and s
   expect((await run($, 'todo')).text).toMatch(/^In the notes file:/)
 })
 
-test('the queue view lists every queued reply in its own editable field, removes one, and s sends them all', async ($, on) => {
+test('the panel lists every waiting note in its own editable field, removes one, and s moves them all into the prompt', async ($, on) => {
   let selection = 'First question'
   const fs: Fs = { [BOUND]: NOTES }
   const { ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => selection)
@@ -1605,19 +1610,28 @@ test('the queue view lists every queued reply in its own editable field, removes
   selection = 'Second question'
   await run($, 'reply two')
   const hint = await $.ui.mount({ ...HINT, surface: 'terminal' })
-  await hint.press({ key: 'edit-queue' })
+  // The status line counts the notes, so the line under the prompt repeats nothing.
+  expect((await hint.findAll({ type: 'Button' })).map(button => button.key)).toEqual(['notes-toggle'])
+  expect(ui.status.at(-1)).toBe('2 notes go out with your next message')
+  await hint.press({ key: 'notes-toggle' })
   expect(ui.opened.at(-1)).toEqual({ id: 'notes-keeping', focus: true })
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect(await pane.find({ type: 'Text', text: 'Queued replies (2)' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: 'Notes waiting (2)' })).toBeDefined()
   expect((await pane.find({ key: 'reply:0' }))?.props).toMatchObject({ value: 'one' })
   expect((await pane.find({ key: 'reply:1' }))?.props).toMatchObject({ value: 'two' })
+  expect((await pane.find({ key: 'reply:1' }))?.props.label).toBeUndefined()
+  const drawn = (await pane.findAll({ type: 'Text' })).map(found => found.text)
+  expect(drawn).toContain('"First question"')
+  expect(drawn).toContain('go out with your next message')
+  expect(drawn.join('\n')).not.toMatch(/\[AI_AGENT\]|[Qq]ueue|[Rr]epl(y|ies)/)
+  expect(drawn.at(-1)).toBe('Esc Close')
   await pane.input({ key: 'reply:1', text: 'two, reworded' })
   expect((await pane.find({ key: 'reply:1' }))?.props).toMatchObject({ value: 'two, reworded' })
   await pane.press({ key: 'remove:0' })
-  expect(ui.status.at(-1)).toBe('notes: 1 reply queued, sent with your next message. Ctrl+q: edit, remove, send')
+  expect(ui.status.at(-1)).toBe('1 note goes out with your next message')
   expect((await pane.find({ key: 'reply:0' }))?.props).toMatchObject({ value: 'two, reworded' })
   expect(await pane.find({ key: 'reply:1' })).toBeUndefined()
-  expect((await pane.find({ key: 'send' }))?.props).toMatchObject({ hotkey: 's' })
+  expect((await pane.find({ key: 'send' }))?.props).toMatchObject({ hotkey: 's', label: 'Move to prompt' })
   ui.isFillable = false
   await pane.press({ key: 'send' })
   expect(await pane.find({ key: 'reply:0' })).toBeDefined()
@@ -1625,8 +1639,7 @@ test('the queue view lists every queued reply in its own editable field, removes
   await pane.press({ key: 'send' })
   expect(ui.fills.at(-1)).toEqual({ text: '[AI_AGENT] Second question\n[USER] two, reworded', mode: 'insert' })
   expect(fs[BOUND]).toContain(`[AI_AGENT] Second question${anchor('row-1', 2)}\n[USER] two, reworded`)
-  expect(await pane.find({ type: 'Text', text: 'No replies queued.' })).toBeDefined()
-  expect(await hint.find({ key: 'send-queue' })).toBeUndefined()
+  expect(await pane.find({ type: 'Text', text: 'No note waits.' })).toBeDefined()
   await hint.unmount()
   await pane.unmount()
 })
@@ -1932,7 +1945,7 @@ test('the panel opens on a "Not picked up" group listing each item past 5 minute
   const at = (await texts()).indexOf('Not picked up by firstmate (1)')
   expect(at).toBeGreaterThan(-1)
   expect((await texts())[at + 1]).toBe('  answer decide-x: yes · recorded 12m ago')
-  expect((await texts()).indexOf('Queued replies (0)')).toBeGreaterThan(at)
+  expect((await texts()).indexOf('Notes waiting (0)')).toBeGreaterThan(at)
   expect((await texts()).some(text => text.includes('Ship the bridge'))).toBe(false)
   bridge.picked[R1] = '2026-10-26T02:00:00Z'
   await clock.advance(5_000)
@@ -2521,7 +2534,7 @@ test('marked assistant text keeps source lines and nested indentation at wide an
       'Next step.',
     ])
     expect((await row.find({ key: 'note-line:3' }))?.props.marginLeft).toBe(2)
-    expect((await row.find({ type: 'Text', text: 'Waiting item' }))?.props.color).toBe('magenta')
+    expect((await row.findAll({ type: 'Button' })).map(button => button.text)).toEqual(['- Waiting item [note sent]'])
     await row.unmount()
   }
 })
@@ -2549,17 +2562,16 @@ test('a noted multi-line selection keeps its exact text: one run per line, no ad
   const row = await $.ui.mount(reply('row-1', source))
   const drawn = await row.drawn()
   const body = (drawn as unknown as { children: unknown[] }).children[1]
-  expect(screen(body).replace(/^ +$/gm, '')).toBe(source)
+  expect(screen(body).replace(/^ +$/gm, '')).toBe(source.replace('- second item', '- second item [note sent]'))
   // A noted line is one Button, so the engine wraps it as one run of text.
-  expect((await row.findAll({ type: 'Button' })).map(button => button.text)).toEqual(['First line of my_var here.', '- second item'])
-  expect((await row.findAll({ type: 'Text', text: /my_var|second item/ })).filter(text => text.props.color === 'magenta').map(text => text.text)).toEqual([
-    'line of my_var here.',
-    'second item',
-  ])
+  expect((await row.findAll({ type: 'Button' })).map(button => button.text)).toEqual(['First line of my_var here.', '- second item [note sent]'])
+  // A sent note is told by its mark, not by a color.
+  expect((await row.findAll({ type: 'Text' })).filter(text => text.props.color === 'magenta')).toEqual([])
+  expect((await row.find({ type: 'Text', text: ' [note sent]' }))?.props.dimColor).toBe(true)
   await row.unmount()
 })
 
-test('with many notes on one reply, every one, multi-line included, is drawn red or listed, and a click opens it', async ($, on) => {
+test('with many notes on one reply, every one, multi-line included, is marked or listed, and a click opens it', async ($, on) => {
   const source = [
     'Check the [config] file first.',
     'Then restart it.',
@@ -2590,15 +2602,21 @@ test('with many notes on one reply, every one, multi-line included, is drawn red
   const buttons = await row.findAll({ type: 'Button' })
   const opens = buttons.map(button => String(button.key).split(':')[1])
   expect([...new Set(opens)].sort()).toEqual(['aaaa', 'bbbb', 'cccc', 'dddd', 'eeee'])
-  const red = (await row.findAll({ type: 'Text' })).filter(text => text.props.color === 'magenta').map(text => text.text)
-  expect(red).toEqual(['the [config] file first.', 'Then restart', 'quick', 'brown fox', 'this:', 'and wait'])
+  // One mark for each note, behind its last words.
+  expect(buttons.filter(button => String(button.key).startsWith('note:')).map(button => button.text)).toEqual([
+    'Check the [config] file first.',
+    'Then restart [note sent] it.',
+    'The quick [note sent] brown fox [note sent] jumps.',
+    'Run this:',
+    'and wait [note sent].',
+  ])
   // A line opens its first note; each other note on it has its own button below.
   const also = buttons.filter(button => String(button.key).startsWith('also:'))
-  expect(also.map(button => button.text)).toEqual(['also: brown fox', 'also: brown fox'])
+  expect(also.map(button => button.text)).toEqual(['also: brown fox [note sent]', 'also: brown fox [note sent]'])
   await row.press({ key: String(also[1]?.key) })
   await row.unmount()
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect(await pane.find({ type: 'Text', text: '[USER] on cccc' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: 'on cccc' })).toBeDefined()
   await pane.unmount()
 })
 
@@ -2625,7 +2643,7 @@ test('marked assistant text preserves spaces beside the selected text', async ($
   await flush()
 
   const row = await $.ui.mount(reply('row-1', 'The quick brown fox jumps.'))
-  expect((await row.findAll({ type: 'Button' })).map(button => button.text)).toEqual(['The quick brown fox jumps.'])
+  expect((await row.findAll({ type: 'Button' })).map(button => button.text)).toEqual(['The quick brown fox [note sent] jumps.'])
   await row.unmount()
 })
 
@@ -2656,15 +2674,16 @@ test('a reply to text selected in an assistant row marks that text as a link in 
 
   const queued = await $.ui.mount(reply('row-1', source))
   expect((await queued.find({ type: 'Text', text: 'brown fox' }))?.props.color).toBe('magenta')
+  expect((await queued.find({ type: 'Text', text: ' [note waiting]' }))?.props.bold).toBe(true)
   const noteKey = (await queued.findAll({ type: 'Button' })).find(button => button.key?.startsWith('note:'))?.key ?? ''
   const id = noteKey.split(':')[1]
   // The drawing replaces the engine's, gutter included: the reply's bullet on its first block, two blanks on the others.
   expect(await queued.find({ type: 'Text', text: '⏺ ' })).toBeDefined()
   await queued.press({ key: noteKey })
   const queuedNote = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await queuedNote.find({ key: 'note:reply' }))?.props).toMatchObject({ value: 'Too slow', submitLabel: 'update note' })
+  expect((await queuedNote.find({ key: 'note:reply' }))?.props).toMatchObject({ value: 'Too slow', submitLabel: 'save' })
   await queuedNote.input({ key: 'note:reply', text: 'Much too slow' })
-  expect(ui.toasts.at(-1)).toBe('Queued note updated.')
+  expect(ui.toasts.at(-1)).toBe('Note saved.')
   await queuedNote.unmount()
   await queued.unmount()
   const later = await $.ui.mount(reply('row-1', source, false))
@@ -2681,17 +2700,18 @@ test('a reply to text selected in an assistant row marks that text as a link in 
   expect(sections(fs[BOUND] ?? '').chat).toBe(`[AI_AGENT] brown fox <!-- note:${id} row:row-1 at:0 -->\n[USER] Much too slow\n\n[USER] carry on`)
 
   const row = await $.ui.mount(reply('row-1', source))
-  expect((await row.find({ type: 'Text', text: 'brown fox' }))?.props.color).toBe('magenta')
+  expect((await row.findAll({ type: 'Text' })).filter(text => text.props.color === 'magenta')).toEqual([])
+  expect((await row.find({ type: 'Text', text: ' [note sent]' }))?.props.dimColor).toBe(true)
   await row.press({ key: noteKey })
   expect(ui.opened.at(-1)).toEqual({ id: 'notes-keeping', focus: true })
   await row.unmount()
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect(await pane.find({ type: 'Text', text: '[AI_AGENT] brown fox' })).toBeDefined()
-  expect(await pane.find({ type: 'Text', text: '[USER] Much too slow' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: '"brown fox"' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: 'Much too slow' })).toBeDefined()
   expect(await pane.find({ key: 'note:reply' })).toBeUndefined()
   expect((await pane.find({ key: 'view:back' }))?.props).toMatchObject({ hotkey: 'b' })
   await pane.press({ key: 'view:back' })
-  expect(await pane.find({ type: 'Text', text: 'Queued replies (0)' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: 'Notes waiting (0)' })).toBeDefined()
   expect(await pane.find({ key: 'view:back' })).toBeUndefined()
   await pane.unmount()
 })
@@ -2704,7 +2724,7 @@ test('a resumed session marks the rows its notes file anchors as soon as it star
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   const row = await $.ui.mount(reply('row-1', 'The quick brown fox jumps.'))
-  expect((await row.find({ type: 'Text', text: 'brown fox' }))?.props.color).toBe('magenta')
+  expect(await row.find({ type: 'Text', text: ' [note sent]' })).toBeDefined()
   expect(await row.find({ key: 'note:k3x9:1' })).toBeDefined()
   await row.unmount()
 })
@@ -2735,7 +2755,7 @@ test('a command missing what it needs says so and writes nothing: reply with no 
   expect(commits(git)).toEqual([])
   expect((await run($, 'replies')).text).toBeUndefined()
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect(await pane.find({ type: 'Text', text: 'Queued replies (0)' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: 'Notes waiting (0)' })).toBeDefined()
   await pane.unmount()
 })
 
@@ -2765,15 +2785,16 @@ test('send with a prompt box that refuses the fill keeps every reply queued and 
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
   ui.isFillable = false
   await pane.press({ key: 'send' })
-  expect(ui.toasts).toContain('The prompt box cannot take the replies now; they stay queued.')
+  expect(ui.toasts).toContain('The prompt box cannot take the notes now; they still wait.')
   expect((await pane.find({ key: 'reply:0' }))?.props).toMatchObject({ value: 'one' })
-  expect(await pane.find({ type: 'Text', text: 'Queued replies (1)' })).toBeDefined()
+  expect(await pane.find({ type: 'Text', text: 'Notes waiting (1)' })).toBeDefined()
   expect(sections(fs[BOUND] ?? '').chat).not.toContain('Question one')
   await pane.unmount()
 })
 
+const LISTS = { [`${DIR}/.lists/lists.sqlite`]: 'a database' }
 const PREVIOUS: Previous[] = [
-  { id: 'n7', at: new Date(2026, 9, 24, 9).getTime(), title: 'export half done', open: 12, kept: 5, waiting: 0 },
+  { id: 'n7', at: new Date(2026, 9, 26, 9, 5).getTime(), title: 'export half done', open: 12, kept: 5, waiting: 0 },
   { id: '2026-10-20-09-00-firstmate-aaaaaaaa', at: new Date(2026, 9, 20, 9).getTime(), title: 'import guide', open: 3, kept: 0, waiting: 0 },
 ]
 const START = { cwd: ROOT, surface: 'terminal', isInteractive: true } as const
@@ -2813,7 +2834,7 @@ test('a new conversation shows the previous notes of its directory until the fir
   await clock.advance(1200)
 
   const text = await bandText($)
-  for (const shown of ['Previous notes in firstmate', 'Sat 24 Oct', 'export half done', '12 open · 5 kept', 'Tue 20 Oct', 'import guide', '3 open', 'load 1', 'show older notes']) expect(text).toContain(shown)
+  for (const shown of ['Previous notes in firstmate', 'Today 09:05', 'export half done', '12 open, 5 kept', 'Tue 20 Oct ', 'import guide', '3 open', 'load 1', 'show older notes']) expect(text).toContain(shown)
   expect(text).not.toContain('0 kept')
   expect(previous.calls).toEqual([['notes', 'list', '--json', '--session', SESSION]])
 
@@ -2830,6 +2851,43 @@ test('a new conversation shows the previous notes of its directory until the fir
   await clock.advance(1200)
   expect(await bandText($)).not.toContain('Previous notes')
   expect(previous.calls).toHaveLength(1)
+})
+
+test('what a load brought stands above the prompt until the next message; an unload takes it away', async ($, on) => {
+  const { held } = engine(on, { ...LISTS })
+  engineDraws(on)
+  submitting(on)
+  let after: Loaded | null = null
+  on('tool.call', (_$, e) => {
+    if (JSON.stringify(e).includes('load')) held.loaded = after
+    return { result: {} }
+  })
+  const bash = (command: string, loaded = after) => {
+    after = loaded
+    return $.tool.call({ tool: 'Bash', command })
+  }
+  // A load of an earlier run of this conversation is not news.
+  held.loaded = { id: 3, at: 0, title: 'old load', todos: ['Old todo'], kept: [], notes: [] }
+  await $.session.start(START)
+  await submit($, 'load 1')
+  await bash('git status')
+  expect(await bandText($)).not.toContain('Loaded')
+  // A load that failed.
+  await bash('notes-keeping notes load 9', held.loaded)
+  expect(await bandText($)).not.toContain('Loaded')
+  const brought = { id: 4, at: 0, title: 'export work', todos: ['Export button', 'Get test data'], kept: ['Deploys run from main only.'], notes: ['Is that per user?'] }
+  await bash("'/opt/nk/bin/notes-keeping' notes load 1 --session x", brought)
+  const text = await bandText($)
+  for (const shown of ['Loaded:', 'export work', 'Say \\"unload it\\" to undo.', 'Todo', 'Get test data', 'Kept', 'Deploys run from main only.', 'Note', 'Is that per user?', 'goes out with your next message']) expect(text).toContain(shown)
+  await submit($, 'go on')
+  expect(await bandText($)).not.toContain('Loaded')
+  await bash('git status')
+  expect(await bandText($)).not.toContain('Loaded')
+
+  await bash('notes-keeping notes load 1', { ...brought, id: 5, todos: ['1', '2', '3', '4', '5'] })
+  expect(await bandText($)).toContain('  ... 2 todos, 1 kept text, 1 note more')
+  await bash('notes-keeping notes unload', null)
+  expect(await bandText($)).not.toContain('Loaded')
 })
 
 test('the previous notes are offered again after /clear, for the new conversation', async ($, on) => {
@@ -2895,8 +2953,6 @@ test('no previous notes draw nothing and tell the agent nothing; a failed look i
   expect(previous.calls).toHaveLength(2)
 })
 
-const LISTS = { [`${DIR}/.lists/lists.sqlite`]: 'a database' }
-
 test('each message carries what others changed in the todo list, once', async ($, on) => {
   const sent = submitting(on)
   const { previous, held } = engine(on, { ...LISTS })
@@ -2946,10 +3002,11 @@ test('the panel lists the waiting notes and the kept texts of the store; remove 
   const { held, ui, clock } = engine(on, { ...LISTS, [BOUND]: NOTES }, { [`session:${SESSION}`]: BOUND })
   engineDraws(on)
   held.open = 12
+  held.stuck = 1
   held.notes.push({ id: 1, quote: 'CSV', text: 'or JSON?', row: null, at: null, session: SESSION, isGone: false })
   held.kept.push({ id: 1, text: 'Deploys run from main only.', isGone: false })
   await $.session.start(START)
-  expect(ui.status.at(-1)).toBe('notes: 12 open · 1 reply queued, sent with your next message. Ctrl+q: edit, remove, send')
+  expect(ui.status.at(-1)).toBe('1 note goes out with your next message · 12 open, 1 stuck')
   await run($, 'replies')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
   expect((await pane.find({ key: 'reply:0' }))?.props).toMatchObject({ value: 'or JSON?' })
@@ -2965,7 +3022,7 @@ test('the panel lists the waiting notes and the kept texts of the store; remove 
   expect(await pane.find({ type: 'Text', text: 'Deploys run from main only.' })).toBeDefined()
 
   await pane.press({ key: 'remove:0' })
-  expect(ui.status.at(-1)).toBe('notes: 12 open')
+  expect(ui.status.at(-1)).toBe('12 open, 1 stuck')
   await pane.press({ key: 'undo' })
   await pane.input({ key: 'reply:0', text: 'JSON please' })
   expect(held.notes[0]).toMatchObject({ text: 'JSON please', isGone: false })
@@ -2994,6 +3051,26 @@ test('a waiting note of the store goes out in the text of the next message, from
   await submit($, 'three')
   const quoted = '[AI_AGENT] CSV\n[USER] or JSON?\n\n'
   expect(sent.map(row => row.text)).toEqual(['a task ended', `${quoted}one`, `${quoted}two`, 'three'])
+})
+
+test('a selection that runs over a mark holds the words of the reply alone', async ($, on) => {
+  let selection = 'fox [note waiting] jumps\nover [note\n  sent] it'
+  const { held, clock } = engine(on, {}, {}, () => selection)
+  engineDraws(on)
+  await $.session.start(START)
+  await run($, 'reply how high?')
+  expect(held.notes).toMatchObject([{ quote: 'fox jumps\nover it' }])
+  selection = 'the dog [note sent]'
+  clipboard.text = selection
+  // The first read after the note closed its pane counts as answered.
+  await clock.advance(600)
+  selection = 'the lazy dog [note sent]'
+  clipboard.text = selection
+  await clock.advance(1200)
+  const menu = await $.ui.mount({ ...SELECT_PANE, surface: 'terminal' })
+  await menu.press({ key: 'keep' })
+  await menu.unmount()
+  expect(held.kept).toMatchObject([{ text: 'the lazy dog' }])
 })
 
 test('a bullet of a reply can be noted and kept', async ($, on) => {
@@ -3030,7 +3107,7 @@ test('when the store refuses, a reply still goes out with the next message and a
   await $.session.start(START)
   previous.error = 'notes-keeping: database is locked'
   await run($, 'reply my words')
-  expect(ui.toasts.at(-1)).toBe('The reply is queued, but only until this session ends: database is locked')
+  expect(ui.toasts.at(-1)).toBe('The note waits, but only until this session ends: database is locked')
   await submit($, 'go')
   expect(sent.at(-1)?.text).toBe('[AI_AGENT] Question one\n[USER] my words\n\ngo')
 

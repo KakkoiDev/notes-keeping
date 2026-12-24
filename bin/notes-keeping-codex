@@ -7,8 +7,9 @@ import { createHash, randomUUID } from 'node:crypto'
 
 import { commandDenial, denial } from '../hooks/guard'
 import { FILE_VERBS, UsageError, complain, extraArgument, help, report, wrongVerb } from '../hooks/help'
+import type { Held } from '../hooks/lists'
 import { create, fileName, logsHint, projectName, sections } from '../hooks/notes'
-import { listCommands, offerContext, offerLines } from '../hooks/offer'
+import { isLoad, listCommands, loadedLines, offerContext, offerLines } from '../hooks/offer'
 import { isInNotes } from '../hooks/real'
 import { context, markOf, type Status } from '../hooks/todo'
 import type { Offer } from '../types'
@@ -27,6 +28,8 @@ type Binding = { version: 1; path: string; sessionId: string; realCwd: string; g
 type EngineResult = { ok: boolean; saved: boolean; committed: boolean; notified: boolean; replayed: boolean; message: string; warnings: string[] }
 
 const statuses = new Set<Status>(['todo', 'in-progress', 'done', 'declined', 'blocked', 'paused'])
+// How long after a load its hook runs at most.
+const JUST_NOW_MS = 60_000
 const marks: Record<string, Status> = { '[ ]': 'todo', '[~]': 'in-progress', '[x]': 'done', '[-]': 'declined', '[!]': 'blocked', '[/]': 'paused' }
 
 function fail(message: string, code = 2): never {
@@ -254,11 +257,14 @@ function hook(): void {
   const event = String(input.hook_event_name ?? '')
   const told: string[] = []
 
-  // What one command on this conversation prints. A failure is told to the user and prints nothing.
+  // What one command on this conversation prints. What it says on stderr is told to the user; a failure prints nothing.
   const lists = (...args: string[]): string => {
     const command = [...args, '--session', id]
     const done = spawnSync(join(dirname(executable()), 'notes-keeping-lists'), command, { cwd, encoding: 'utf8', timeout: 8_000 })
-    if (done.status === 0) return done.stdout.trim()
+    if (done.status === 0) {
+      if (done.stderr.trim() !== '') told.push(done.stderr.trim())
+      return done.stdout.trim()
+    }
     told.push((done.stderr || String(done.error ?? 'notes-keeping: the command failed')).trim().split('\n')[0]!)
     return ''
   }
@@ -276,6 +282,13 @@ function hook(): void {
     const reason = toolDenial(input, cwd)
     if (reason !== undefined) answer({ hookSpecificOutput: { hookEventName: event, permissionDecision: 'deny', permissionDecisionReason: reason } })
     return
+  }
+  if (event === 'PostToolUse') {
+    if (!isLoad(String(input.tool_input?.command ?? ''))) return
+    const { loaded } = JSON.parse(changed('notes', 'show', '--json') || '{"loaded":null}') as Pick<Held, 'loaded'>
+    // This hook also runs after a command that failed, when an earlier load is still the last one.
+    if (loaded !== null && Date.now() - loaded.at < JUST_NOW_MS) told.push(...loadedLines(loaded))
+    return answer({})
   }
   if (event === 'Stop') {
     // It already continues after a Stop hook: it is left to finish.
@@ -299,8 +312,8 @@ function hook(): void {
   if (process.env.NOTES_KEEPING_OFFER !== 'off' && !isExec(input.transcript_path)) {
     const offer = JSON.parse(lists('notes', 'list', '--json') || 'null') as Offer | null
     if (offer !== null && offer.notes.length > 0) {
-      told.push(...offerLines(offer, basename(cwd), 'or just go on'))
-      parts.push(offerContext(offer, command, id))
+      told.push(...offerLines(offer, basename(cwd), 'or just go on', Date.now()))
+      parts.push(offerContext(offer, command, id, Date.now()))
     }
   }
   answerContext(parts)

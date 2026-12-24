@@ -135,14 +135,15 @@ try:
     keys(b'\x1b[C')
     time.sleep(0.2)
     keys(b'n')
-    expect(b'Ctrl+S')
-    keys(b'Synthetic\x1b[D\x1b[1;5C\x1b[3~ not')
-    expect(b'not')
+    shown = expect(b'Ctrl+J')
+    assert b'Note for:' in shown and b"this pane's conversation" in shown, shown
+    keys(b'Synthetic\x1b[1;5C\x1b[3~ nte')
+    expect(b'nte')
     keys(b'\x1b')
-    expect(b'Abandon these draft edits?')
+    expect(b'Drop this note?')
     keys(b'n')
-    expect(b'Continuing edit.')
-    keys(b'e\x13')
+    expect(b'Ctrl+J')
+    keys(b'\x1b[D\x1b[Do\r')
     until_closed()
     assert not copy_log.exists(), 'direct capture ran the normal copy command'
     assert not tmux('list-buffers', '-F', '#{buffer_name}'), 'direct capture added a paste buffer'
@@ -165,11 +166,23 @@ try:
 
     # Without a selection the popup lists the waiting notes and the kept texts.
     shown = open_popup(b'Close')
-    for part in (b"this pane's conversation", b'0 open todos', b'1 note waiting', b'NOTES WAITING', b'KEPT', b'Synthetic note', selected.encode()):
+    for part in (b'Notes waiting (1)', b'goes out with your next message', b'Kept (1)', b'Synthetic note', selected.encode()):
         assert part in shown, (part, shown)
+    assert b'conversation' not in shown and b'Undo' not in shown, shown
+    # e opens the note with its text; the list comes back with what was saved.
+    keys(b'e')
+    expect(b'Ctrl+J')
+    keys(b' two\nlines\r')
+    expect(b'Synthetic note two lines')
+    assert held('selected01-fixture')['notes'][0]['text'] == 'Synthetic note two\nlines'
+    keys(b'e')
+    expect(b'Ctrl+J')
+    keys(b'\x7f' * len(' two\nlines') + b'\r')
+    expect(b'Close')
+    assert held('selected01-fixture')['notes'][0]['text'] == 'Synthetic note'
     keys(b'x')
-    shown = expect(b'Removed.')
-    assert b'No note waits.' in shown and b'0 notes waiting' in shown, shown
+    shown = expect(b'Close')
+    assert b'Removed.' in shown and b'No note waits.' in shown and b'Notes waiting (0)' in shown and b'Undo' in shown, shown
     assert held('selected01-fixture')['notes'] == [] and len(held('selected01-fixture')['kept']) == 1
     keys(b'u')
     expect(b'Restored.')
@@ -221,13 +234,16 @@ try:
     shown = pick()
     assert b'selected fixture URI' in shown and b"this pane's conversation" in shown, shown
     keys(b'n')
-    expect(b'Ctrl+S')
+    expect(b'Ctrl+J')
     keys(b'x' * 4001 + b'\x13')
     expect(b'4,000 characters')
-    keys(b'n' + b'\x7f' * 4001 + b'Is that per user?\x13')
+    # A pasted line end is no Enter.
+    keys(b'\x7f' * 4001 + b'\x1b[200~Is that\rper user?\x1b[201~')
+    expect(b'per user?')
+    keys(b'\r')
     until_closed()
     notes = held('in-pane')['notes']
-    assert [(note['quote'], note['text']) for note in notes] == [(selected, 'Is that per user?')], notes
+    assert [(note['quote'], note['text']) for note in notes] == [(selected, 'Is that\nper user?')], notes
     assert not copy_log.exists() and tmux('list-buffers', '-F', '#{buffer_name}') == buffers, 'a marked range was copied'
 
     pick()
