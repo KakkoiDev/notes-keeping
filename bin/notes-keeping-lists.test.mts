@@ -1,6 +1,6 @@
 import { afterEach, expect, setDefaultTimeout, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -387,4 +387,106 @@ test('a store from before previous notes existed is upgraded in place', () => {
       PRAGMA user_version = 1;`)
   }
   expect(f.json({ cwd, session: 'new' }, 'notes', 'load', 'n1').todos).toMatchObject([{ id: 'abc1234', title: 'Survives' }])
+})
+
+test('context --full prints the list a resumed conversation works on, and nothing when it has none', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  const [old, now] = [{ cwd, session: 'old' }, { cwd, session: 'now' }]
+  expect(f.run(now, 'context', '--full')).toMatchObject({ code: 0, out: '' })
+  expect(f.run(now, 'context', '--changes')).toMatchObject({ code: 0, out: '' })
+  f.json(old, 'todo', 'add', '--title', 'Loaded one')
+  f.run(now, 'notes', 'load')
+  f.json(now, 'todo', 'add', '--title', 'Own one')
+  const { out } = f.run(now, 'context', '--full')
+  expect(out).toContain('Loaded one')
+  expect(out).toContain('Own one')
+  expect(f.run(now, 'context').code).toBe(2)
+  expect(f.run(now, 'context', '--full', '--changes').code).toBe(2)
+  expect(f.run({ cwd }, 'context', '--full').code).toBe(2)
+})
+
+test('context --changes tells once what others changed in the list, never what the conversation did itself', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  const [old, now, terminal] = [{ cwd, session: 'old' }, { cwd, session: 'now' }, { cwd }]
+  const [a, b] = ['Task A', 'Task B'].map(title => f.json(old, 'todo', 'add', '--title', title).id)
+  f.run(now, 'notes', 'load')
+  const own = f.json(now, 'todo', 'add', '--title', 'Task C').id
+  f.json(now, 'todo', 'set', b, 'working')
+  expect(f.run(now, 'context', '--changes').out).toBe('')
+
+  f.json(old, 'todo', 'set', a, 'working')
+  f.json(old, 'todo', 'set', a, 'done')
+  f.json(terminal, 'todo', 'set', own, 'stuck', '--reason', 'waiting for data')
+  f.json({ cwd: f.dir('other'), session: 'far' }, 'todo', 'add', '--title', 'Not in this list')
+  expect(f.run(now, 'context', '--changes').out).toBe(`${a}  done  Task A\n${own}  stuck  Task C (waiting for data)\n`)
+  expect(f.run(now, 'context', '--changes').out).toBe('')
+
+  f.json(old, 'todo', 'set', a, 'working')
+  f.run(now, 'context', '--full')
+  expect(f.run(now, 'context', '--changes').out).toBe('')
+})
+
+test('turn-end reminds once per change: a title older than the todos, and what is still marked working', () => {
+  const f = fixture()
+  const cwd = f.dir('app')
+  const [now, other] = [{ cwd, session: 'now' }, { cwd, session: 'other' }]
+  const remind = () => f.run(now, 'turn-end').out
+  expect(f.run(now, 'turn-end')).toMatchObject({ code: 0, out: '' })
+  expect(f.run({ cwd }, 'turn-end').code).toBe(2)
+
+  const { id } = f.json(now, 'todo', 'add', '--title', 'Write the guide')
+  const untitled = remind()
+  expect(untitled).toContain('notes title TEXT')
+  expect(untitled).toContain(`notes-keeping is '${cli}'. Add --session now`)
+  expect(untitled).not.toContain('todo set')
+  expect(remind()).toBe('')
+
+  f.json(now, 'todo', 'set', id, 'working')
+  f.json(now, 'notes', 'title', 'guide started')
+  const working = remind()
+  expect(working).toContain(`${id}  Write the guide`)
+  expect(working).toContain('todo set ID done')
+  expect(working).not.toContain('notes title')
+  expect(remind()).toBe('')
+
+  f.json(now, 'todo', 'set', id, 'done')
+  f.json(now, 'notes', 'title', 'guide written')
+  expect(remind()).toBe('')
+
+  f.run(other, 'notes', 'load')
+  f.json(other, 'todo', 'set', id, 'working')
+  f.json(now, 'todo', 'add', '--title', 'Print the guide')
+  f.json(now, 'notes', 'title', 'printing')
+  expect(remind()).toBe('')
+})
+
+test("the plugin's command hooks: the whole list after a resume or a compaction, the reminder at the end of a turn", () => {
+  const f = fixture()
+  const plugin = join(import.meta.dir, '..')
+  const { hooks } = JSON.parse(readFileSync(join(plugin, 'hooks', 'hooks.json'), 'utf8'))
+  const cwd = f.dir('app')
+  const env = { ...f.env(), CLAUDE_PLUGIN_ROOT: plugin }
+  const fire = (event: string, more: object = {}) => {
+    const stdin = Buffer.from(JSON.stringify({ hook_event_name: event, session_id: 'now', ...more }))
+    const done = Bun.spawnSync(['sh', '-c', hooks[event][0].hooks[0].command], { cwd, env, stdin })
+    expect([event, done.exitCode, done.stderr.toString()]).toEqual([event, 0, ''])
+    return done.stdout.toString()
+  }
+  expect(fire('Stop') + fire('SessionStart')).toBe('')
+  expect(existsSync(join(f.root, 'notes', '.lists'))).toBe(false)
+
+  const { id } = f.json({ cwd, session: 'now' }, 'todo', 'add', '--title', 'Write the guide')
+  expect(fire('Stop', { stop_hook_active: true })).toBe('')
+  const { hookSpecificOutput: end } = JSON.parse(fire('Stop'))
+  expect(end.hookEventName).toBe('Stop')
+  expect(end.additionalContext).toContain('notes title TEXT')
+  expect(fire('Stop')).toBe('')
+
+  const { hookSpecificOutput: whole } = JSON.parse(fire('SessionStart', { source: 'compact' }))
+  expect(whole.hookEventName).toBe('SessionStart')
+  expect(whole.additionalContext).toContain(`${id}  new  Write the guide`)
+  expect(whole.additionalContext).toContain(`'${cli}' todo set ID working|stuck|done|dropped [--reason TEXT] --session now`)
+  expect(hooks.SessionStart[0].matcher).toBe('resume|compact')
 })

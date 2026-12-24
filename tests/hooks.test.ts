@@ -122,8 +122,8 @@ function engine(
   // replaceError: when set, every write of the notes file fails with it.
   const mutation = { objectiveError: undefined as string | undefined, replaceError: undefined as string | undefined, objectives: [] as unknown[] }
   const worklist: { tasks: Task[]; requests: Operation[] } = { tasks: [], requests: [] }
-  // What `notes list` answers, the calls it got, and the stderr it fails with.
-  const previous: { notes: Previous[]; more: boolean; calls: string[][]; error: string | undefined } = { notes: [], more: false, calls: [], error: undefined }
+  // What `notes list` and `context --changes` answer, the calls they got, and the stderr they fail with.
+  const previous: { notes: Previous[]; more: boolean; changes: string; calls: string[][]; error: string | undefined } = { notes: [], more: false, changes: '', calls: [], error: undefined }
   const ui: Ui = { panes: new Map(), shown: undefined, opened: [], closed: [], status: [], toasts: [], isPlaced: true, isFocusable: true, fills: [], isFillable: true, draft: '', notices: [], copied: [], copyRefused: undefined, rows: {} }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
@@ -160,8 +160,9 @@ function engine(
     }
     if (e.argv[0]?.endsWith('/notes-keeping-lists')) {
       previous.calls.push(e.argv.slice(1))
-      const { notes, more, error } = previous
-      return { value: { exitCode: error === undefined ? 0 : 1, stdout: JSON.stringify({ notes, more }), stderr: error ?? '', isStdoutTruncated: false, isStderrTruncated: false } }
+      const { notes, more, changes, error } = previous
+      const stdout = e.argv[1] === 'context' ? changes : JSON.stringify({ notes, more })
+      return { value: { exitCode: error === undefined ? 0 : 1, stdout, stderr: error ?? '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (e.argv.at(-1) === '--hook') {
       const request = JSON.parse(e.init?.stdin ?? '{}') as Operation
@@ -942,7 +943,8 @@ test('a fresh session gets no notes on its first prompt', async ($, on) => {
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   head.text = 'first'
   await submit($, 'first')
-  expect(sent.map(row => row.context)).toEqual([undefined])
+  expect(sent).toHaveLength(1)
+  expect((sent[0]?.context ?? []).some(text => text.startsWith('Session notes kept by notes-keeping'))).toBe(false)
 })
 
 // Live, the first prompt of a session reads an empty transcript: its own message is not in it yet.
@@ -4648,4 +4650,50 @@ test('no previous notes draw nothing and tell the agent nothing; a failed look i
   await clock.advance(3000)
   expect(ui.toasts.filter(text => text.includes('database is locked'))).toHaveLength(1)
   expect(previous.calls).toHaveLength(2)
+})
+
+const LISTS = { [`${DIR}/.lists/lists.sqlite`]: 'a database' }
+
+test('each message carries what others changed in the todo list, once', async ($, on) => {
+  const sent = submitting(on)
+  const { previous } = engine(on, { ...LISTS })
+  previous.changes = 'abc1234  done  Write the guide\n'
+  await submit($, 'one')
+  previous.changes = ''
+  await submit($, 'nothing changed')
+  await $.prompt.submit({ text: 'meta', wait: false, isMeta: true, origin: { kind: 'composer' } })
+  expect(previous.calls).toEqual(Array(2).fill(['context', '--changes', '--session', SESSION]))
+  const [one, quiet, meta] = sent.map(row => row.context?.join('\n') ?? '')
+  expect(one).toContain('abc1234  done  Write the guide')
+  expect([quiet, meta]).toEqual(['', ''])
+})
+
+test('without a todo store no message starts a process; a failed read is told and the message still goes', async ($, on) => {
+  const fs: Fs = {}
+  const sent = submitting(on)
+  const { previous, ui } = engine(on, fs)
+  await submit($, 'one')
+  expect(previous.calls).toEqual([])
+  Object.assign(fs, LISTS)
+  previous.error = 'notes-keeping: database is locked'
+  await submit($, 'two')
+  expect(sent.map(row => row.text)).toEqual(['one', 'two'])
+  expect(ui.toasts.filter(text => text.includes('database is locked'))).toHaveLength(1)
+})
+
+test('an agent may not act as the human in a notes-keeping command, nor open the todo store past it', async ($, on) => {
+  engine(on, {})
+  on('tool.call', () => ({ result: {} }))
+  const denied = async (command: string) => JSON.stringify(await $.tool.call({ tool: 'Bash', command })).includes('deny')
+  for (const command of [
+    'notes-keeping todo set abc1234 done --as human',
+    "'/opt/nk/bin/notes-keeping' todo add --title 'a; b' --as=human",
+    `echo '{"kind":"objective","actor":"captain"}' | notes-keeping engine`,
+    `sqlite3 ${DIR}/.lists/lists.sqlite 'DELETE FROM todos'`,
+  ]) expect([command, await denied(command)]).toEqual([command, true])
+  for (const command of [
+    'notes-keeping todo set abc1234 done --as agent:pi',
+    'notes-keeping todo add --title "Ask a human"',
+    'grep -rn "as human" docs',
+  ]) expect([command, await denied(command)]).toEqual([command, false])
 })

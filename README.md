@@ -125,6 +125,7 @@ notes-keeping todo list                 # --all adds the done and dropped ones
   created by its first todo. In a plain terminal the command uses the newest list of the same project.
 - Every worktree of a git repository is the same project. Outside git, the project is the folder.
 - `--as human` or `--as agent:NAME` says who acts. The default is `agent:claude` inside Claude Code, else `human`.
+  In Claude Code, a Bash command of the agent with `--as human` is denied. This stops mistakes, not intent.
 - `--request ID` makes a repeat harmless: the same id answers what it answered the first time.
 - `--json` prints JSON. Exit code 0 means the change is saved, 1 that it was refused, 2 that the command is wrong.
 
@@ -152,6 +153,13 @@ notes-keeping notes title 'export half done, waiting on test data'
 In Claude Code, a new conversation (also after `/clear`) shows the three newest above the prompt until your first
 message, and tells the agent what "load 1" means. A resumed conversation and a `claude -p` run show nothing.
 `NOTES_KEEPING_OFFER=off` hides it: set it for agents a program starts.
+
+A conversation that has a todo list is told, with each message, which of its todos someone else changed since the last
+one. After a resume or a compaction it gets the whole list and the kept texts again. Hooks for other agents can print
+the same with `notes-keeping context --changes` and `notes-keeping context --full`.
+
+When an agent is about to finish, it is reminded if it changed a todo without writing a new title, or left a todo it set
+to `working`. Each change is reminded of once. `notes-keeping turn-end` prints the same for other agents' hooks.
 
 Session notes files written by the panel are listed too, matched by the project's folder name, because that is all
 their file name holds. Loading one reads it once into the store; the file is not changed, and later edits to it are not

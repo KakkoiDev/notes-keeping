@@ -49,6 +49,11 @@ const SCHEMA = [
    CREATE INDEX log_by_list ON log (list, at);
    CREATE TABLE kept (position INTEGER PRIMARY KEY, list INTEGER NOT NULL REFERENCES lists (id), text TEXT NOT NULL);
    CREATE INDEX kept_by_list ON kept (list, position);`,
+  // log.session: the conversation that made the change. sessions.told: the last log row its agent knows about.
+  `ALTER TABLE log ADD COLUMN session TEXT;
+   ALTER TABLE sessions ADD COLUMN told INTEGER NOT NULL DEFAULT 0;`,
+  // reminded: the last log row when its agent was last reminded at the end of a turn.
+  `ALTER TABLE sessions ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0;`,
 ]
 
 // One database, so that a change, its log row and its request id are saved together or not at all.
@@ -133,8 +138,8 @@ function change<T>(db: Database, caller: Caller, command: unknown[], run: () => 
 type Entry = { action: string; list: number; todo?: string; was?: string | null; now?: string | null; reason?: string | null }
 
 function record(db: Database, caller: Caller, { action, list, todo, was, now, reason }: Entry): void {
-  db.run('INSERT INTO log (at, actor, action, list, todo, was, now, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-    [Date.now(), caller.actor, action, list, todo ?? null, was ?? null, now ?? null, reason ?? null])
+  db.run('INSERT INTO log (at, actor, session, action, list, todo, was, now, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    [Date.now(), caller.actor, caller.session ?? null, action, list, todo ?? null, was ?? null, now ?? null, reason ?? null])
 }
 
 function takenIds(db: Database): Set<string> {
@@ -199,6 +204,59 @@ function viewOf(db: Database, list: number, elsewhere = 0): View {
   const todos = todosOf(db, chain)
   const count = (state: State) => todos.filter(todo => todo.state === state).length
   return { title: titleOf(db, chain), todos: todos.filter(isOpen), kept: keptOf(db, chain), done: count('done'), dropped: count('dropped'), elsewhere }
+}
+
+// The agent of this conversation knows about every change so far.
+function tell(db: Database, caller: Caller): void {
+  db.run('UPDATE sessions SET told = (SELECT max(seq) FROM log) WHERE session = ?', [caller.session ?? null])
+}
+
+// What a resumed or compacted conversation works on.
+export function fullContext(db: Database, caller: Caller): View | null {
+  return change(db, caller, ['context.full'], () => {
+    const list = currentList(db, caller)
+    if (list === undefined) return null
+    tell(db, caller)
+    return viewOf(db, list)
+  })
+}
+
+// The todos of the conversation's list that someone else changed since its agent was last told.
+export function changedContext(db: Database, caller: Caller): Todo[] {
+  return change(db, caller, ['context.changes'], () => {
+    const list = currentList(db, caller)
+    if (list === undefined) return []
+    const changed = new Set(chainOf(db, list).flatMap(id => db.query<{ todo: string }, [number, string]>(`
+      SELECT todo FROM log WHERE list = ?1 AND session IS NOT ?2 AND todo IS NOT NULL
+        AND seq > (SELECT told FROM sessions WHERE session = ?2)`).all(id, caller.session!).map(row => row.todo)))
+    if (changed.size === 0) return []
+    tell(db, caller)
+    return todosOf(db, chainOf(db, list)).filter(todo => changed.has(todo.id))
+  })
+}
+
+// What the conversation's agent left open at the end of a turn. Each change is reminded of once.
+// isTitleOld: it changed a todo after it last wrote the title. working: the todos it set to working and left there.
+export function turnEnd(db: Database, caller: Caller): { isTitleOld: boolean; working: Todo[] } {
+  return change(db, caller, ['turn-end'], () => {
+    const nothing = { isTitleOld: false, working: [] }
+    const list = currentList(db, caller)
+    if (list === undefined) return nothing
+    const last = db.query<{ moved: number; titled: number; reminded: number }, [string]>(`
+      SELECT coalesce(max(CASE WHEN todo IS NOT NULL THEN seq END), 0) AS moved,
+        coalesce(max(CASE WHEN action = 'notes.title' THEN seq END), 0) AS titled,
+        (SELECT reminded FROM sessions WHERE session = ?1) AS reminded
+      FROM log WHERE session = ?1`).get(caller.session!)!
+    if (last.moved <= last.reminded) return nothing
+    const mine = new Set(db.query<{ todo: string }, [string, number]>(`
+      SELECT todo FROM log AS own WHERE session = ? AND seq > ? AND seq = (SELECT max(seq) FROM log WHERE todo = own.todo)`)
+      .all(caller.session!, last.reminded).map(row => row.todo))
+    db.run('UPDATE sessions SET reminded = ? WHERE session = ?', [last.moved, caller.session!])
+    return {
+      isTitleOld: last.moved > last.titled,
+      working: todosOf(db, chainOf(db, list)).filter(todo => todo.state === 'working' && mine.has(todo.id)),
+    }
+  })
 }
 
 const STATES: Record<Status, State> = { todo: 'new', 'in-progress': 'working', blocked: 'stuck', paused: 'stuck', done: 'done', declined: 'dropped' }
@@ -321,6 +379,7 @@ export function loadNotes(db: Database, root: string, caller: Caller, id: string
     if (chainOf(db, found).includes(list)) throw new ListError(`${wanted} already continues this conversation`)
     db.run('UPDATE lists SET loaded = ? WHERE id = ?', [found, list])
     record(db, caller, { action: 'notes.load', list, now: `n${found}` })
+    tell(db, caller)
     return viewOf(db, list, elsewhere)
   })
 }
