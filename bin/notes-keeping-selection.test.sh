@@ -43,7 +43,34 @@ env = {**os.environ, 'TERM': 'xterm-256color'}
 env.pop('TMUX', None)
 env.pop('TMUX_PANE', None)
 # A tmux server that an agent started hands the agent's session id to everything it runs.
-server_env = {**env, 'CLAUDE_CODE_SESSION_ID': 'started-tmux'}
+server_env = {**env, 'CLAUDE_CODE_SESSION_ID': 'started-tmux', 'PATH': f'{fixture}/bin:{env["PATH"]}'}
+# The clipboard of the test, never the user's own.
+clipboard = fixture / 'clipboard'
+(fixture / 'bin').mkdir()
+(fixture / 'bin/pbpaste').write_text(f'#!/bin/sh\ncat {shlex.quote(str(clipboard))}\n')
+(fixture / 'bin/pbpaste').chmod(0o755)
+# Stands in for an agent: a prompt box that takes a paste, and logs what Enter sends. As a dialog it takes no text.
+agent = fixture / 'agent.py'
+agent.write_text('''
+import os, sys, tty
+log, kind = sys.argv[1:]
+tty.setraw(0)
+os.write(1, b"\\x1b[?2004h\\x1b[2J\\x1b[Hagent is ready ")
+text = b""
+is_pasting = False
+while True:
+    data = os.read(0, 65536)
+    if b"\\x1b[200~" in data:
+        is_pasting = True
+    text += data
+    if b"\\x1b[201~" in data:
+        is_pasting = False
+    if kind != "dialog":
+        os.write(1, data.replace(b"\\x1b[200~", b"").replace(b"\\x1b[201~", b"").replace(b"\\n", b"\\r\\n"))
+    if not is_pasting and text.endswith(b"\\r"):
+        open(log, "ab").write(text + b"END")
+        text = b""
+''')
 
 def tmux(*args):
     return subprocess.check_output(server_cmd + list(args), env=server_env, text=True).strip()
@@ -278,11 +305,119 @@ try:
     keys(b'i')
     until_closed()
     assert len(held('in-pane')['kept']) == 2
+
+    # n in the list writes a note on the clipboard text, for a program that takes the mouse itself.
+    pane = tmux('new-window', '-P', '-F', '#{pane_id}', '-c', str(fixture), source_command)
+    expect(line.encode())
+    tmux('set-option', '-p', '-t', pane, '@notes-keeping-session', 'sending')
+    clipboard.write_text('')
+    open_popup(b'Close')
+    keys(b'n')
+    expect(b'The clipboard is empty.')
+    assert held('sending')['notes'] == []
+    clipboard.write_text('copied by\nthe agent\n')
+    keys(b'n')
+    shown = expect(b'Ctrl+J')
+    assert b'copied by the agent' in shown, shown
+    keys(b'why?\r')
+    expect(b'Notes waiting (1)')
+    keys(b'n')
+    expect(b'Ctrl+J')
+    keys(b'and this?\r')
+    expect(b'Notes waiting (2)')
+    notes = held('sending')['notes']
+    assert [(note['quote'], note['text']) for note in notes] == [('copied by\nthe agent', 'why?'), ('copied by\nthe agent', 'and this?')], notes
+    # s in a pane where the agent has ended: a shell would run the notes as commands, so it gets nothing.
+    keys(b'q')
+    until_closed('list-popup')
+    buffers = tmux('list-buffers', '-F', '#{buffer_name}')
+
+    def in_pane(command, session='sending'):
+        global pane
+        pane = tmux('new-window', '-P', '-F', '#{pane_id}', '-c', str(fixture), command)
+        if session:
+            tmux('set-option', '-p', '-t', pane, '@notes-keeping-session', session)
+
+    def stand_in(kind):
+        log = fixture / f'{kind}.log'
+        return log, shlex.join(['python3', str(agent), str(log), kind])
+
+    in_pane('PS1="ready> " exec bash --norc --noprofile')
+    expect(b'ready> ')
+    open_popup(b'Close')
+    keys(b's')
+    expect(b'A shell runs in this pane')
+    keys(b'q')
+    until_closed('list-popup')
+    assert tmux('capture-pane', '-p', '-t', pane) == 'ready>', tmux('capture-pane', '-p', '-t', pane)
+    assert held('sending')['notes'] == notes
+    # Where ps tells nothing about the terminal, tmux's own name of the command decides.
+    ps = fixture / 'bin/ps'
+    ps.write_text('#!/bin/sh\nexit 1\n')
+    ps.chmod(0o755)
+    path = os.environ['PATH']
+    os.environ['PATH'] = f'{fixture}/bin:{path}'
+    in_pane('exec sleep 120')
+    until_format('#{pane_current_command}', 'sleep')
+    assert not module.is_shell(server, pane)
+    in_pane('exec bash --norc --noprofile')
+    until_format('#{pane_current_command}', 'bash')
+    assert module.is_shell(server, pane)
+    os.environ['PATH'] = path
+    ps.unlink()
+
+    # A dialog of the agent takes no text: Enter would answer it, so it is not pressed, and the notes wait again.
+    log, command = stand_in('dialog')
+    in_pane(command)
+    expect(b'agent is ready')
+    open_popup(b'Close')
+    keys(b's')
+    expect(b'did not take the notes')
+    keys(b'q')
+    until_closed('list-popup')
+    assert not log.exists() and held('sending')['notes'] == notes, held('sending')
+
+    # The agent of the pane gets the notes as one message, also from copy mode and when a script started it.
+    log, command = stand_in('agent')
+    in_pane(f'bash -c {shlex.quote(command + "; true")}')
+    expect(b'agent is ready')
+    tmux('copy-mode', '-t', pane)
+    open_popup(b'Close')
+    keys(b's')
+    expect(b'Sent to the agent.')
+    for _ in range(80):
+        if log.exists():
+            break
+        time.sleep(0.05)
+    sent = log.read_bytes()
+    start, end = b'\x1b[200~Notes-keeping: the user wrote these notes', b'> copied by\n> the agent\nand this?\x1b[201~\rEND'
+    assert sent.startswith(start) and sent.endswith(end) and sent.count(b'END') == 1 and b'> the agent\nwhy?' in sent, sent
+    assert held('sending')['notes'] == []
+    keys(b's')
+    expect(b'No note to send.')
+    keys(b'q')
+    until_closed('list-popup')
+
+    # A program that named no conversation: the notes are pasted, and Enter stays with the user.
+    log, command = stand_in('other')
+    subprocess.run([cli, 'note', 'add', '--quote', 'a part', '--text', 'for another agent', '--session', 'sending', '--as', 'human'], check=True, cwd=fixture, env=env, stdout=subprocess.DEVNULL)
+    in_pane(command, None)
+    expect(b'agent is ready')
+    open_popup(b'Close')
+    keys(b's')
+    expect(b'Pasted, not sent')
+    keys(b'q')
+    until_closed('list-popup')
+    shown = tmux('capture-pane', '-p', '-t', pane)
+    assert not log.exists() and 'for another agent' in shown, (log.exists(), shown)
+    assert held('sending')['notes'] == []
+    assert tmux('list-buffers', '-F', '#{buffer_name}') == buffers, 'sending left a paste buffer'
     database = sqlite3.connect(module.notes_dir() / '.lists/lists.sqlite')
     assert database.execute('SELECT DISTINCT actor FROM log').fetchall() == [('human',)]
     database.close()
     print('ok   in a pane without Codex, marked or copied text becomes a note or a kept text of its conversation')
     print('ok   in a pane with Codex too; without a selection the popup lists, removes and restores them, and no service runs')
+    print('ok   n in the list writes a note on the clipboard; s sends the waiting notes to the agent of the pane, and never to a shell or a dialog')
 finally:
     os.close(master)
     if client.poll() is None:

@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import select
 import shlex
 import shutil
@@ -42,6 +43,8 @@ HELP = Bound("help", ("?", "h"), "?, h", "this help")
 LIST_KEYS = (
     Bound("up", ("k", UP, "\x1bOA"), "Up, k", "the entry above"),
     Bound("down", ("j", DOWN, "\x1bOB"), "Down, j", "the entry below"),
+    Bound("note", ("n",), "n", "write a note on the text in the clipboard"),
+    Bound("send", ("s",), "s", "send the waiting notes to this pane's agent"),
     Bound("edit", ("e",), "e", "edit the selected note"),
     Bound("remove", ("x",), "x", "remove the selected note or kept text"),
     Bound("undo", ("u",), "u", "put back what was removed last"),
@@ -61,6 +64,8 @@ SEND = (
 )
 MAX_BODY = 256 * 1024
 STAMP_SECONDS = 30
+TAKE_SECONDS = 3
+SHELLS = ("sh", "ash", "bash", "csh", "dash", "fish", "ksh", "nu", "pwsh", "tcsh", "zsh")
 GOES_OUT = "goes out with your next message"
 
 
@@ -317,7 +322,7 @@ def open_popup(server: str, pane: str, args: Callable[[str], list[str]]) -> None
 
 
 def open_list(server: str, pane: str) -> None:
-    open_popup(server, pane, lambda session: ["list-popup", session])
+    open_popup(server, pane, lambda session: ["list-popup", server, pane, session])
 
 
 def open_pick(server: str, pane: str, body: bytes) -> None:
@@ -430,10 +435,13 @@ def show_help(bound: tuple[Bound, ...]) -> None:
     wide = max(len(one.names) for one in bound)
     lines = [bold(SEND_TITLE), *(f"  {row}" for text in SEND for row in textwrap.wrap(text, max(10, size.columns - 3))), "",
              bold("Keys"), *(f"  {bold(one.names)}{' ' * (wide - len(one.names))}   {one.about}" for one in bound)]
-    height = max(1, size.lines - 2)
+    space = [""]
+    if len(lines) > size.lines - 2:
+        lines, space = [line for line in lines if line], []
+    height = max(1, size.lines - 1 - len(space))
     for start in range(0, len(lines), height):
         page = lines[start:start + height]
-        draw([*page, *[""] * (height - len(page)), "", key_line(("any key", "More" if start + height < len(lines) else "Back"))])
+        draw([*page, *[""] * (height - len(page)), *space, key_line(("any key", "More" if start + height < len(lines) else "Back"))])
         read_key()
 
 
@@ -451,8 +459,88 @@ def note_target(session: str, held: dict[str, Any]) -> str:
     return held["title"] if session else f"{held['title']} ({conversation(session)})"
 
 
-def list_popup(session: str) -> None:
-    """The waiting notes and the kept texts of a conversation, to edit, remove and restore."""
+def copied_text() -> str:
+    """The text in the clipboard, for a note."""
+    try:
+        text = read_clipboard().decode("utf-8").strip()
+    except FileNotFoundError as error:
+        raise ValueError("The clipboard is read with pbpaste, which is not on this computer.") from error
+    except UnicodeDecodeError as error:
+        raise ValueError("The clipboard holds no text.") from error
+    if not text:
+        raise ValueError("The clipboard is empty. Copy the text first, then press n.")
+    return text
+
+
+def is_shell(server: str, pane: str) -> bool:
+    """Whether only shells are in the foreground of the pane. A script that started the agent is there beside it."""
+    shown = tmux(server, "display-message", "-p", "-t", pane, "#{pane_tty}\t#{pane_current_command}").stdout.decode().rstrip("\n")
+    tty_name, _, command = shown.partition("\t")
+    listed = subprocess.run(["ps", "-t", tty_name.removeprefix("/dev/"), "-o", "pgid=,tpgid=,comm="], capture_output=True, text=True, check=False)
+    rows = [line.split(None, 2) for line in listed.stdout.splitlines()]
+    front = [row[2] for row in rows if len(row) == 3 and row[0] == row[1]]
+    return all(Path(name.strip()).name.removeprefix("-") in SHELLS for name in front or [command])
+
+
+def squashed(text: str) -> str:
+    """The text without its spaces, line ends and frames, which an agent's prompt box changes."""
+    return re.sub(r"[\s\u2500-\u257f]", "", text)
+
+
+def paste(server: str, pane: str, text: str) -> bool:
+    """Pastes the text into the pane, and answers whether it, or the agent's sign for a long paste, came up there."""
+    end = squashed(text)[-40:]
+    # In copy mode tmux pastes without the marks of a paste, so that line ends would be Enters, and takes the Enter itself.
+    tmux(server, "copy-mode", "-q", "-t", pane)
+
+    def seen() -> int:
+        shown = squashed(tmux(server, "capture-pane", "-p", "-t", pane).stdout.decode(errors="replace"))
+        return shown.count(end) + len(re.findall(r"\[pasted(?:text|content)|\[paste#", shown, re.IGNORECASE))
+
+    before = seen()
+    name = f"notes-keeping-send-{uuid.uuid4().hex}"
+    if tmux(server, "load-buffer", "-b", name, "-", input_bytes=text.encode()).returncode != 0:
+        return False
+    if tmux(server, "paste-buffer", "-d", "-p", "-r", "-b", name, "-t", pane).returncode != 0:
+        tmux(server, "delete-buffer", "-b", name)
+        return False
+    deadline = time.monotonic() + TAKE_SECONDS
+    while time.monotonic() < deadline:
+        if seen() > before:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def send_notes(server: str, pane: str, session: str) -> tuple[bool, str]:
+    """Hands the waiting notes to the agent in the pane. Where they do not arrive, they wait again."""
+    waiting = read_held(session)["notes"]
+    if not waiting:
+        return False, "No note to send."
+    # A shell would run the lines of the notes as commands.
+    if is_shell(server, pane):
+        return False, "A shell runs in this pane, not an agent. The notes still wait."
+    # The store hands each note over once: one that a message took in the meantime is not in it.
+    sent = run_store(session, "note", "send")
+    if sent.returncode != 0:
+        return False, sent.stderr.strip().split("\n")[0].removeprefix("notes-keeping: ")
+    text = sent.stdout.strip()
+    if not text:
+        return False, "No note to send."
+    # What does not come up went to a dialog of the agent, which Enter would answer.
+    if not paste(server, pane, text):
+        back = [store_command(session, "note", "restore", str(note["id"]))[0] for note in waiting]
+        return False, "The pane did not take the notes. " + ("They still wait." if all(back) else "Some are marked sent.")
+    # Without a name on the pane, the notes may be for another conversation than the one that runs in it.
+    if not session:
+        return True, "Pasted, not sent: no agent is known in this pane. Press Enter there."
+    if tmux(server, "send-keys", "-t", pane, "Enter").returncode != 0:
+        return True, "Pasted, not sent. Press Enter in the pane."
+    return True, "Sent to the agent."
+
+
+def list_popup(server: str, pane: str, session: str) -> None:
+    """The waiting notes and the kept texts of a conversation, to add, send, edit, remove and restore."""
     cursor = 0
     removed: list[tuple[str, str]] = []
     message = problem = ""
@@ -479,6 +567,21 @@ def list_popup(session: str) -> None:
                 cursor += 1
             elif does == "up":
                 cursor -= 1
+            elif does == "note":
+                try:
+                    quote = copied_text()
+                except (OSError, ValueError) as error:
+                    problem = str(error)
+                    continue
+                message = edit_note(note_target(session, held), quote, "",
+                                    lambda text: store_command(session, "note", "add", f"--quote={quote}", f"--text={text}")) or ""
+                if message:
+                    cursor = len(held["notes"])
+                entries = None
+            elif does == "send":
+                done, said = send_notes(server, pane, session)
+                message, problem = (said, "") if done else ("", said)
+                entries = None
             elif does == "edit" and entries and entries[cursor][0] == "note":
                 note = entries[cursor][1]
                 message = edit_note(note_target(session, held), note["quote"], note["text"],
@@ -552,6 +655,8 @@ def draw_list(session: str, held: dict[str, Any], entries: list[tuple[str, dict[
     below = fit(problem, size.columns - 1) or (dim(fit(about, size.columns - 1)) if about else "")
     keys = [
         *([("u", "Undo")] if can_undo else []),
+        ("n", "Note"),
+        *([("s", "Send")] if waiting else []),
         *([("e", "Edit")] if entries and entries[cursor][0] == "note" else []),
         *([("x", "Remove")] if entries else []),
         *([("Up/Down", "Move")] if entries and not can_undo else []),
@@ -813,8 +918,8 @@ def main() -> None:
         pick_selection(*sys.argv[2:])
     elif command == "pick-popup" and len(sys.argv) == 6:
         pick_popup(*sys.argv[2:])
-    elif command == "list-popup" and len(sys.argv) == 3:
-        list_popup(sys.argv[2])
+    elif command == "list-popup" and len(sys.argv) == 5:
+        list_popup(*sys.argv[2:])
     else:
         die(f"{command} is run by the tmux keys, with a tmux socket and a pane; to set them up: notes-keeping tmux install")
 

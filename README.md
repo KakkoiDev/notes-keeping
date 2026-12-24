@@ -235,8 +235,15 @@ The note is drawn as it will be saved, with a cursor that the arrows, Home and E
 new line, and Ctrl+S saves too. A pasted text of several lines stays one note. Esc asks before it drops a text.
 
 Without marked or copied text, the same key lists the waiting notes and the kept texts, with the number of open todos:
-Up and Down (or `k` and `j`) move, `e` edits a note, `x` removes, `u` undoes the last removal, Esc or `q` closes. The
-text a note is on shows under the selected note.
+Up and Down (or `k` and `j`) move, `n` writes a note on the text in the clipboard, `s` sends the waiting notes, `e` edits
+a note, `x` removes, `u` undoes the last removal, Esc or `q` closes. The text a note is on shows under the selected note.
+
+Claude Code takes the mouse itself, so tmux does not see a highlight there: copy the text, press the prefix, then Shift+N, then `n`.
+
+- `n` reads the clipboard with `pbpaste`, so it works on macOS only.
+- `s` pastes the waiting notes into the pane's prompt and presses Enter. A text you had begun there goes out with them.
+- Where no conversation is named on the pane, `s` pastes without Enter and says so.
+- When a shell runs in the pane, or the agent takes no text because it shows a dialog, the notes keep waiting.
 
 `?` or `h` in either popup lists its keys and says how notes reach the agent.
 

@@ -144,7 +144,7 @@ assert drawn(2, 1, 0, 11) == [
     '*Kept (1)*',
     '  kept 0',
     '', '', '',
-    '*e* Edit   *x* Remove   *Up/Down* Move   *?* Help   *Esc* Close',
+    '*n* Note   *s* Send   *e* Edit   *x* Remove   *Up/Down* Move   *?* Help   *Esc* Close',
 ], drawn(2, 1, 0, 11)
 # The quote is under the selected note only, a kept text is not edited, and undo is there once something was removed.
 assert drawn(1, 1, 1, 12, 'Removed.', True) == [
@@ -154,13 +154,13 @@ assert drawn(1, 1, 1, 12, 'Removed.', True) == [
     '*Kept (1)*',
     '[> kept 0]',
     '', '', '', '', '', '',
-    'Removed.  *u* Undo   *x* Remove   *?* Help   *Esc* Close',
+    'Removed.  *u* Undo   *n* Note   *s* Send   *x* Remove   *?* Help   *Esc* Close',
 ], drawn(1, 1, 1, 12, 'Removed.', True)
 empty = drawn(0, 0, 0, 12, todos=3, session='')
 assert empty[:5] == ['*Notes waiting (0)*', '  ~No note waits.~', '', '*Kept (0)*', '  ~Nothing kept.~'], empty
-assert re.fullmatch(r'~3 open todos, the newest conversation of .*~', empty[-2]) and empty[-1] == '*?* Help   *Esc* Close', empty
+assert re.fullmatch(r'~3 open todos, the newest conversation of .*~', empty[-2]) and empty[-1] == '*n* Note   *?* Help   *Esc* Close', empty
 assert drawn(1, 0, 0, 12, todos=1)[-2] == '~1 open todo~'
-assert drawn(1, 0, 0, 12, problem='note 1 is already sent')[-2:] == ['note 1 is already sent', '*e* Edit   *x* Remove   *Up/Down* Move   *?* Help   *Esc* Close']
+assert drawn(1, 0, 0, 12, problem='note 1 is already sent')[-2:] == ['note 1 is already sent', '*n* Note   *s* Send   *e* Edit   *x* Remove   *Up/Down* Move   *?* Help   *Esc* Close']
 
 assert '  ~... 2 notes, 1 kept text below~' in drawn(5, 1, 0, 9), drawn(5, 1, 0, 9)
 assert '  ~... 1 note above, 1 kept text below~' in drawn(3, 2, 3, 9), drawn(3, 2, 3, 9)
@@ -216,6 +216,8 @@ def after(popup, keys, size=(75, 14)):
     module.read_held = lambda session: {'title': 'work', 'open': 0, 'kept': [{'id': 9, 'text': 'kept'}],
                                         'notes': [{'id': n, 'quote': f'quote {n}', 'text': f'note {n}'} for n in range(4)]}
     module.edit_note = lambda *args: asked.append('edit')
+    module.read_clipboard = lambda: b'copied'
+    module.send_notes = lambda *args: asked.append('send') or (True, 'Sent.')
     module.pane_message = lambda *args: None
     with open(PICKED, 'w') as handle:
         handle.write('picked text')
@@ -227,7 +229,7 @@ def after(popup, keys, size=(75, 14)):
     return lines_of(run), asked, state[0]
 
 def the_list():
-    module.list_popup('session')
+    module.list_popup('server', '%1', 'session')
 
 def pick():
     module.pick_popup('server', '%1', 'session', PICKED)
@@ -240,7 +242,7 @@ for popup, first in ((the_list, ['j', 'x']), (pick, [])):
     shown, asked, state = after(popup, [*first, '?'])
     assert shown[:3] == SEND and shown[-1] == '*any key* Back' and len(shown) == 14, shown
     assert (asked, state) == (before[1], 'open')
-    listed = {name for line in shown[5:-1] if line for name in line.split('*')[1].split(', ')}
+    listed = {name for line in shown[shown.index('*Keys*') + 1:-1] if line for name in line.split('*')[1].split(', ')}
     # A key with nothing bound to it only takes the message of the last change away.
     idle = after(popup, [*first, '\x01'])
     bound = {NAMES.get(key, key) for key in KEYS if key != '?' and after(popup, [*first, key]) != idle}
@@ -254,6 +256,28 @@ for popup, first in ((the_list, ['j', 'x']), (pick, [])):
         pages.append(after(popup, [*first, *'?' * (len(pages) + 1)], (75, 8))[0])
     assert len(pages) > 1 and all(len(page) == 8 for page in pages) and pages[-1][-1] == '*any key* Back', pages
     assert [line for page in pages for line in page[:-1] if line] == [line for line in shown[:-1] if line], pages
+
+# n takes the clipboard as the quote of a new note. Without a text there it says so, and opens and saves nothing.
+def with_clipboard(read):
+    def popup():
+        module.read_clipboard = read
+        module.edit_note = lambda title, quote, note, save: asked.append((title, quote, note)) or save('mine')[1]
+        the_list()
+    asked = []
+    lines, stored, state = after(popup, ['n'])
+    assert state == 'open'
+    return lines, asked, stored
+
+def missing():
+    raise FileNotFoundError('pbpaste')
+
+lines, asked, stored = with_clipboard(lambda: ' copied\ntext \n'.encode())
+assert asked == [('work', 'copied\ntext', '')], asked
+assert stored == [('session', 'note', 'add', '--quote=copied\ntext', '--text=mine')], stored
+assert lines[-1].startswith('Done.'), lines
+for read, said in ((lambda: b' \n', 'The clipboard is empty.'), (lambda: b'\xff', 'The clipboard holds no text.'), (missing, 'The clipboard is read with pbpaste, which is not on this computer.')):
+    lines, asked, stored = with_clipboard(read)
+    assert lines[-2].startswith(said) and asked == stored == [], (said, lines, asked, stored)
 
 # In a narrow popup the last line leaves keys out, never the help or the way out.
 for columns in range(30, 75):
@@ -390,6 +414,7 @@ printf 'ok   event replay writes once\n'
 printf 'ok   no-selection opens the list of notes and kept texts\n'
 printf 'ok   the list counts the notes and kept texts that do not fit\n'
 printf 'ok   ? lists every key of a popup and how a note reaches the agent\n'
+printf 'ok   n in the list writes a note on the clipboard, and nothing without a text there\n'
 printf 'ok   the note editor draws what it saves, keeps its keys on the last line and asks before it drops a text\n'
 printf 'ok   clipboard preview requires a fresh one-shot arm and rejects a race\n'
 printf 'ok   a service left by an older version can be stopped, no other process is\n'
