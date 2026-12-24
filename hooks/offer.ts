@@ -9,7 +9,8 @@ export function dayOf(at: number): string {
 }
 
 export function countsOf(note: Offer['notes'][number]): string {
-  return `${note.open} open${note.kept === 0 ? '' : ` · ${note.kept} kept`}`
+  const waiting = note.waiting === 0 ? '' : ` · ${note.waiting} note${note.waiting === 1 ? '' : 's'} waiting`
+  return `${note.open} open${note.kept === 0 ? '' : ` · ${note.kept} kept`}${waiting}`
 }
 
 // What the agent reads with the first message, so that "load 1" means something to it. command is how a shell runs the CLI.

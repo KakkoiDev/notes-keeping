@@ -145,7 +145,8 @@ notes-keeping notes title 'export half done, waiting on test data'
   Chat, updates and the log stay behind.
 - A loaded todo is the same item, not a copy: a change shows in both conversations. New todos stay in the
   conversation that added them, and unloading puts everything back as it was.
-- A conversation that loaded another is offered in its place. One with no open todo and no kept text is left out.
+- A conversation that loaded another is offered in its place. One with no open todo, kept text or waiting note is left
+  out.
 - A question that blocks work goes on a todo, as the reason of `stuck`, and comes back with it. A question tied to no
   todo does not come back.
 - The printed text stays under 10,000 characters: the oldest todos become a count.
@@ -154,8 +155,8 @@ In Claude Code, a new conversation (also after `/clear`) shows the three newest 
 message, and tells the agent what "load 1" means. A resumed conversation and a `claude -p` run show nothing.
 `NOTES_KEEPING_OFFER=off` hides it: set it for agents a program starts.
 
-A conversation that has a todo list is told, with each message, which of its todos someone else changed since the last
-one. After a resume or a compaction it gets the whole list and the kept texts again. Hooks for other agents can print
+A conversation that has a todo list is told, with each message of yours, which of its todos someone else changed since
+the last one. After a resume or a compaction it gets the whole list and the kept texts again. Hooks for other agents can print
 the same with `notes-keeping context --changes` and `notes-keeping context --full`.
 
 When an agent is about to finish, it is reminded if it changed a todo without writing a new title, or left a todo it set
@@ -164,6 +165,22 @@ to `working`. Each change is reminded of once. `notes-keeping turn-end` prints t
 Session notes files written by the panel are listed too, matched by the project's folder name, because that is all
 their file name holds. Loading one reads it once into the store; the file is not changed, and later edits to it are not
 read. A `[!]` item has no reason in the file, so it loads as `stuck (blocked in the old notes)`.
+
+### Notes and kept texts for any agent
+
+```sh
+notes-keeping note add --quote 'The limit is 100 a minute.' --text 'Is that per user?'
+notes-keeping keep --text 'Deploys run from main only.'
+```
+
+- A note is your remark on a part of the agent's reply. It waits, then goes out once with your next message.
+  `context --changes` prints the waiting notes and marks them sent. Those over 10,000 characters wait for the message
+  after.
+- A kept text comes back after a resume, a compaction and a load.
+- Loading earlier notes takes their waiting notes along.
+- Each text is at most 4,000 characters. An agent adds one only when you ask.
+
+The panel does not show these yet: Reply and Important on selected text still write to the session notes file.
 
 ## The panel
 

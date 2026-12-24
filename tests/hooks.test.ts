@@ -4548,8 +4548,8 @@ test('send with a prompt box that refuses the fill keeps every reply queued and 
 })
 
 const PREVIOUS: Previous[] = [
-  { id: 'n7', at: new Date(2026, 9, 24, 9).getTime(), title: 'export half done', open: 12, kept: 5 },
-  { id: '2026-10-20-09-00-firstmate-aaaaaaaa', at: new Date(2026, 9, 20, 9).getTime(), title: 'import guide', open: 3, kept: 0 },
+  { id: 'n7', at: new Date(2026, 9, 24, 9).getTime(), title: 'export half done', open: 12, kept: 5, waiting: 0 },
+  { id: '2026-10-20-09-00-firstmate-aaaaaaaa', at: new Date(2026, 9, 20, 9).getTime(), title: 'import guide', open: 3, kept: 0, waiting: 0 },
 ]
 const START = { cwd: ROOT, surface: 'terminal', isInteractive: true } as const
 
@@ -4662,6 +4662,8 @@ test('each message carries what others changed in the todo list, once', async ($
   previous.changes = ''
   await submit($, 'nothing changed')
   await $.prompt.submit({ text: 'meta', wait: false, isMeta: true, origin: { kind: 'composer' } })
+  // A turn Claude Code starts by itself must not take the notes that wait for the user's next message.
+  await $.prompt.submit({ text: 'a task ended', wait: false, origin: { kind: 'task-notification' } })
   expect(previous.calls).toEqual(Array(2).fill(['context', '--changes', '--session', SESSION]))
   const [one, quiet, meta] = sent.map(row => row.context?.join('\n') ?? '')
   expect(one).toContain('abc1234  done  Write the guide')
