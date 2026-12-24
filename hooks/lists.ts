@@ -1,8 +1,9 @@
 import { Database } from 'bun:sqlite'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, realpathSync } from 'node:fs'
+import { chmodSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
-import { idFor } from './todo'
+import { nameParts, newestFirst, sections } from './notes'
+import { idFor, items, type Status } from './todo'
 
 // new: nobody started it. stuck always has a reason. done and dropped are closed.
 export const MOVES = ['working', 'stuck', 'done', 'dropped'] as const
@@ -11,10 +12,44 @@ export type State = 'new' | Move
 export type Todo = { id: string; title: string; detail: string | null; state: State; reason: string | null }
 // Who calls and from where. session: the harness's conversation id; undefined in a plain terminal.
 export type Caller = { cwd: string; session: string | undefined; actor: string; request: string | undefined }
+// One earlier conversation of the project. at: its last change, in epoch milliseconds.
+export type Previous = { id: string; at: number; title: string; open: number; kept: number }
+// What a conversation holds. elsewhere: open todos left out of a loaded old file, since another list already holds them.
+export type View = { title: string | null; todos: Todo[]; kept: string[]; done: number; dropped: number; elsewhere: number }
 
 export class ListError extends Error {}
 
 const TODO = 'id, title, detail, state, reason'
+const OFFERED = 3
+
+// Each entry upgrades the store by one version.
+const SCHEMA = [
+  `CREATE TABLE lists (
+     id INTEGER PRIMARY KEY, directory TEXT NOT NULL, project TEXT NOT NULL, created INTEGER NOT NULL
+   );
+   CREATE INDEX lists_by_project ON lists (project, id);
+   CREATE TABLE sessions (session TEXT PRIMARY KEY, list INTEGER NOT NULL REFERENCES lists (id));
+   CREATE TABLE todos (
+     position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, list INTEGER NOT NULL REFERENCES lists (id),
+     title TEXT NOT NULL, detail TEXT, state TEXT NOT NULL, reason TEXT
+   );
+   CREATE INDEX todos_by_list ON todos (list, position);
+   CREATE TABLE log (
+     seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
+     list INTEGER NOT NULL, todo TEXT, was TEXT, now TEXT, reason TEXT
+   );
+   CREATE TABLE requests (id TEXT PRIMARY KEY, command TEXT NOT NULL, answer TEXT NOT NULL);`,
+  // loaded: the list this one continues. source: the old notes file it was read from; continues: the file that one names.
+  `ALTER TABLE lists ADD COLUMN title TEXT;
+   ALTER TABLE lists ADD COLUMN loaded INTEGER REFERENCES lists (id);
+   ALTER TABLE lists ADD COLUMN source TEXT;
+   ALTER TABLE lists ADD COLUMN continues TEXT;
+   CREATE INDEX lists_by_loaded ON lists (loaded);
+   CREATE UNIQUE INDEX lists_by_source ON lists (source);
+   CREATE INDEX log_by_list ON log (list, at);
+   CREATE TABLE kept (position INTEGER PRIMARY KEY, list INTEGER NOT NULL REFERENCES lists (id), text TEXT NOT NULL);
+   CREATE INDEX kept_by_list ON kept (list, position);`,
+]
 
 // One database, so that a change, its log row and its request id are saved together or not at all.
 export function openLists(root: string): Database {
@@ -24,27 +59,10 @@ export function openLists(root: string): Database {
   const db = new Database(join(dir, 'lists.sqlite'), { strict: true })
   try {
     db.exec('PRAGMA busy_timeout = 10000')
-    if (version(db) === 0) {
+    if (version(db) < SCHEMA.length) {
       db.transaction(() => {
-        if (version(db) !== 0) return
-        db.exec(`
-          CREATE TABLE lists (
-            id INTEGER PRIMARY KEY, directory TEXT NOT NULL, project TEXT NOT NULL, created INTEGER NOT NULL
-          );
-          CREATE INDEX lists_by_project ON lists (project, id);
-          CREATE TABLE sessions (session TEXT PRIMARY KEY, list INTEGER NOT NULL REFERENCES lists (id));
-          CREATE TABLE todos (
-            position INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, list INTEGER NOT NULL REFERENCES lists (id),
-            title TEXT NOT NULL, detail TEXT, state TEXT NOT NULL, reason TEXT
-          );
-          CREATE INDEX todos_by_list ON todos (list, position);
-          CREATE TABLE log (
-            seq INTEGER PRIMARY KEY, at INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
-            list INTEGER NOT NULL, todo TEXT, was TEXT, now TEXT, reason TEXT
-          );
-          CREATE TABLE requests (id TEXT PRIMARY KEY, command TEXT NOT NULL, answer TEXT NOT NULL);
-          PRAGMA user_version = 1;
-        `)
+        for (const step of SCHEMA.slice(version(db))) db.exec(step)
+        db.exec(`PRAGMA user_version = ${SCHEMA.length}`)
       }).immediate()
     }
     return db
@@ -59,7 +77,9 @@ function version(db: Database): number {
 }
 
 // directory: the top of the worktree, or cwd outside git. project: the same for every worktree of one repository.
-function placeOf(cwd: string): { directory: string; project: string } {
+type Place = { directory: string; project: string }
+
+function placeOf(cwd: string): Place {
   const here = realpathSync(cwd)
   const git = spawnSync('git', ['-C', here, 'rev-parse', '--show-toplevel', '--git-common-dir'], { encoding: 'utf8' })
   const [top, common] = git.status === 0 ? git.stdout.split('\n') : []
@@ -67,17 +87,13 @@ function placeOf(cwd: string): { directory: string; project: string } {
   return { directory: realpathSync(top), project: realpathSync(resolve(here, common)) }
 }
 
-// The name of a project: the repository's folder, or the folder itself outside git.
-export function projectName(project: string): string {
-  return basename(project) === '.git' ? basename(dirname(project)) : basename(project)
-}
-
 // The conversation's own list; in a plain terminal, the newest list of the project.
 function currentList(db: Database, caller: Caller): number | undefined {
   if (caller.session !== undefined) {
     return db.query<{ list: number }, [string]>('SELECT list FROM sessions WHERE session = ?').get(caller.session)?.list
   }
-  return db.query<{ id: number }, [string]>('SELECT id FROM lists WHERE project = ? ORDER BY id DESC LIMIT 1').get(placeOf(caller.cwd).project)?.id
+  return db.query<{ id: number }, [string]>('SELECT id FROM lists WHERE project = ? AND source IS NULL ORDER BY id DESC LIMIT 1')
+    .get(placeOf(caller.cwd).project)?.id
 }
 
 function ensureList(db: Database, caller: Caller): number {
@@ -87,6 +103,14 @@ function ensureList(db: Database, caller: Caller): number {
   const list = Number(db.run('INSERT INTO lists (directory, project, created) VALUES (?, ?, ?)', [directory, project, Date.now()]).lastInsertRowid)
   if (caller.session !== undefined) db.run('INSERT INTO sessions (session, list) VALUES (?, ?)', [caller.session, list])
   return list
+}
+
+// The list, then the one it loaded, then the one that one loaded.
+function chainOf(db: Database, list: number): number[] {
+  return db.query<{ id: number }, [number]>(`
+    WITH RECURSIVE chain (id, depth) AS (
+      SELECT ?1, 0 UNION ALL SELECT loaded, depth + 1 FROM lists JOIN chain USING (id) WHERE loaded IS NOT NULL
+    ) SELECT id FROM chain ORDER BY depth`).all(list).map(row => row.id)
 }
 
 // Runs one change. A request id seen before answers what it answered then, and changes nothing.
@@ -106,18 +130,27 @@ function change<T>(db: Database, caller: Caller, command: unknown[], run: () => 
   }).immediate()
 }
 
-function record(db: Database, caller: Caller, row: { action: string; list: number; todo: string; was: State | null; now: State; reason: string | null }): void {
+type Entry = { action: string; list: number; todo?: string; was?: string | null; now?: string | null; reason?: string | null }
+
+function record(db: Database, caller: Caller, { action, list, todo, was, now, reason }: Entry): void {
   db.run('INSERT INTO log (at, actor, action, list, todo, was, now, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-    [Date.now(), caller.actor, row.action, row.list, row.todo, row.was, row.now, row.reason])
+    [Date.now(), caller.actor, action, list, todo ?? null, was ?? null, now ?? null, reason ?? null])
+}
+
+function takenIds(db: Database): Set<string> {
+  return new Set(db.query<{ id: string }, []>('SELECT id FROM todos').all().map(todo => todo.id))
+}
+
+function insertTodo(db: Database, list: number, { id, title, detail, state, reason }: Todo): void {
+  db.run('INSERT INTO todos (id, list, title, detail, state, reason) VALUES (?, ?, ?, ?, ?, ?)', [id, list, title, detail, state, reason])
 }
 
 export function addTodo(db: Database, caller: Caller, title: string, detail: string | null): Todo {
   return change(db, caller, ['todo.add', title, detail], () => {
     const list = ensureList(db, caller)
-    const taken = new Set(db.query<{ id: string }, []>('SELECT id FROM todos').all().map(todo => todo.id))
-    const todo: Todo = { id: idFor(title, taken), title, detail, state: 'new', reason: null }
-    db.run('INSERT INTO todos (id, list, title, detail, state, reason) VALUES (?, ?, ?, ?, ?, ?)', [todo.id, list, title, detail, todo.state, null])
-    record(db, caller, { action: 'todo.add', list, todo: todo.id, was: null, now: todo.state, reason: null })
+    const todo: Todo = { id: idFor(title, takenIds(db)), title, detail, state: 'new', reason: null }
+    insertTodo(db, list, todo)
+    record(db, caller, { action: 'todo.add', list, todo: todo.id, now: todo.state })
     return todo
   })
 }
@@ -134,9 +167,209 @@ export function setTodo(db: Database, caller: Caller, id: string, state: Move, r
   })
 }
 
-// The current list's todos in the order they were added; the closed ones only with `all`.
+function isOpen(todo: Todo): boolean {
+  return todo.state !== 'done' && todo.state !== 'dropped'
+}
+
+// Loaded todos first, each list's in the order they were added.
+function todosOf(db: Database, chain: readonly number[]): Todo[] {
+  return chain.toReversed().flatMap(list => db.query<Todo, [number]>(`SELECT ${TODO} FROM todos WHERE list = ? ORDER BY position`).all(list))
+}
+
+function keptOf(db: Database, chain: readonly number[]): string[] {
+  return chain.toReversed().flatMap(list => db.query<{ text: string }, [number]>('SELECT text FROM kept WHERE list = ? ORDER BY position').all(list).map(row => row.text))
+}
+
+function titleOf(db: Database, chain: readonly number[]): string | null {
+  for (const list of chain) {
+    const title = db.query<{ title: string | null }, [number]>('SELECT title FROM lists WHERE id = ?').get(list)?.title
+    if (title) return title
+  }
+  return null
+}
+
+// The conversation's todos with those of the notes it loaded; the closed ones only with `all`.
 export function listTodos(db: Database, caller: Caller, all: boolean): Todo[] {
   const list = currentList(db, caller)
-  if (list === undefined) return []
-  return db.query<Todo, [number]>(`SELECT ${TODO} FROM todos WHERE list = ? ${all ? '' : "AND state NOT IN ('done', 'dropped')"} ORDER BY position`).all(list)
+  return list === undefined ? [] : todosOf(db, chainOf(db, list)).filter(todo => all || isOpen(todo))
+}
+
+function viewOf(db: Database, list: number, elsewhere = 0): View {
+  const chain = chainOf(db, list)
+  const todos = todosOf(db, chain)
+  const count = (state: State) => todos.filter(todo => todo.state === state).length
+  return { title: titleOf(db, chain), todos: todos.filter(isOpen), kept: keptOf(db, chain), done: count('done'), dropped: count('dropped'), elsewhere }
+}
+
+const STATES: Record<Status, State> = { todo: 'new', 'in-progress': 'working', blocked: 'stuck', paused: 'stuck', done: 'done', declined: 'dropped' }
+
+// An old notes file. A todo without an id has id undefined.
+type OldFile = { sessions: readonly string[]; continues: string | null; kept: string[]; todos: (Omit<Todo, 'id'> & { id: string | undefined })[] }
+
+function readOld(root: string, name: string): OldFile {
+  const parsed = sections(readFileSync(join(root, name), 'utf8'))
+  return {
+    sessions: parsed.sessions,
+    continues: parsed.continuation === undefined ? null : basename(parsed.continuation),
+    // Each kept text opens with the tag of who said it.
+    kept: parsed.important.split(/^\[(?:AI_AGENT|USER)\] /m).map(text => text.trim()).filter(text => text !== ''),
+    todos: items(parsed.todo).map(item => ({
+      id: item.id,
+      title: item.label ?? item.text,
+      detail: item.label === undefined ? null : item.text,
+      state: STATES[item.status],
+      reason: item.status === 'paused' ? item.reason || 'paused in the old notes' : item.status === 'blocked' ? 'blocked in the old notes' : null,
+    })),
+  }
+}
+
+// The old files of a project, newest first: they carry only the name of the folder they were written in.
+function oldFiles(root: string, { directory, project }: Place): string[] {
+  const names = new Set([basename(directory), basename(project) === '.git' ? basename(dirname(project)) : basename(project)])
+  return newestFirst(readdirSync(root)).filter(name => names.has(nameParts(name)!.project))
+}
+
+const stem = (file: string) => file.replace(/\.md$/, '')
+
+function writtenAt(file: string): number {
+  const { date, time } = nameParts(file)!
+  return new Date(`${date}T${time}:00`).getTime()
+}
+
+function headline(title: string | null, todos: readonly { title: string }[], kept: readonly string[]): string {
+  return title ?? todos[0]?.title ?? kept[0]?.split('\n')[0] ?? ''
+}
+
+// The project's earlier conversations that hold an open todo or a kept text, newest first. One that another conversation
+// loaded is left out: that conversation is offered in its place.
+function* previousNotes(db: Database, root: string, caller: Caller): Generator<Previous> {
+  const place = placeOf(caller.cwd)
+  const own = currentList(db, caller)
+  const mine = new Set(caller.session === undefined || own === undefined ? [] : chainOf(db, own))
+  const heads = db.query<{ id: number; at: number }, [string]>(`
+    SELECT id, max(created, coalesce((SELECT max(at) FROM log WHERE log.list = lists.id), 0)) AS at
+    FROM lists WHERE project = ? AND id NOT IN (SELECT loaded FROM lists WHERE loaded IS NOT NULL) ORDER BY at DESC, id DESC`).all(place.project)
+  const imported = db.query<{ source: string | null; continues: string | null }, []>('SELECT source, continues FROM lists WHERE source IS NOT NULL').all()
+  const hidden = new Set(imported.flatMap(row => [row.source, row.continues]))
+  const candidates = [
+    ...heads.map(head => ({ ...head, file: undefined })),
+    ...oldFiles(root, place).map(file => ({ id: 0, at: writtenAt(file), file })),
+  ].sort((a, b) => b.at - a.at)
+  for (const { id, at, file } of candidates) {
+    if (file === undefined) {
+      const chain = chainOf(db, id)
+      if (chain.some(list => mine.has(list))) continue
+      const { title, todos, kept } = viewOf(db, id)
+      if (todos.length + kept.length > 0) yield { id: `n${id}`, at, title: headline(title, todos, kept), open: todos.length, kept: kept.length }
+    } else if (!hidden.has(file)) {
+      const old = readOld(root, file)
+      hidden.add(old.continues)
+      const open = old.todos.filter(todo => todo.state !== 'done' && todo.state !== 'dropped')
+      const isMine = caller.session !== undefined && old.sessions.includes(caller.session)
+      if (!isMine && open.length + old.kept.length > 0) yield { id: stem(file), at, title: headline(null, open, old.kept), open: open.length, kept: old.kept.length }
+    }
+  }
+}
+
+export function listNotes(db: Database, root: string, caller: Caller, all: boolean): { notes: Previous[]; more: boolean } {
+  const notes: Previous[] = []
+  for (const note of previousNotes(db, root, caller)) {
+    if (!all && notes.length === OFFERED) return { notes, more: true }
+    notes.push(note)
+  }
+  return { notes, more: false }
+}
+
+// Reads an old file into a list of its own. The file is not changed. A todo the store already holds stays where it is.
+function importOld(db: Database, root: string, file: string, place: Place): { list: number; elsewhere: number } {
+  const old = readOld(root, file)
+  const list = Number(db.run('INSERT INTO lists (directory, project, created, source, continues) VALUES (?, ?, ?, ?, ?)',
+    [place.directory, place.project, writtenAt(file), file, old.continues]).lastInsertRowid)
+  const taken = takenIds(db)
+  let elsewhere = 0
+  for (const todo of old.todos) {
+    if (todo.id !== undefined && taken.has(todo.id)) {
+      if (todo.state !== 'done' && todo.state !== 'dropped') elsewhere++
+      continue
+    }
+    const id = todo.id ?? idFor(todo.detail ?? todo.title, taken)
+    taken.add(id)
+    insertTodo(db, list, { ...todo, id })
+  }
+  for (const text of old.kept) db.run('INSERT INTO kept (list, text) VALUES (?, ?)', [list, text])
+  return { list, elsewhere }
+}
+
+function findNotes(db: Database, root: string, place: Place, id: string): { list: number; elsewhere: number } {
+  const number = /^n(\d+)$/.exec(id)?.[1]
+  const stored = db.query<{ id: number }, [number, string, string]>('SELECT id FROM lists WHERE (id = ? OR source = ?) AND project = ?')
+    .get(Number(number ?? 0), `${id}.md`, place.project)
+  if (stored !== null) return { list: stored.id, elsewhere: 0 }
+  const file = oldFiles(root, place).find(name => stem(name) === id)
+  if (file === undefined) throw new ListError(`no notes have the id ${id} in this directory; see notes-keeping notes list`)
+  return importOld(db, root, file, place)
+}
+
+// The conversation's list continues the loaded one from now on. Nothing is copied, so unloading undoes it exactly.
+export function loadNotes(db: Database, root: string, caller: Caller, id: string | undefined): View {
+  return change(db, caller, ['notes.load', id ?? null], () => {
+    const wanted = id ?? listNotes(db, root, caller, false).notes[0]?.id
+    if (wanted === undefined) throw new ListError('no previous notes for this directory')
+    const { list: found, elsewhere } = findNotes(db, root, placeOf(caller.cwd), wanted)
+    const list = ensureList(db, caller)
+    if (found === list) throw new ListError(`${wanted} is this same conversation`)
+    if (chainOf(db, found).includes(list)) throw new ListError(`${wanted} already continues this conversation`)
+    db.run('UPDATE lists SET loaded = ? WHERE id = ?', [found, list])
+    record(db, caller, { action: 'notes.load', list, now: `n${found}` })
+    return viewOf(db, list, elsewhere)
+  })
+}
+
+export function unloadNotes(db: Database, caller: Caller): View {
+  return change(db, caller, ['notes.unload'], () => {
+    const list = currentList(db, caller)
+    const loaded = list === undefined ? null : db.query<{ loaded: number | null }, [number]>('SELECT loaded FROM lists WHERE id = ?').get(list)!.loaded
+    if (list === undefined || loaded === null) throw new ListError('no notes are loaded')
+    db.run('UPDATE lists SET loaded = NULL WHERE id = ?', [list])
+    record(db, caller, { action: 'notes.unload', list, was: `n${loaded}` })
+    return viewOf(db, list)
+  })
+}
+
+export function titleNotes(db: Database, caller: Caller, title: string): { title: string } {
+  return change(db, caller, ['notes.title', title], () => {
+    const list = ensureList(db, caller)
+    db.run('UPDATE lists SET title = ? WHERE id = ?', [title, list])
+    record(db, caller, { action: 'notes.title', list, now: title })
+    return { title }
+  })
+}
+
+export function todoLine(todo: Todo): string {
+  return `${todo.id}  ${todo.state}  ${todo.title}${todo.reason === null ? '' : ` (${todo.reason})`}`
+}
+
+// What an agent reads after a load. Over `limit` characters the oldest todos become a count, then the oldest kept texts.
+export function viewText(view: View, limit: number): string {
+  const closed = [view.done > 0 ? `${view.done} done` : '', view.dropped > 0 ? `${view.dropped} dropped` : ''].filter(part => part !== '')
+  const render = (skippedTodos: number, skippedKept: number) => [
+    ...(view.title === null ? [] : [`Where it stands: ${view.title}`]),
+    `Open todos: ${view.todos.length}`,
+    ...(skippedTodos === 0 ? [] : [`${skippedTodos} older todos are not shown: notes-keeping todo list`]),
+    ...view.todos.slice(skippedTodos).map(todoLine),
+    ...(view.kept.length === 0 ? [] : [`Kept texts: ${view.kept.length}`]),
+    ...(skippedKept === 0 ? [] : [`${skippedKept} older kept texts are not shown.`]),
+    ...view.kept.slice(skippedKept).map(text => `- ${text.replaceAll('\n', '\n  ')}`),
+    ...(closed.length === 0 ? [] : [`Closed: ${closed.join(', ')}.`]),
+    ...(view.elsewhere === 0 ? [] : [`${view.elsewhere} open todos of these notes are already in another conversation's list.`]),
+  ].join('\n')
+  let todos = 0
+  let kept = 0
+  let text = render(0, 0)
+  while (text.length > limit && (todos < view.todos.length || kept < view.kept.length)) {
+    if (todos < view.todos.length) todos++
+    else kept++
+    text = render(todos, kept)
+  }
+  return text
 }

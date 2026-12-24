@@ -22,7 +22,7 @@ PY
   update) shift; exec "$ROOT/bin/install-cli" --update "$@" ;;
   engine) shift; exec "$ROOT/bin/notes-keeping-engine" "$@" ;;
   tasks) shift; exec "$ROOT/bin/notes-keeping-tasks" "$@" ;;
-  todo) exec "$ROOT/bin/notes-keeping-lists" "$@" ;;
+  todo|notes) exec "$ROOT/bin/notes-keeping-lists" "$@" ;;
   dashboard) shift; exec "$ROOT/bin/notes-keeping-tasks" serve "$@" ;;
   codex)
     shift
@@ -46,6 +46,7 @@ Usage: notes-keeping version | update | start | stop | manual
        notes-keeping codex [Codex arguments]
        notes-keeping tmux install|uninstall
        notes-keeping todo add|set|list [arguments]
+       notes-keeping notes list|load|unload|title [arguments]
        notes-keeping tasks list|create|edit|sync|resolve|recap [arguments]
        notes-keeping dashboard [--port PORT]
        notes-keeping --file PATH show|status|add|objective|update|important [arguments]
