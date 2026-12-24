@@ -131,9 +131,17 @@ try:
     tmux('set-option', '-p', '-t', pane, '@notes-keeping-session', 'selected01-fixture')
     shown = pick()
     assert b'selected fixture URI' in shown and b"this pane's conversation" in shown, shown
-    keys(b'n')
+    # A key that sends an escape sequence is not Esc: it neither closes the popup nor asks to abandon the note.
+    keys(b'\x1b[A\x1b[D\x1b[3~n')
     expect(b'Ctrl+S')
-    keys(b'Synthetic note\x13')
+    keys(b'Synthetic\x1b[D\x1bOC\x1b[3~\x1b[1;5D note')
+    typed = expect(b' note')
+    assert b'Abandon' not in typed, typed
+    keys(b'\x1b')
+    expect(b'Abandon')
+    keys(b'\x1b[C')
+    expect(b'Continuing edit')
+    keys(b'\x13')
     until_closed()
     assert not copy_log.exists(), 'direct capture ran the normal copy command'
     assert not tmux('list-buffers', '-F', '#{buffer_name}'), 'direct capture added a paste buffer'

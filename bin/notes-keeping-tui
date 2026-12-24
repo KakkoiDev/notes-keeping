@@ -353,12 +353,9 @@ def list_popup(session: str) -> None:
             draw_list(session, held, entries, cursor, message)
             message = ""
             key = read_key()
-            if key == "\x1b":
-                if not select.select([sys.stdin], [], [], 0.03)[0]:
-                    return
-                key = {b"[A": "k", b"OA": "k", b"[B": "j", b"OB": "j"}.get(os.read(sys.stdin.fileno(), 2), "")
-            if key in ("q", "\x03"):
+            if key in ("\x1b", "\x03", "q"):
                 return
+            key = {"\x1b[A": "k", "\x1bOA": "k", "\x1b[B": "j", "\x1bOB": "j"}.get(key, key)
             if key in ("j", "k"):
                 cursor += 1 if key == "j" else -1
             elif key == "x" and entries:
@@ -461,9 +458,17 @@ def sanitized(text: str) -> str:
 
 
 def read_key() -> str:
+    """One key: a character, or the whole escape sequence of a key such as an arrow. Esc alone is "\x1b"."""
     first = os.read(sys.stdin.fileno(), 1)
     if not first:
         raise ValueError("popup input closed")
+    if first == b"\x1b":
+        # The rest of a sequence is already there; after Esc nothing is.
+        while select.select([sys.stdin], [], [], 0.03)[0]:
+            first += os.read(sys.stdin.fileno(), 1)
+            if not (first in (b"\x1b[", b"\x1bO") or first.startswith(b"\x1b[") and 0x20 <= first[-1] <= 0x3F):
+                break
+        return first.decode("latin-1")
     lead = first[0]
     extra = 3 if 0xF0 <= lead <= 0xF4 else 2 if 0xE0 <= lead <= 0xEF else 1 if 0xC2 <= lead <= 0xDF else 0
     for _ in range(extra):
