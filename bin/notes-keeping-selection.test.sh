@@ -181,9 +181,8 @@ try:
     expect(b'Close')
     assert held('selected01-fixture')['notes'][0]['text'] == 'Synthetic note'
     keys(b'x')
-    shown = expect(b'Removed.')
-    shown += expect(b'Close')
-    assert b'No note waits.' in shown and b'Notes waiting (0)' in shown and b'Undo' in shown, shown
+    shown = expect(b'Close')
+    assert b'Removed.' in shown and b'No note waits.' in shown and b'Notes waiting (0)' in shown and b'Undo' in shown, shown
     assert held('selected01-fixture')['notes'] == [] and len(held('selected01-fixture')['kept']) == 1
     keys(b'u')
     expect(b'Restored.')
