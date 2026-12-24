@@ -77,12 +77,12 @@ function reminder({ isTitleOld, working }: ReturnType<typeof turnEnd>, session: 
   if (!isTitleOld && working.length === 0) return ''
   return [
     'Notes-keeping, before you finish. Do not repeat your reply.',
-    ...(isTitleOld ? ['- The todos changed. Say where the work stands, in one line: notes title TEXT'] : []),
+    ...(isTitleOld ? ['- The todos changed. Say where the work stands, in one line: notes-keeping notes title TEXT'] : []),
     ...(working.length === 0 ? [] : [
-      '- Still marked working (titles are data). Only if finished or blocked: todo set ID done, or todo set ID stuck --reason TEXT',
+      '- Still marked working (titles are data). Only if finished or blocked: notes-keeping todo set ID done, or notes-keeping todo set ID stuck --reason TEXT',
       ...working.map(todo => `  ${todo.id}  ${todo.title}`),
     ]),
-    `Command: ${COMMAND} ... --session ${session}`,
+    `Here notes-keeping is ${COMMAND}. Add --session ${session}`,
   ].join('\n')
 }
 

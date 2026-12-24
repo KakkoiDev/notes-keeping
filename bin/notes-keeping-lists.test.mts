@@ -439,7 +439,7 @@ test('turn-end reminds once per change: a title older than the todos, and what i
   const { id } = f.json(now, 'todo', 'add', '--title', 'Write the guide')
   const untitled = remind()
   expect(untitled).toContain('notes title TEXT')
-  expect(untitled).toContain(`'${cli}' ... --session now`)
+  expect(untitled).toContain(`notes-keeping is '${cli}'. Add --session now`)
   expect(untitled).not.toContain('todo set')
   expect(remind()).toBe('')
 
