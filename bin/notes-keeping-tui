@@ -622,10 +622,6 @@ def stamp_copy(server: str, pane: str) -> None:
         pane_message(server, pane, "notes-keeping: copied, but source session could not be resolved")
         return
     session = shown.stdout.decode().strip()
-    try:
-        generation = validate_mapping(mapping_header(server, pane, session))["generation"]
-    except (OSError, ValueError):
-        generation = None
     prefix = f"notes-keeping-{pane}-"
     listed = tmux(server, "list-buffers", "-F", "#{buffer_created}\t#{buffer_name}")
     if listed.returncode != 0:
@@ -644,44 +640,7 @@ def stamp_copy(server: str, pane: str) -> None:
         return
     _, _, name = max(candidates)
     runtime_dir()
-    atomic_json(key_path("stamps", server, pane), {"version": 1, **mapping_header(server, pane, session), "generation": generation, "bufferName": name, "copiedAt": time.time()})
-
-
-def open_capture(
-    target: dict[str, str], cwd: str, copied_at: float, body: bytes,
-    stamp_path: Path | None = None, *, label: str = "Send selection",
-) -> None:
-    if len(body) > MAX_BODY or b"\0" in body:
-        raise ValueError("selection contains NUL or is larger than 64 KiB")
-    try:
-        body.decode("utf-8")
-    except UnicodeDecodeError as error:
-        raise ValueError("selection is not valid UTF-8") from error
-    event_id = uuid.uuid4().hex
-    response, _ = request({
-        "type": "capture",
-        "eventId": event_id,
-        **target,
-        "copiedAt": copied_at,
-        "bodyHash": hashlib.sha256(body).hexdigest(),
-    }, body)
-    if stamp_path is not None:
-        stamp_path.unlink(missing_ok=True)
-    title = f"{label} ({response['bytes']} bytes)"
-    command = shlex.join([sys.executable, str(Path(__file__).resolve()), "popup", event_id])
-    opened = tmux(target["tmuxServer"], "display-popup", "-EE", "-t", target["paneId"], "-d", cwd, "-w", "80%", "-h", "70%", "-T", title, command)
-    if opened.returncode != 0:
-        request({"type": "cancel", "eventId": event_id})
-        raise ValueError(opened.stderr.decode(errors="replace").strip() or "popup could not open")
-
-
-def capture_selection(server: str, pane: str, session: str, generation: str, copied_at: str) -> None:
-    try:
-        target = {**mapping_header(server, pane, session), "generation": generation}
-        mapping = validate_mapping(target)
-        open_capture(target, mapping["realCwd"], float(copied_at), sys.stdin.buffer.read(MAX_BODY + 1))
-    except (OSError, ValueError) as error:
-        pane_message(server, pane, f"notes-keeping: {error}")
+    atomic_json(key_path("stamps", server, pane), {"version": 1, **mapping_header(server, pane, session), "bufferName": name, "copiedAt": time.time()})
 
 
 def clipboard_revision() -> int:
@@ -754,7 +713,7 @@ def clipboard_preview(arm: dict[str, Any], target: dict[str, str]) -> bytes | No
     return body
 
 
-def stamped_selection(target: dict[str, str], stamp_path: Path) -> tuple[float, bytes] | None:
+def stamped_selection(target: dict[str, str], stamp_path: Path) -> bytes | None:
     try:
         record = checked_record(stamp_path)
     except FileNotFoundError:
@@ -767,7 +726,7 @@ def stamped_selection(target: dict[str, str], stamp_path: Path) -> tuple[float, 
             raise ValueError("selection stamp is invalid")
         saved = tmux(target["tmuxServer"], "save-buffer", "-b", buffer_name, "-")
         if saved.returncode == 0:
-            return copied_at, saved.stdout
+            return saved.stdout
     stamp_path.unlink(missing_ok=True)
     return None
 
@@ -783,7 +742,7 @@ def is_codex(target: dict[str, str], command: str) -> bool:
 
 
 def open_pick(server: str, pane: str, body: bytes) -> None:
-    """Asks what to do with text selected in a pane without Codex: a note on it, or keep it."""
+    """Asks what to do with text selected in a pane: a note on it, or keep it."""
     try:
         text = body.decode("utf-8").strip()
     except UnicodeDecodeError as error:
@@ -816,7 +775,7 @@ def pick_selection(server: str, pane: str) -> None:
 def store_command(session: str, *args: str) -> tuple[bool, str]:
     """One command of the user on the store. Without a session it goes to the newest conversation of the directory."""
     # The tmux server may have been started by an agent, whose session id it then hands to every popup.
-    env = {key: value for key, value in os.environ.items() if key not in ("NOTES_KEEPING_SESSION", "PI_SESSION_ID", "CLAUDE_CODE_SESSION_ID")}
+    env = {key: value for key, value in os.environ.items() if key not in ("NOTES_KEEPING_SESSION", "PI_SESSION_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID")}
     command = [str(Path(__file__).resolve().parent / "notes-keeping-lists"), *args, *(["--session", session] if session else [])]
     done = subprocess.run(command, capture_output=True, text=True, check=False, env=env)
     said = (done.stdout if done.returncode == 0 else done.stderr).strip().split("\n")[0]
@@ -861,49 +820,27 @@ def capture(server: str, pane: str) -> None:
             raise ValueError("source tmux pane no longer exists")
         session, cwd, selection, running = shown.stdout.decode().rstrip("\n").split("\t")
         target = mapping_header(server, pane, session)
-        if not is_codex(target, running):
-            if selection == "1":
-                command = shlex.join([sys.executable, str(Path(__file__).resolve()), "pick-selection", server, pane])
-                if tmux(server, "send-keys", "-t", pane, "-X", "pipe-and-cancel", command).returncode != 0:
-                    raise ValueError("could not capture the tmux selection")
-                return
-            stamp_path = key_path("stamps", server, pane)
-            copied = stamped_selection(target, stamp_path)
-            if copied is None:
-                raise ValueError("mark or copy text first")
-            stamp_path.unlink(missing_ok=True)
-            open_pick(server, pane, copied[1])
-            return
-        start(quiet=True)
         arm = take_clipboard_arm(server, pane)
         if selection == "1":
-            mapping = validate_mapping(target)
-            command = shlex.join([
-                sys.executable, str(Path(__file__).resolve()), "capture-selection",
-                server, pane, session, mapping["generation"], str(time.time()),
-            ])
+            command = shlex.join([sys.executable, str(Path(__file__).resolve()), "pick-selection", server, pane])
             # Pipe the marked range without changing tmux buffers or the clipboard.
-            sent = tmux(server, "send-keys", "-t", pane, "-X", "pipe-and-cancel", command)
-            if sent.returncode != 0:
+            if tmux(server, "send-keys", "-t", pane, "-X", "pipe-and-cancel", command).returncode != 0:
                 raise ValueError("could not capture the tmux selection")
             return
         stamp_path = key_path("stamps", server, pane)
-        if arm is not None or stamp_path.exists():
-            target["generation"] = validate_mapping(target)["generation"]
-            copied = stamped_selection(target, stamp_path)
-            if copied is not None:
-                copied_at, body = copied
-                open_capture(target, cwd, copied_at, body, stamp_path)
-                return
-            if arm is not None:
-                body = clipboard_preview(arm, target)
-                if body:
-                    open_capture(target, cwd, time.time(), body, label="Clipboard preview")
-                    return
+        body = stamped_selection(target, stamp_path)
+        if body is None and arm is not None:
+            body = clipboard_preview(arm, {**target, "generation": validate_mapping(target)["generation"]})
+        if body:
+            stamp_path.unlink(missing_ok=True)
+            open_pick(server, pane, body)
+            return
+        if not is_codex(target, running):
+            raise ValueError("mark or copy text first")
+        start(quiet=True)
         open_workspace(server, pane, session, cwd)
     except Exception as error:
         pane_message(server, pane, f"notes-keeping: {error}")
-        return
 
 
 def sanitized(text: str) -> str:
@@ -1649,8 +1586,6 @@ def main() -> None:
         arm_clipboard(*sys.argv[2:4])
     elif command == "capture" and len(sys.argv) == 4:
         capture(*sys.argv[2:4])
-    elif command == "capture-selection" and len(sys.argv) == 7:
-        capture_selection(*sys.argv[2:])
     elif command == "pick-selection" and len(sys.argv) == 4:
         pick_selection(*sys.argv[2:])
     elif command == "pick-popup" and len(sys.argv) == 6:

@@ -44,7 +44,7 @@ check 'add records Codex in the action log' yes "$(grep -q '| codex | added |' "
 check 'add refuses a duplicate item' 2 "$($ADAPTER --file "$file" add 'Ship the adapter' >/dev/null 2>&1; echo $?)"
 
 prompt="$(hook UserPromptSubmit)"
-check 'prompt hook injects the notes path' yes "$(case "$prompt" in *"Codex session notes: $file"*) echo yes ;; *) echo no ;; esac)"
+check 'prompt hook says how to change a todo of the old file' yes "$(case "$prompt" in *"--file \\\"$file\\\" status"*) echo yes ;; *) echo no ;; esac)"
 check 'prompt hook injects the current open todo' yes "$(case "$prompt" in *'- [ ] Ship the adapter'*) echo yes ;; *) echo no ;; esac)"
 
 $ADAPTER --file "$file" status "$id" in-progress >/dev/null

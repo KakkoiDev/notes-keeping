@@ -22,7 +22,7 @@ function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'nk-pi-')))
   scratch.push(root)
   for (const name of ['notes', 'app', 'pi', 'sessions']) mkdirSync(join(root, name))
-  const { CLAUDE_CODE_SESSION_ID: _, NOTES_KEEPING_SESSION: __, NOTES_KEEPING_OFFER: ___, PI_SESSION_ID: ____, ...rest } = process.env
+  const { CLAUDE_CODE_SESSION_ID: _, NOTES_KEEPING_SESSION: __, NOTES_KEEPING_OFFER: ___, PI_SESSION_ID: ____, CODEX_THREAD_ID: _____, ...rest } = process.env
   const env = { ...rest, NOTES_KEEPING_DIR: join(root, 'notes'), PI_CODING_AGENT_DIR: join(root, 'pi'), FAKE_MODEL_LOG: join(root, 'model.log') }
   const app = join(root, 'app')
   const notes = (session: string, ...args: string[]) => {

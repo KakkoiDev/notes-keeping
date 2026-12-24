@@ -1,5 +1,5 @@
 {
-  "description": "Keep session todos in Codex context and create per-session notes files.",
+  "description": "Todos, notes, kept texts and previous notes in Codex.",
   "hooks": {
     "SessionStart": [
       {
@@ -7,6 +7,7 @@
           {
             "type": "command",
             "command": "bun \"${PLUGIN_ROOT}/bin/notes-keeping-codex\" hook",
+            "timeout": 10,
             "statusMessage": "Starting session notes",
             "additionalContextLimit": 12000
           }
@@ -19,8 +20,32 @@
           {
             "type": "command",
             "command": "bun \"${PLUGIN_ROOT}/bin/notes-keeping-codex\" hook",
-            "statusMessage": "Loading session todos",
+            "timeout": 10,
+            "statusMessage": "Loading session notes",
             "additionalContextLimit": 12000
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun \"${PLUGIN_ROOT}/bin/notes-keeping-codex\" hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bun \"${PLUGIN_ROOT}/bin/notes-keeping-codex\" hook",
+            "timeout": 10
           }
         ]
       }
@@ -31,6 +56,7 @@
           {
             "type": "command",
             "command": "bun \"${PLUGIN_ROOT}/bin/notes-keeping-codex\" hook",
+            "timeout": 10,
             "statusMessage": "Releasing session notes mapping"
           }
         ]
