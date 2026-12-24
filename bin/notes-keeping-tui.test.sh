@@ -6,6 +6,7 @@ export PATH="$ROOT/bin:$PATH"
 TMP_ROOT="${TMPDIR:-/tmp}"
 H="$(mktemp -d "$TMP_ROOT/nk-tui.XXXXXX")"
 export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$ROOT/tests"
 export NOTES_KEEPING_DIR="$H/notes"
 export NOTES_KEEPING_CODEX_STATE="$H/state"
 export GIT_AUTHOR_NAME='notes-keeping test'
@@ -36,8 +37,9 @@ binding() {
 event() {
   local pane="$1" event_id="$2" category="$3" text="$4" action="${5:-save}"
   TUI="$ROOT/bin/notes-keeping-tui" SOCKET="$SOCKET" PANE="$pane" SESSION="$SESSION" EVENT="$event_id" CATEGORY="$category" TEXT="$text" ACTION="$action" python3 - <<'PY'
-import hashlib, importlib.machinery, os, time
-module = importlib.machinery.SourceFileLoader('notes_keeping_tui', os.environ['TUI']).load_module()
+import hashlib, os, time
+from load_script import load_script
+module = load_script('notes_keeping_tui', os.environ['TUI'])
 body = os.environ['TEXT'].encode()
 header = {
     'type': 'capture',
@@ -67,8 +69,9 @@ NOTE_TWO="$(binding codex002)"
 "$ROOT/bin/notes-keeping-tui" start >/dev/null
 
 TUI="$ROOT/bin/notes-keeping-tui" SOCKET="$SOCKET" PANE="${PANES[0]}" python3 - <<'PY'
-import importlib.machinery, os
-module = importlib.machinery.SourceFileLoader('notes_keeping_tui_panel_branch', os.environ['TUI']).load_module()
+import os
+from load_script import load_script
+module = load_script('notes_keeping_tui_panel_branch', os.environ['TUI'])
 opened = []
 module.open_workspace = lambda server, pane, session, cwd: opened.append((server, pane, session, cwd))
 module.capture(os.environ['SOCKET'], os.environ['PANE'])
@@ -131,8 +134,9 @@ assert module.NAVIGATION['1'] == 0 and module.NAVIGATION['5'] == 4
 PY
 
 TUI="$ROOT/bin/notes-keeping-tui" CWD="$H/project" python3 - <<'PY'
-import importlib.machinery, os
-module = importlib.machinery.SourceFileLoader('notes_keeping_tui_targets', os.environ['TUI']).load_module()
+import os
+from load_script import load_script
+module = load_script('notes_keeping_tui_targets', os.environ['TUI'])
 response, _ = module.request({'type': 'targets', 'cwd': os.environ['CWD']})
 assert len(response['targets']) == 2
 PY
@@ -155,8 +159,9 @@ grep -q '| captain | added |' "$NOTE_ONE"
 grep -q 'transport=tmux/codex event=11111111111111111111111111111111' "$NOTE_ONE"
 
 TUI="$ROOT/bin/notes-keeping-tui" SOCKET="$SOCKET" PANE="${PANES[0]}" SESSION="$SESSION" python3 - <<'PY'
-import importlib.machinery, json, os
-module = importlib.machinery.SourceFileLoader('notes_keeping_tui_panel', os.environ['TUI']).load_module()
+import json, os
+from load_script import load_script
+module = load_script('notes_keeping_tui_panel', os.environ['TUI'])
 header = {'tmuxServer': os.environ['SOCKET'], 'paneId': os.environ['PANE'], 'tmuxSessionId': os.environ['SESSION']}
 response, body = module.request({'type': 'workspace', **header})
 workspace = json.loads(body)
@@ -227,12 +232,15 @@ assert source_path.read_bytes() == saved_source
 PY
 
 TUI="$ROOT/bin/notes-keeping-tui" ADAPTER="$ROOT/bin/notes-keeping-codex" CWD="$H/project" SOCKET="$SOCKET" PANE="${PANES[0]}" SESSION="$SESSION" python3 - <<'PY'
-import hashlib, importlib.machinery, json, os, pty, select, shlex, subprocess, time
+import fcntl, hashlib, json, os, pty, select, shlex, struct, subprocess, termios, time
+from load_script import load_script
 from pathlib import Path
-module = importlib.machinery.SourceFileLoader('notes_keeping_tui_navigation', os.environ['TUI']).load_module()
+module = load_script('notes_keeping_tui_navigation', os.environ['TUI'])
 
 def run(args, keys):
     master, slave = pty.openpty()
+    # A new pty is 0x0, which Python 3.9 reports as is: the popup would draw 3 rows.
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
     process = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
     os.close(slave)
     output = bytearray()

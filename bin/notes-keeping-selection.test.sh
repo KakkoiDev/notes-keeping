@@ -11,6 +11,7 @@ export GIT_AUTHOR_EMAIL='test@example.invalid'
 export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
 export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 export PYTHONDONTWRITEBYTECODE=1
+export PYTHONPATH="$ROOT/tests"
 export TEST_ROOT="$ROOT"
 export TEST_FIXTURE="$fixture"
 export TEST_TMUX="nk-select-$$"
@@ -18,7 +19,6 @@ trap '"$ROOT/bin/notes-keeping" stop >/dev/null 2>&1 || true; tmux -L "$TEST_TMU
 
 python3 - <<'PY'
 import fcntl
-import importlib.machinery
 import json
 import os
 import pty
@@ -31,11 +31,13 @@ import termios
 import time
 from pathlib import Path
 
+from load_script import load_script
+
 root = Path(os.environ['TEST_ROOT'])
 fixture = Path(os.environ['TEST_FIXTURE'])
 cli = root / 'bin/notes-keeping'
 adapter = root / 'bin/notes-keeping-codex'
-module = importlib.machinery.SourceFileLoader('selection_tui', str(root / 'bin/notes-keeping-tui')).load_module()
+module = load_script('selection_tui', str(root / 'bin/notes-keeping-tui'))
 server_cmd = ['tmux', '-L', os.environ['TEST_TMUX'], '-f', '/dev/null']
 env = {**os.environ, 'TERM': 'xterm-256color'}
 env.pop('TMUX', None)

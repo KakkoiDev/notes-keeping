@@ -598,11 +598,10 @@ check 'open on a missing notes file exits 1' '1' "$(b open "$H/none.md" 2>/dev/n
 # write_json from two processes at once: each write lands whole, none fails on a shared temporary file.
 home
 writer() {
-  python3 -c '
-import importlib.machinery, importlib.util, sys
-loader = importlib.machinery.SourceFileLoader("bridge", sys.argv[1])
-bridge = importlib.util.module_from_spec(importlib.util.spec_from_loader("bridge", loader))
-loader.exec_module(bridge)
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$(dirname "$0")/../tests" python3 -c '
+import sys
+from load_script import load_script
+bridge = load_script("bridge", sys.argv[1])
 failed = 0
 for i in range(500):
     try:
