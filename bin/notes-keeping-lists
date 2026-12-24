@@ -1,0 +1,90 @@
+#!/usr/bin/env bun
+import { parseArgs } from 'node:util'
+import { ListError, MOVES, addTodo, listTodos, openLists, setTodo, type Caller, type Move, type Todo } from '../hooks/lists'
+import { notesDirectory } from '../hooks/worklist'
+
+const usage = `Usage:
+  notes-keeping todo add --title TITLE [--detail TEXT]
+  notes-keeping todo set ID working|stuck|done|dropped [--reason TEXT]
+  notes-keeping todo list [--all]
+Every command also takes:
+  --json          print JSON
+  --as WHO        human or agent:NAME; the default is agent:claude inside Claude Code, else human
+  --session ID    the conversation; the default is the one this command runs in
+  --request ID    makes a repeat of the same change harmless`
+
+class UsageError extends Error {}
+
+const { NOTES_KEEPING_SESSION, CLAUDE_CODE_SESSION_ID } = process.env
+
+function parse(args: string[]) {
+  try {
+    return parseArgs({
+      args, allowPositionals: true,
+      options: {
+        title: { type: 'string' }, detail: { type: 'string' }, reason: { type: 'string' }, all: { type: 'boolean' },
+        json: { type: 'boolean' }, as: { type: 'string' }, session: { type: 'string' }, request: { type: 'string' },
+      },
+    })
+  } catch (error) {
+    throw new UsageError(`${(error as Error).message}\n${usage}`)
+  }
+}
+
+function line(todo: Todo): string {
+  return `${todo.id}  ${todo.state}  ${todo.title}${todo.reason === null ? '' : ` (${todo.reason})`}`
+}
+
+function run(args: string[]): void {
+  const { values, positionals } = parse(args)
+  const [noun, verb, ...rest] = positionals
+  const { json, as, session, request, ...options } = values
+  const only = (count: number, ...names: string[]) => {
+    if (rest.length !== count || Object.keys(options).some(name => !names.includes(name))) throw new UsageError(usage)
+  }
+  if (as !== undefined && !/^(human|agent:[a-z0-9][a-z0-9._-]*)$/.test(as)) throw new UsageError('--as takes human or agent:NAME')
+  const caller: Caller = {
+    cwd: process.cwd(),
+    session: session || NOTES_KEEPING_SESSION || CLAUDE_CODE_SESSION_ID || undefined,
+    actor: as ?? (CLAUDE_CODE_SESSION_ID ? 'agent:claude' : 'human'),
+    request,
+  }
+  const show = (found: Todo | Todo[]) => {
+    if (json) console.log(JSON.stringify(found))
+    else for (const todo of [found].flat()) console.log(line(todo))
+  }
+
+  switch (`${noun} ${verb}`) {
+    case 'todo add': {
+      only(0, 'title', 'detail')
+      const title = values.title?.trim() ?? ''
+      if (title === '' || title.length > 1000 || /[\u0000-\u001f\u007f]/.test(title)) throw new UsageError('--title takes one line of 1 to 1,000 characters')
+      using db = openLists(notesDirectory())
+      return show(addTodo(db, caller, title, values.detail?.trim() || null))
+    }
+    case 'todo set': {
+      only(2, 'reason')
+      const [id, state] = rest as [string, Move]
+      const reason = values.reason?.trim() || null
+      if (!MOVES.includes(state)) throw new UsageError('a todo is set to working, stuck, done or dropped')
+      if (state === 'stuck' && reason === null) throw new UsageError('stuck needs a --reason')
+      using db = openLists(notesDirectory())
+      return show(setTodo(db, caller, id, state, reason))
+    }
+    case 'todo list': {
+      only(0, 'all')
+      using db = openLists(notesDirectory())
+      return show(listTodos(db, caller, values.all ?? false))
+    }
+    default:
+      throw new UsageError(usage)
+  }
+}
+
+try {
+  run(process.argv.slice(2))
+} catch (error) {
+  if (!(error instanceof UsageError || error instanceof ListError)) throw error
+  console.error(`notes-keeping: ${error.message}`)
+  process.exit(error instanceof UsageError ? 2 : 1)
+}
