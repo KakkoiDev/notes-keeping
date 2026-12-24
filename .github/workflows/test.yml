@@ -51,6 +51,19 @@ jobs:
       - name: Standalone install and update tests
         run: bin/notes-keeping-cli.test.sh
 
+  pi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+      - name: Install pi
+        run: npm install -g @earendil-works/pi-coding-agent@0.87.1
+      - name: pi extension tests
+        run: bun test bin/notes-keeping-pi.test.mts
+
   tmux:
     runs-on: ubuntu-latest
     strategy:

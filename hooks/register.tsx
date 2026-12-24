@@ -47,6 +47,7 @@ import { TodoSlot, blockedFirst, hiddenFor, isShown, nextFilter, nextShown, rowI
 import type { Landing } from './todos'
 import { WorkSlot, ageOf, answerText, copyText, details, unlinkedRows, nameOf, reportHead, selectedRow, todoLines, unlinkedText, workerBlock, reportRowOf } from './work'
 import type { Task } from './worklist'
+import { commandDenial, denial, isUnder } from './guard'
 import { changedText, countsOf, dayOf, offerContext, type Line } from './offer'
 
 const NAME = 'notes-keeping'
@@ -836,35 +837,12 @@ async function realOf($: EngineInterface, path: string): Promise<string | undefi
   return folder?.realPath === undefined ? undefined : `${folder.realPath.replace(/\/$/, '')}${path.slice(cut)}`
 }
 
-function isUnder(path: string, dir: string): boolean {
-  return path === dir || path.startsWith(`${dir}/`)
-}
-
-function denial(path: string): string {
-  return `${NAME}: ${path} is the user's notes; only the user writes them, through /notes-keeping.`
-}
-
 // Denies a path in the notes folder, as written or as its real path.
 async function guard($: EngineInterface, path: string): Promise<string | undefined> {
   const dir = await notesDir($)
   if (isUnder(path, dir)) return denial(path)
   const [real, realDir] = await Promise.all([realOf($, path), realOf($, dir)])
   return real !== undefined && isUnder(real, realDir ?? dir) ? denial(path) : undefined
-}
-
-// A redirect to a file (not 2>&1 or 2>/dev/null), an in-place edit, or a command that writes, moves or runs code.
-const BASH_WRITE = /(?<![0-9])>(?!&)|\bsed\b[^|;&]*\s-i|\b(?:tee|rm|mv|cp|truncate|dd|touch|install|ln|python3?|perl|node|ruby|sqlite3)\b/
-
-// A notes-keeping command that says the human acts.
-const AS_HUMAN = /\bnotes-keeping\b.*(?:\s--as[=\s]\s*['"]?human\b)|"actor"\s*:\s*"captain".*\bnotes-keeping\b/
-
-// Denies a Bash command that acts as the human, or that names the notes folder and writes; best effort, as a command can
-// name a path many ways.
-async function bashGuard($: EngineInterface, command: string): Promise<string | undefined> {
-  if (AS_HUMAN.test(command)) return `${NAME}: an agent does not act as the user; run it without --as human or the captain actor.`
-  const dir = await notesDir($)
-  const named = [dir, `~/${DIR}`, `$HOME/${DIR}`, `\${HOME}/${DIR}`].find(spelling => command.includes(spelling))
-  return named !== undefined && BASH_WRITE.test(command) ? denial(named) : undefined
 }
 
 async function noteFiles($: EngineInterface, dir: string): Promise<string[]> {
@@ -1794,7 +1772,7 @@ export const register: Register = on => {
   }).catch(($, e, next) => (next.called ? next(e) : { deny: `${NAME}: its notes guard failed.` }))
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
-    const deny = await bashGuard($, e.command)
+    const deny = commandDenial(e.command, await notesDir($))
     return deny === undefined ? next(e) : { deny }
   }).catch(($, e, next) => (next.called ? next(e) : { deny: `${NAME}: its notes guard failed.` }))
 

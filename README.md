@@ -18,6 +18,24 @@ The installer puts `notes-keeping` in `~/.local/bin` and the active package at `
 
 Add `~/.local/share/notes-keeping/current` as an absolute path in `CLAUDE_CODE_PLUGIN_DIRS` in your Claude Code settings. The native panel and selection band remain available. Claude's `session.start` hook starts or reuses the installed runtime.
 
+### pi
+
+```sh
+pi install ~/.local/share/notes-keeping/current/hooks/pi.ts
+```
+
+Start pi again, or type `/reload`. `notes-keeping update` updates it too. `pi remove` with the same path takes it out. Tested with pi 0.87.1.
+
+In pi, todos, previous notes, notes and kept texts work as described under [Commands](#commands):
+
+- A new conversation, `/new` and a fork show the three newest previous notes above the prompt until your first message.
+- Your next message takes the waiting notes along. A message that starts with `/` while the agent works does not; they wait for the one after.
+- After a resume or a compaction the agent gets its todos and kept texts back.
+- The agent is reminded once, before it finishes, of a todo it left `working` or a title it did not update.
+- The agent cannot run a command `--as human` or write in the notes folder. This stops mistakes, not intent.
+
+There is no panel and no selection key in pi: add a note from another terminal in the same project with `notes-keeping note add`. It goes to the project's newest conversation that has a list; `--session ID` names another, and `/session` in pi shows the ID.
+
 ### Codex CLI
 
 From inside tmux, run:
@@ -121,11 +139,11 @@ notes-keeping todo list                 # --all adds the done and dropped ones
 ```
 
 - A todo starts as `new`. `stuck` needs a reason. Nothing is deleted.
-- The conversation is `--session ID`, else `NOTES_KEEPING_SESSION`, else Claude Code's own session id. Its list is
-  created by its first todo. In a plain terminal the command uses the newest list of the same project.
+- The conversation is `--session ID`, else `NOTES_KEEPING_SESSION`, else the session id that pi or Claude Code gives its agent's
+  commands. Its list is created by its first todo. In a plain terminal the command uses the newest list of the same project.
 - Every worktree of a git repository is the same project. Outside git, the project is the folder.
-- `--as human` or `--as agent:NAME` says who acts. The default is `agent:claude` inside Claude Code, else `human`.
-  In Claude Code, a Bash command of the agent with `--as human` is denied. This stops mistakes, not intent.
+- `--as human` or `--as agent:NAME` says who acts. The default is `agent:claude` or `agent:pi` for a command that
+  agent runs, else `human`. Both deny their agent a shell command with `--as human`. This stops mistakes, not intent.
 - `--request ID` makes a repeat harmless: the same id answers what it answered the first time.
 - `--json` prints JSON. Exit code 0 means the change is saved, 1 that it was refused, 2 that the command is wrong.
 
@@ -818,4 +836,4 @@ The Notes button's chord works only when `~/.claude/keybindings.json` binds it:
 
 ## Tests
 
-`claude plugin test .` and `claude plugin validate .` from this folder; `bin/notes-keeping-bridge.test.sh` for the bridge (needs a firstmate checkout at `FM_ROOT`, default `~/Code/firstmate`).
+`claude plugin test .` and `claude plugin validate .` from this folder; `bun test bin/notes-keeping-pi.test.mts` for the pi extension (runs the `pi` on `PATH` with a fake model); `bin/notes-keeping-bridge.test.sh` for the bridge (needs a firstmate checkout at `FM_ROOT`, default `~/Code/firstmate`).
