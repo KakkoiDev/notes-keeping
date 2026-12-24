@@ -375,25 +375,51 @@ def list_popup(session: str) -> None:
         termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old)
 
 
+def visible(blocks: list[tuple[str, list[str]]], selected: int, height: int) -> list[str]:
+    """The lines of the blocks around the selected one that fit, and a last line that counts the entries left out."""
+    lines = [line for _, block in blocks for line in block]
+    if len(lines) <= height:
+        return lines
+    first, last = selected, selected + 1
+    for start in range(selected + 1):
+        used = 0
+        end = start
+        while end < len(blocks) and used + len(blocks[end][1]) < height:
+            used += len(blocks[end][1])
+            end += 1
+        if end > selected:
+            first, last = start, end
+            break
+    lines = [line for _, block in blocks[first:last] for line in block][1 - height:]
+    left_out = []
+    for side, hidden in (("above", blocks[:first]), ("below", blocks[last:])):
+        kinds = [kind for kind, _ in hidden]
+        counts = [f"{kinds.count(kind)} {name}{'' if kinds.count(kind) == 1 else 's'}" for kind, name in (("note", "note"), ("keep", "kept text")) if kind in kinds]
+        if counts:
+            left_out.append(f"{', '.join(counts)} {side}")
+    return [*lines, f"  ... {', '.join(left_out)}"] if left_out else lines
+
+
 def draw_list(session: str, held: dict[str, Any], entries: list[tuple[str, dict[str, Any]]], cursor: int, message: str) -> None:
     size = shutil.get_terminal_size()
     waiting, todos = len(held["notes"]), held["open"]
-    lines: list[str] = []
+    # A title is in one block with the first entry under it, so that neither shows without the other.
+    blocks: list[tuple[str, list[str]]] = []
     selected = 0
     for kind, title, empty in (("note", "NOTES WAITING", "No note waits."), ("keep", "KEPT", "Nothing kept.")):
-        lines.append(title)
+        head = ["", title] if blocks else [title]
         own = [(index, entry) for index, (found, entry) in enumerate(entries) if found == kind]
         for index, entry in own or [(-1, {"text": empty})]:
             start, end = ("\x1b[7m", "\x1b[0m") if index == cursor else ("", "")
             if index == cursor:
-                selected = len(lines)
+                selected = len(blocks)
             texts = [f'"{entry["quote"]}"', f'  -> {entry["text"].strip()}'] if kind == "note" and index >= 0 else [entry["text"]]
-            lines += [f"  {start}{'  ' if text.startswith('  ') else ''}{fit(text, size.columns - 6)}{end}" for text in texts]
-        lines.append("")
-    height = max(1, size.lines - 6)
-    first = max(0, min(selected + 2 - height, len(lines) - height))
+            rows = [f"  {start}{'  ' if text.startswith('  ') else ''}{fit(text, size.columns - 6)}{end}" for text in texts]
+            blocks.append((kind if own else "", [*head, *rows]))
+            head = []
+    lines = visible(blocks, selected, max(2, size.lines - 6))
     count = f"{todos} open todo{'' if todos == 1 else 's'}, {waiting} note{'' if waiting == 1 else 's'} waiting"
-    shown = [fit(f"For {conversation(session)}", size.columns - 1), count, "", *lines[first:first + height], fit(message, size.columns - 1)]
+    shown = [fit(f"For {conversation(session)}", size.columns - 1), count, "", *lines, fit(message, size.columns - 1)]
     print("\x1b[2J\x1b[H" + "\r\n".join([*shown, "x Remove   u Undo   Up/Down Move   Esc Close"]), end="", flush=True)
 
 

@@ -96,6 +96,46 @@ assert len(picked) == 1 and 'clipboard changed while reading' in messages[-1]
 
 PY
 
+# The list at every height, size and selected entry: what does not fit is counted, and a title has an entry under it.
+TUI="$ROOT/bin/notes-keeping-tui" python3 - <<'PY'
+import contextlib
+import io
+import os
+import re
+from load_script import load_script
+module = load_script('notes_keeping_tui_list', os.environ['TUI'])
+
+def drawn(notes, kept, cursor, rows):
+    module.shutil.get_terminal_size = lambda: os.terminal_size((75, rows))
+    entries = [('note', {'id': n, 'quote': f'quote {n}', 'text': f'note {n}'}) for n in range(notes)]
+    entries += [('keep', {'id': n, 'text': f'kept {n}'}) for n in range(kept)]
+    held = {'notes': entries[:notes], 'kept': entries[notes:], 'open': 0}
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        module.draw_list('session', held, entries, cursor, '')
+    return out.getvalue().replace('\x1b[2J\x1b[H', '').split('\r\n')
+
+# A terminal of 110 x 30 gives the popup 13 rows.
+assert '  ... 1 note, 1 kept text below' in drawn(3, 1, 0, 13), drawn(3, 1, 0, 13)
+assert '  ... 2 kept texts below' in drawn(2, 2, 0, 13), drawn(2, 2, 0, 13)
+assert '  ... 2 notes above, 1 kept text below' in drawn(3, 2, 3, 12), drawn(3, 2, 3, 12)
+assert not [line for line in drawn(1, 1, 0, 13) if '...' in line]
+for rows in range(7, 40):
+    for notes in range(5):
+        for kept in range(5):
+            for cursor in range(max(1, notes + kept)):
+                lines = drawn(notes, kept, cursor, rows)
+                case = (rows, notes, kept, cursor, lines)
+                assert len(lines) <= rows, case
+                assert not (notes + kept) or any('\x1b[7m' in line for line in lines), case
+                for title in ('NOTES WAITING', 'KEPT'):
+                    assert title not in lines or lines[lines.index(title) + 1].startswith('  ') and '...' not in lines[lines.index(title) + 1], case
+                sign = ' '.join(line for line in lines if '...' in line)
+                for total, shown, word in ((notes, r'-> note \d', 'note'), (kept, r'kept \d', 'kept text')):
+                    seen = sum(bool(re.search(shown, line)) for line in lines)
+                    assert seen + sum(int(n) for n in re.findall(rf'(\d+) {word}', sign)) == total, case
+PY
+
 [ "$NOTE_ONE" != "$NOTE_TWO" ]
 
 REQUEST='{"version":1,"kind":"update","text":"replay once","actor":"captain","transport":"tmux/codex","eventId":"44444444444444444444444444444444","at":1700000000000}'
@@ -124,5 +164,6 @@ kill "$OTHER"
 printf 'ok   two panes map to distinct notes\n'
 printf 'ok   event replay writes once\n'
 printf 'ok   no-selection opens the list of notes and kept texts\n'
+printf 'ok   the list counts the notes and kept texts that do not fit\n'
 printf 'ok   clipboard preview requires a fresh one-shot arm and rejects a race\n'
 printf 'ok   a service left by an older version can be stopped, no other process is\n'
