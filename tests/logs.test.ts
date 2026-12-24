@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { ACTORS, actorLabel } from '../hooks/actors'
+import { ACTORS } from '../hooks/actors'
 import { PICKUP_MS, addsItem, ageOf, importLegacy, logRow, overdue, pickedEntry, readRows, recordedEntry, unpicked } from '../hooks/logs'
 import { addChat, addLogs, addUpdate, create, inject, injectPrevious, logsHint, sections, setTodo } from '../hooks/notes'
 
@@ -12,7 +12,7 @@ test('an age is the largest whole unit, and never negative', () => {
 })
 
 describe('actors', () => {
-  test('the config names each actor once with a kind and a label, Laya by the models it runs', () => {
+  test('the config names each actor once with a kind', () => {
     expect(ACTORS.map(actor => actor.id)).toEqual(['captain', 'firstmate', 'codex', 'laya', 'plugin', 'unknown'])
     expect(new Set(ACTORS.map(actor => actor.id)).size).toBe(ACTORS.length)
     expect(Object.fromEntries(ACTORS.map(actor => [actor.id, actor.kind]))).toEqual({
@@ -23,9 +23,6 @@ describe('actors', () => {
       plugin: 'plugin',
       unknown: 'unknown',
     })
-    expect(actorLabel('laya')).toContain('aac6fef/laya-mlx')
-    expect(actorLabel('firstmate')).toContain('Claude Opus 5.5')
-    expect(actorLabel('unknown')).not.toMatch(/captain|human/i)
   })
 })
 
@@ -109,7 +106,7 @@ describe('recorded and picked up', () => {
 
   test('a todo note is recorded when it adds an item; status changes alone, by anyone, are not', () => {
     expect(addsItem(['Review: todo -> done (captain)', '+ [ ] Ship it [id:ab12cd3]'])).toBe(true)
-    expect(addsItem(['Review: todo -> done (captain) [id:ab12cd3]', 'Review: todo -> in-progress (laya)', 'Ship: todo -> done (firstmate run-a)'])).toBe(false)
+    expect(addsItem(['Review: todo -> done (captain) [id:ab12cd3]', 'Review: todo -> in-progress (unknown)', 'Ship: todo -> done (firstmate run-a)'])).toBe(false)
   })
 })
 

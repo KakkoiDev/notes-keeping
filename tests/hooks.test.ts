@@ -14,7 +14,6 @@ const NEXT_ID = 'fedcba98-0000-4000-8000-000000000000'
 const NOW = `${DIR}/2026-10-26-10-58-firstmate-abcdef12.md`
 const FILE = '2026-10-26-10-58-firstmate-abcdef12.md'
 const ACTION = 'app:cycleDiffBase'
-const PYTHON = `${HOME}/.laya-venv/bin/python`
 
 // An item line or its source line as written, with the id the plugin gives it; the text without ids, for assertions ids are not part of.
 const tag = (text: string) => `${text} <!-- id:${idFor(text, new Set())} -->`
@@ -29,7 +28,6 @@ const bare = (text: string | undefined) => withoutIds(text ?? '')
 // The note a reply to text selected in `row` carries in # Chat, the first in that row.
 const anchor = (row: string, note: number) => ` <!-- note:s${note} row:${row} at:0 -->`
 
-type Ask = { lines: { id: string; text: string }[]; statuses: { id: string; text: string }[]; answer: string }
 const BRIDGE = `${ROOT}/config/notes-keeping-bridge`
 // What the fake bridge reports for status, the change lines each notify sent, the updates pending hands out once, and each answer.
 const bridge: {
@@ -47,8 +45,6 @@ const bridge: {
 } = { links: {}, notified: [], calls: [], argv: [], pending: [], answers: [], statusError: undefined, requests: [], picked: {} }
 // The request id the fake bridge prints for its nth note.
 const requestOf = (n: number) => `nk-${String(n).padStart(16, '0')}`
-// What the fake Laya answers; left undefined, the call fails.
-const laya: { answer: ((ask: Ask) => unknown) | undefined; asks: Ask[] } = { answer: undefined, asks: [] }
 // What the fake label model answers per prompt; left undefined, the call fails as an API error.
 const model: { answer: ((prompt: string) => string) | undefined; asks: string[] } = { answer: undefined, asks: [] }
 // What pbpaste prints; left undefined, the clipboard cannot be read.
@@ -91,8 +87,6 @@ function engine(
   head: { text: string } = { text: '' },
   session: { id: string } = { id: SESSION },
 ) {
-  laya.answer = undefined
-  laya.asks = []
   bridge.links = {}
   bridge.notified = []
   bridge.calls = []
@@ -170,12 +164,6 @@ function engine(
         worklist.tasks.push(result)
       }
       return { value: { exitCode: 0, stdout: JSON.stringify(result), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
-    }
-    if (e.argv[0] === PYTHON) {
-      const ask = JSON.parse(e.init?.stdin ?? '{}') as Ask
-      laya.asks.push(ask)
-      const stdout = laya.answer === undefined ? '' : JSON.stringify(laya.answer(ask))
-      return { value: { exitCode: laya.answer === undefined ? 1 : 0, stdout, stderr: laya.answer === undefined ? 'boom' : '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (e.argv[0] === 'pbpaste') {
       return { value: { exitCode: clipboard.text === undefined ? 1 : 0, stdout: clipboard.text ?? '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
@@ -675,13 +663,6 @@ test('history lists earlier notes of every project newest first and continues th
   expect(picked.context?.[0]).toContain((fs[old] ?? 'missing').trimEnd())
   expect(bare(fs[NOW]).startsWith(`# Objectives\n\nContinuation of: 2026-10-24-09-00-firstmate-11111111.md\n\nSessions: ${SESSION}\n\nOld plan\nA deleted line\n\nToday plan\n\n## Updates\n\n[UPDATE] 2026-10-24-10-00\nold change\n\n# Todo\n\n- [~] old change\n\n# Important`)).toBe(true)
   expect(fs[NOW]).not.toContain('shipped')
-  fs[PYTHON] = ''
-  fakeLaya()
-  await run($, 'todo sync')
-  const asked = laya.asks.flatMap(ask => ask.lines.map(line => line.text))
-  expect(asked).toContain('Today plan')
-  expect(asked).not.toContain('A deleted line')
-
   await run($, 'update new requirement')
   await run($, 'history 2')
   expect(fs[old]).toBe(before)
@@ -1733,165 +1714,41 @@ function complete($: Engine, answer: string) {
   return $.turn.complete({ answer, durationMs: 1, isAborted: false, turnId: 't1', reason: 'answer' })
 }
 
-// The top label at p, the other options sharing the rest.
-function verdict(said: { label: string; p: number }) {
-  const labels = ['not-mentioned', 'started', 'finished', 'rejected']
-  const rest = (1 - said.p) / (labels.length - 1)
-  return { ...said, probs: Object.fromEntries(labels.map(label => [label, label === said.label ? said.p : rest])) }
-}
-
-// Laya reads an objective line as a task, as background for the to-do line and unsure for the ongoing one; replies are read by the table.
-function fakeLaya(replies: Record<string, { label: string; p: number }> = {}) {
-  laya.answer = ask => ({
-    lines: Object.fromEntries(ask.lines.map(line => [line.id, line.text.startsWith('to-do') ? 0.05 : line.text.startsWith('ongoing') ? 0.5 : 0.95])),
-    statuses: Object.fromEntries(ask.statuses.map(status => [status.id, verdict(replies[status.id] ?? { label: 'not-mentioned', p: 0.9 })])),
-    predictMs: 1,
-  })
-}
-
-test('at launch Laya picks items from the objectives and every update becomes one; judged lines are not asked twice', async ($, on) => {
-  const fs: Fs = { [BOUND]: CAPTAIN_NOTES, [PYTHON]: '' }
-  const { git } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
+test('numbered objectives and updates become items; a paragraph, a bullet or a reply makes or moves none', async ($, on) => {
+  // The Python an earlier version ran its classifier with may still be installed: nothing runs it.
+  const fs: Fs = { [BOUND]: CAPTAIN_NOTES.replace('## Updates', '1. Ship the filter\n\n## Updates'), [`${HOME}/.laya-venv/bin/python`]: '' }
+  const { ui } = engine(on, fs, { ...SESSION_BOUND })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
-  expect(laya.asks).toHaveLength(1)
-  expect(laya.asks[0]?.lines.map(line => line.text)).toEqual(['I want a todo list kept by the plugin', 'to-do: not started yet', 'ongoing: being worked on'])
-  expect(laya.asks[0]?.statuses).toEqual([])
-  expect(fs[BOUND]).toBe(
-    CAPTAIN_NOTES.replace('I want a todo list kept by the plugin', tag('I want a todo list kept by the plugin'))
-      .replace('- ongoing: being worked on', `- ${tag('ongoing: being worked on')}`)
-      .replace('I want to see it live in the sidepanel.', tag('I want to see it live in the sidepanel.'))
-      .replace(
-        '# Important',
-        `# Todo\n\n- [ ] ${tag('I want a todo list kept by the plugin')}\n- [ ] ${tag('ongoing: being worked on')}\n- [ ] ${tag('I want to see it live in the sidepanel.')}\n\n# Important`,
-      ),
-  )
-  expect(commits(git)).toEqual([`todo: ${BOUND.split('/').pop()}`])
+  const list = '# Todo\n\n- [ ] Ship the filter\n- [ ] I want to see it live in the sidepanel.\n\n# Important'
+  expect(bare(fs[BOUND])).toContain(list)
+  await complete($, 'Started on the filter. The todo list kept by the plugin is under way.')
+  await flush()
+  expect(bare(fs[BOUND])).toContain(list)
 
-  // The captain deletes a line; a new launch does not bring it back and asks nothing.
-  fs[BOUND] = (fs[BOUND] ?? '').replace(`- [ ] ${tag('ongoing: being worked on')}\n`, '')
+  expect(ui.toasts.filter(text => !text.includes('no label'))).toEqual([])
+
+  // An item the captain deletes stays deleted, also when its objective line lost its id.
+  fs[BOUND] = (fs[BOUND] ?? '').replace(`- [ ] ${tag('Ship the filter')}\n`, '').replace(tag('Ship the filter'), 'Ship the filter')
   await run($, 'todo sync')
-  expect(laya.asks).toHaveLength(1)
-  expect(fs[BOUND]).not.toContain('- [ ] ongoing: being worked on')
+  expect(bare(fs[BOUND])).toContain('# Todo\n\n- [ ] I want to see it live in the sidepanel.\n\n# Important')
 })
 
-test('/notes-keeping update adds an item with no Laya call for it, and todo lists the items', async ($, on) => {
-  const fs: Fs = { [PYTHON]: '' }
+test('/notes-keeping update adds an item, a numbered objective is one, and todo lists them', async ($, on) => {
+  const fs: Fs = {}
   engine(on, fs)
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await run($, 'init')
-  await run($, 'objectives Plan the todo pane')
+  await run($, 'objectives 1. Plan the todo pane')
   await flush()
   await run($, 'update Add a Todo pane')
   await flush()
-  expect(laya.asks.flatMap(ask => ask.lines)).toEqual([{ id: 'plan the todo pane', text: 'Plan the todo pane' }])
   expect(bare(fs[NOW])).toContain('\n# Todo\n\n- [ ] Plan the todo pane\n- [ ] Add a Todo pane\n\n# Important')
   expect((await run($, 'todo')).text).toBe('In the notes file:\n1  [ ] Plan the todo pane\n2  [ ] Add a Todo pane')
   expect((await run($, 'todo nonsense')).text).toMatch(/^Usage: \/notes-keeping todo \[sync \| /)
 })
 
-test('without Laya installed the updates still become items, one toast says why, and the lines wait for Laya', async ($, on) => {
-  const fs: Fs = { [BOUND]: CAPTAIN_NOTES }
-  const { ui } = engine(on, fs, { ...SESSION_BOUND })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await flush()
-  expect(bare(fs[BOUND])).toContain('# Todo\n\n- [ ] I want to see it live in the sidepanel.\n\n# Important')
-  expect(ui.toasts.filter(text => text.includes('no Laya'))).toHaveLength(1)
-  expect(ui.toasts[0]).toContain(PYTHON)
-
-  fs[PYTHON] = ''
-  fakeLaya()
-  await run($, 'todo sync')
-  expect(bare(fs[BOUND])).toContain('- [ ] I want a todo list kept by the plugin')
-})
-
-test('at the end of a turn Laya reads the reply: a reply that names an item and is sure moves it, an unrelated confident one does not', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle\n- [ ] Write the docs\n- [ ] Rename the pane'), [PYTHON]: '' }
-  const { git } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya({
-    'add a ctrl+q toggle': { label: 'started', p: 0.9 },
-    'write the docs': { label: 'rejected', p: 0.95 },
-    'rename the pane': { label: 'started', p: 0.5 },
-  })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await flush()
-  laya.asks.length = 0
-  await complete($, 'Started on the ctrl+q toggle; tests pass. Pushed the branch.')
-  await flush()
-  expect(laya.asks.at(-1)?.answer).toBe('Started on the ctrl+q toggle; tests pass. Pushed the branch.')
-  expect(bare(fs[BOUND])).toContain('- [~] Add a ctrl+q toggle\n- [ ] Write the docs\n- [ ] Rename the pane')
-  expect(commits(git).at(-1)).toBe(`todo: ${BOUND.split('/').pop()}`)
-
-  // A done item is not asked about again.
-  fs[BOUND] = (fs[BOUND] ?? '').replace('- [~] Add a ctrl+q toggle', '- [x] Add a ctrl+q toggle')
-  await complete($, 'Nothing else.')
-  await flush()
-  expect(laya.asks.at(-1)?.statuses.map(status => status.id)).toEqual(expect.arrayContaining(['write the docs', 'rename the pane']))
-  expect(laya.asks.at(-1)?.statuses.map(status => status.id)).not.toContain('add a ctrl+q toggle')
-})
-
 const LOG = `${DIR}/todo-changes.log`
-
-test('Laya leaves a status set by a hand edit of the file however sure; the edit is logged as an unknown writer, each move as Laya with its own probability', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle\n- [ ] Write the docs\n- [ ] Rename the pane\n- [x] Fix the flicker'), [PYTHON]: '' }
-  const { git } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya({
-    'add a ctrl+q toggle': { label: 'started', p: 0.96 },
-    'write the docs': { label: 'finished', p: 0.97 },
-    'rename the pane': { label: 'finished', p: 0.89 },
-    'fix the flicker': { label: 'rejected', p: 0.95 },
-  })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await flush()
-  laya.asks.length = 0
-  await complete($, 'Nothing yet.')
-  await flush()
-  // The captain sets two by hand; Laya reads the next reply.
-  fs[BOUND] = (fs[BOUND] ?? '').replace('- [ ] Write the docs', '- [~] Write the docs').replace('- [ ] Rename the pane', '- [~] Rename the pane')
-  await complete($, 'The ctrl+q toggle, the docs, the pane rename and the flicker fix were reworked.')
-  await flush()
-  expect(bare(fs[BOUND])).toContain('- [~] Add a ctrl+q toggle\n- [~] Write the docs\n- [~] Rename the pane\n- [x] Fix the flicker')
-  expect(laya.asks.at(-1)?.statuses.map(status => status.id)).toEqual(expect.arrayContaining(['add a ctrl+q toggle', 'write the docs', 'rename the pane']))
-  expect(laya.asks.at(-1)?.statuses.map(status => status.id)).not.toContain('fix the flicker')
-  expect(logsOf(fs[BOUND])).toEqual([
-    `- ${UTC} | unknown | status | ${cell('Write the docs')} | todo -> in-progress`,
-    `- ${UTC} | unknown | status | ${cell('Rename the pane')} | todo -> in-progress`,
-    `- ${UTC} | laya | status | ${cell('Add a ctrl+q toggle')} | todo -> in-progress | started 0.96`,
-  ])
-  // todo-changes.log is no longer written.
-  expect(fs[LOG]).toBeUndefined()
-  // The log is committed with the write that changed the statuses.
-  expect(git.calls.filter(argv => argv[3] === 'add').length).toBeGreaterThan(0)
-  expect(commits(git).at(-1)).toBe(`todo: ${BOUND.split('/').pop()}`)
-})
-
-test('a failed Laya call changes nothing and tells the user once per failure', async ($, on) => {
-  const body = '- [ ] Add a ctrl+q toggle'
-  const fs: Fs = { [BOUND]: setTodoFile(body), [PYTHON]: '' }
-  const { ui } = engine(on, fs, { ...SESSION_BOUND })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await flush()
-  const before = fs[BOUND]
-  await complete($, 'The ctrl+q toggle works.')
-  await flush()
-  expect(fs[BOUND]).toBe(before)
-  expect(ui.toasts.at(-1)).toBe('notes-keeping todo: Laya failed: boom')
-})
-
-test('a subagent turn or an interrupted turn does not run Laya', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle'), [PYTHON]: '' }
-  engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await flush()
-  laya.asks.length = 0
-  await $.turn.complete({ answer: 'x', durationMs: 1, isAborted: true, turnId: 't2', reason: 'aborted' })
-  await $.turn.complete({ answer: 'x', durationMs: 1, isAborted: false, turnId: 't3', reason: 'answer', agentId: 'sub' })
-  await flush()
-  expect(laya.asks).toHaveLength(0)
-})
 
 test('every prompt carries the todo list; a prompt that carries the whole file does not repeat it', async ($, on) => {
   const sent = submitting(on)
@@ -1915,36 +1772,18 @@ function setTodoFile(body: string): string {
   return CAPTAIN_NOTES.replace('# Important', `# Todo\n\n${body}\n\n# Important`)
 }
 
-test('Laya leaves a status set with the todo command, however sure', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle\n- [ ] Write the docs'), [PYTHON]: '' }
+test('a linked item follows its firstmate task: the bridge moves it to in-progress, then to done; an item without a task stays', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr\n- [ ] Write the docs'), [BRIDGE]: '' }
   engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya({ 'add a ctrl+q toggle': { label: 'started', p: 0.96 }, 'write the docs': { label: 'started', p: 0.96 } })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await flush()
-  // Back where it was before the turn ends: the file alone does not show that the captain chose it.
-  await run($, 'todo 1 in-progress')
-  await run($, 'todo 1 todo')
-  await complete($, 'Started on the ctrl+q toggle and on the docs.')
-  await flush()
-  expect(bare(fs[BOUND])).toContain('- [ ] Add a ctrl+q toggle\n- [~] Write the docs')
-})
-
-test('a linked item follows its firstmate task: the bridge moves it to in-progress and Laya is not asked about it', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr\n- [ ] Write the docs'), [PYTHON]: '', [BRIDGE]: '' }
-  engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya({ 'review this pr': { label: 'finished', p: 0.95 }, 'write the docs': { label: 'started', p: 0.9 } })
   bridge.links = { 'Review this PR': { status: 'in-progress', task: 'pr-review' } }
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   expect(bare(fs[BOUND])).toContain('- [~] Review this pr\n- [ ] Write the docs')
   expect(logsOf(fs[BOUND])).toContain(`- ${UTC} | firstmate | status | id:${idFor('Review this pr', new Set())} Review this pr | todo -> in-progress | pr-review`)
 
-  laya.asks.length = 0
   await complete($, 'Finished the review this PR needed; started writing the docs.')
   await flush()
-  expect(laya.asks.at(-1)?.statuses.map(status => status.id)).toContain('write the docs')
-  expect(laya.asks.at(-1)?.statuses.map(status => status.id)).not.toContain('review this pr')
-  expect(bare(fs[BOUND])).toContain('- [~] Review this pr\n- [~] Write the docs')
+  expect(bare(fs[BOUND])).toContain('- [~] Review this pr\n- [ ] Write the docs')
 
   bridge.links = { 'Review this PR': { status: 'done', task: 'pr-review' } }
   await complete($, 'Nothing.')
@@ -1953,9 +1792,8 @@ test('a linked item follows its firstmate task: the bridge moves it to in-progre
 })
 
 test('a linked item whose task could not be started is blocked with the reason logged, and moves on when the task reports', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Write the docs\n- [ ] Review this pr\n- [x] Ship the release'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Write the docs\n- [ ] Review this pr\n- [x] Ship the release'), [BRIDGE]: '' }
   engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   bridge.links = { 'review this pr': { status: 'blocked', task: 'pr-review', by: 'firstmate', reason: 'no free worktree slot' } }
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
@@ -1971,9 +1809,8 @@ test('a linked item whose task could not be started is blocked with the reason l
 })
 
 test('a linked item firstmate pauses is paused with the reason written on it and logged; a fresh reason replaces it; a later report resumes it', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr'), [BRIDGE]: '' }
   engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   bridge.links = { 'review this pr': { status: 'paused', task: 'pr-review', by: 'firstmate', reason: 'the fix lane comes first' } }
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
@@ -1991,9 +1828,8 @@ test('a linked item firstmate pauses is paused with the reason written on it and
 })
 
 test('a status the captain sets on a linked item stays until the linked task changes state', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr'), [BRIDGE]: '' }
   engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   bridge.links = { 'review this pr': { status: 'in-progress', task: 'pr-review' } }
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
@@ -2008,38 +1844,19 @@ test('a status the captain sets on a linked item stays until the linked task cha
   expect(bare(fs[BOUND])).toContain('- [x] Review this pr')
 })
 
-test('a linked item with no task state is left alone and still kept from Laya', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr'), [PYTHON]: '', [BRIDGE]: '' }
+test('the bridge is told of new items and of every status change with who made it: firstmate, the captain', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle\n- [ ] Review this pr'), [BRIDGE]: '' }
   engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya({ 'review this pr': { label: 'finished', p: 0.95 } })
-  bridge.links = { 'review this pr': { status: null, task: 'pr-review' } }
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await flush()
-  await complete($, 'The review of this PR is finished.')
-  await flush()
-  expect(bare(fs[BOUND])).toContain('- [ ] Review this pr')
-  expect(laya.asks.flatMap(ask => ask.statuses).map(status => status.id)).not.toContain('review this pr')
-  expect(laya.asks.at(-1)?.answer).toBe('The review of this PR is finished.')
-})
-
-test('the bridge is told of new items and of every status change with who made it: Laya, firstmate, the captain', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle\n- [ ] Review this pr'), [PYTHON]: '', [BRIDGE]: '' }
-  engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya({ 'add a ctrl+q toggle': { label: 'started', p: 0.9 } })
   // The first run takes the list as it is: nothing is new yet.
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   const seeded = bridge.notified.length
 
-  await complete($, 'Started on the ctrl+q toggle.')
-  await flush()
-  expect(bare(fs[BOUND])).toContain('- [~] Add a ctrl+q toggle')
   bridge.links = { 'review this pr': { status: 'in-progress', task: 'pr-review' } }
   await complete($, 'Nothing.')
   await flush()
   expect(bare(fs[BOUND])).toContain('- [~] Review this pr')
   expect(bridge.notified.slice(seeded)).toEqual([
-    `Add a ctrl+q toggle: todo -> in-progress (laya) [id:${idFor('Add a ctrl+q toggle', new Set())}]\n`,
     `Review this pr: todo -> in-progress (firstmate pr-review) [id:${idFor('Review this pr', new Set())}]\n`,
   ])
 
@@ -2053,15 +1870,12 @@ test('the bridge is told of new items and of every status change with who made i
   expect(bridge.notified.at(-1)).toBe(`Ship the bridge: todo -> in-progress (captain) [id:${idFor('Ship the bridge', new Set())}]\n`)
 })
 
-test('a todo note that adds an item is recorded: an update gets one recorded row with the request id notify printed; Laya, firstmate and captain status moves get none', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle\n- [ ] Review this pr'), [PYTHON]: '', [BRIDGE]: '' }
+test('a todo note that adds an item is recorded: an update gets one recorded row with the request id notify printed; firstmate and captain status moves get none', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle\n- [ ] Review this pr'), [BRIDGE]: '' }
   engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya({ 'add a ctrl+q toggle': { label: 'started', p: 0.9 } })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   const recorded = () => logsOf(fs[BOUND]).filter(row => row.includes('| recorded |'))
-  await complete($, 'Started on the ctrl+q toggle.')
-  await flush()
   bridge.links = { 'review this pr': { status: 'in-progress', task: 'pr-review' } }
   await complete($, 'Nothing.')
   await flush()
@@ -2085,9 +1899,8 @@ const R2 = 'nk-00000000000000a2'
 const recordedAgo = (minutes: number, request: string, summary: string) =>
   `- ${new Date(new Date(2026, 9, 26, 10, 58).getTime() - minutes * 60_000).toISOString().replace(/\.\d{3}Z$/, 'Z')} | captain | recorded | - | - | ${request} ${summary}`
 async function withRows($: Engine, on: On, rows: string[]) {
-  const fs: Fs = { [BOUND]: withLogs(rows), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: withLogs(rows), [BRIDGE]: '' }
   const { clock } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   await clock.advance(5_000)
@@ -2129,17 +1942,15 @@ test('the panel opens on a "Not picked up" group listing each item past 5 minute
 })
 
 // Audit todo-drop-audit 2026-11-05, M1 and M4: the captain pasted the panel's list into an update and wrote the ask after
-// a ||||| separator; the item, the inbox note and the per-prompt context carried only the first line, and Laya closed the
-// item on a finish cue in firstmate's reply with no task done.
+// a ||||| separator; the item, the inbox note and the per-prompt context carried only the first line.
 const PASTED_HEAD = '4: [-] declined: hidden 5: [!] blocked: shown'
 const PASTED_ASK = "[~] Link all todos to correct tasks ||||| I'm seeing that we have many ongoing tasks. maybe we should add a new todo item state: paused [|] and the reason has to be recorded somewhere."
 const PASTED_UPDATE = ['[UPDATE] 2026-11-05-13-31', PASTED_HEAD, '- [ ] Review the sprint plan', '- [x] Ship the bridge', PASTED_ASK].join('\n')
 
 async function pastedUpdate($: Engine, on: On): Promise<{ fs: Fs; sent: ReturnType<typeof submitting> }> {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle'), [BRIDGE]: '' }
   const sent = submitting(on)
   engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   fs[BOUND] = (fs[BOUND] ?? '').replace('\n\n# Todo', `\n\n${PASTED_UPDATE}\n\n# Todo`)
@@ -2165,20 +1976,9 @@ test('the per-prompt context carries the ask that follows a paste in an update, 
   expect(context).toContain(PASTED_ASK)
 })
 
-test('a finish cue in a reply does not close an item no linked task finished: Laya leaves it open', async ($, on) => {
-  const { fs } = await pastedUpdate($, on)
-  fakeLaya(Object.fromEntries(items(sections(fs[BOUND] ?? '').todo).map(item => [item.text.toLowerCase(), { label: 'finished', p: 0.95 }])))
-  const seeded = bridge.notified.length
-  await complete($, 'The declined hidden and blocked shown filter is done and merged.')
-  await flush()
-  expect(bare(fs[BOUND])).toContain(`- [ ] ${PASTED_HEAD}`)
-  expect(bridge.notified.slice(seeded).join('')).not.toContain('-> done')
-})
-
 test('a hand edit made between turns reaches the bridge within one refresh', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle'), [BRIDGE]: '' }
   const { clock } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   fs[BOUND] = (fs[BOUND] ?? '').replace(`- [ ] ${tag('Add a ctrl+q toggle')}`, `- [x] ${tag('Add a ctrl+q toggle')}\n- [ ] Typed by hand`)
@@ -2201,9 +2001,8 @@ test('a hand edit made between turns reaches the bridge within one refresh', asy
 })
 
 test('a linked item follows its firstmate task within one refresh, with no turn ending: the move is logged and sent as firstmate', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [BRIDGE]: '' }
   const { clock } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   bridge.links = { 'Check tenant API leak': { status: 'in-progress', task: 'leak-curl-tenants' } }
@@ -2215,9 +2014,8 @@ test('a linked item follows its firstmate task within one refresh, with no turn 
 })
 
 test('a refresh with no new bridge report writes nothing, logs nothing and sends nothing', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [BRIDGE]: '' }
   const { clock } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   bridge.links = { 'Check tenant API leak': { status: 'in-progress', task: 'leak-curl-tenants' } }
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
@@ -2232,28 +2030,50 @@ test('a refresh with no new bridge report writes nothing, logs nothing and sends
   expect(bridge.notified).toHaveLength(sent)
 })
 
-test('a refresh applies bridge reports only: it asks neither Laya nor the label model, even with a new update line and an unlabeled item waiting', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [PYTHON]: '', [BRIDGE]: '' }
+test('a turn that ends during a refresh gets its todo run once the refresh is over', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [BRIDGE]: '' }
   const { clock } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
+  await flush()
+  fs[BOUND] = (fs[BOUND] ?? '').replace('## Updates', '1. Ship the filter\n\n## Updates')
+  let isEnded = false
+  Object.defineProperty(bridge, 'links', {
+    configurable: true,
+    get: () => {
+      if (!isEnded) void complete($, 'Nothing.')
+      isEnded = true
+      return {}
+    },
+  })
+  try {
+    await clock.advance(5_000)
+    await flush()
+  } finally {
+    Object.defineProperty(bridge, 'links', { configurable: true, writable: true, enumerable: true, value: {} })
+  }
+  expect(isEnded).toBe(true)
+  expect(bare(fs[BOUND])).toContain('- [ ] Ship the filter')
+})
+
+test('a refresh applies bridge reports only: it adds no item and does not ask the label model, even with a new objective line and an unlabeled item waiting', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [BRIDGE]: '' }
+  const { clock } = engine(on, fs, { ...SESSION_BOUND })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   fakeLabels()
-  laya.asks.length = 0
   model.asks.length = 0
-  fs[BOUND] = (fs[BOUND] ?? '').replace('## Updates', 'Write the release notes for the filter.\n\n## Updates')
+  fs[BOUND] = (fs[BOUND] ?? '').replace('## Updates', '1. Write the release notes for the filter.\n\n## Updates')
   bridge.links = { 'Check tenant API leak': { status: 'in-progress', task: 'leak-curl-tenants' } }
   await clock.advance(5_000)
   await flush()
   expect(bare(fs[BOUND])).toContain('- [~] Check tenant API leak')
-  expect(laya.asks).toEqual([])
+  expect(bare(fs[BOUND])).not.toContain('- [ ] Write the release notes')
   expect(model.asks).toEqual([])
 })
 
 test('a firstmate move whose notes write fails lands on the next refresh, logged and sent once as firstmate', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [BRIDGE]: '' }
   const { clock, mutation } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   bridge.links = { 'Check tenant API leak': { status: 'done', task: 'leak-curl-tenants' } }
@@ -2270,31 +2090,25 @@ test('a firstmate move whose notes write fails lands on the next refresh, logged
   expect(bridge.notified).toEqual([`Check tenant API leak: todo -> done (firstmate leak-curl-tenants) [id:${idFor('Check tenant API leak', new Set())}]\n`])
 })
 
-test('a firstmate move on an item whose status changes while Laya reads the reply lands on the next run', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak\n- [ ] Review this pr'), [PYTHON]: '', [BRIDGE]: '' }
+test('a firstmate move on an item whose status changes while the run asks for a label lands on the next run', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [BRIDGE]: '' }
   engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
+  bridge.links = { 'Check tenant API leak': { status: 'done', task: 'leak-curl-tenants' } }
+  model.answer = () => {
+    fs[BOUND] = (fs[BOUND] ?? '').replace('- [ ] Check tenant', '- [~] Check tenant')
+    return ''
+  }
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
-  bridge.links = { 'Check tenant API leak': { status: 'done', task: 'leak-curl-tenants' } }
-  const read = laya.answer
-  laya.answer = ask => {
-    fs[BOUND] = (fs[BOUND] ?? '').replace('- [ ] Check tenant', '- [~] Check tenant')
-    return read?.(ask)
-  }
-  await complete($, 'Nothing.')
-  await flush()
   expect(bare(fs[BOUND])).toContain('- [~] Check tenant API leak')
-  laya.answer = read
   await complete($, 'Nothing.')
   await flush()
   expect(bare(fs[BOUND])).toContain('- [x] Check tenant API leak')
 })
 
 test('a captain change whose notes write fails leaves no change by an unknown writer in the log', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr'), [BRIDGE]: '' }
   const { mutation } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   mutation.replaceError = 'notes changed since they were read'
@@ -2309,9 +2123,8 @@ test('a captain change whose notes write fails leaves no change by an unknown wr
 })
 
 test('a hand edit whose log write fails is told once, stops no other refresh work, and is logged and sent once writes work', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr'), [BRIDGE]: '' }
   const { clock, mutation, ui } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   const told = ui.toasts.length
@@ -2333,9 +2146,8 @@ test('a hand edit whose log write fails is told once, stops no other refresh wor
 })
 
 test('a bridge status that fails on every refresh is told once, and the list is left as it is', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Check tenant API leak'), [BRIDGE]: '' }
   const { clock, ui } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   const written = fs[BOUND]
@@ -2350,9 +2162,8 @@ test('a bridge status that fails on every refresh is told once, and the list is 
 })
 
 test('an update firstmate queues through the bridge lands under ## Updates within one refresh, logged as firstmate, and its item id is answered', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle'), [BRIDGE]: '' }
   const { clock } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   bridge.pending = [{ request: 'r1', text: 'Ship the spawn todo', by: 'firstmate', task: 'spawn-x' }]
@@ -2374,9 +2185,8 @@ test('an update firstmate queues through the bridge lands under ## Updates withi
 })
 
 test('a queued update whose text an item already has answers that item\'s id and adds no second item', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Ship the spawn todo <!-- id:ab12cd3 -->'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Ship the spawn todo <!-- id:ab12cd3 -->'), [BRIDGE]: '' }
   const { clock } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   bridge.pending = [{ request: 'r1', text: 'Ship the spawn todo', by: 'crew-7', task: 'spawn-x' }]
@@ -2388,9 +2198,8 @@ test('a queued update whose text an item already has answers that item\'s id and
 })
 
 test('a queued update that would make no todo item is answered with why and writes nothing', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle'), [BRIDGE]: '' }
   const { clock } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   const before = fs[BOUND]
@@ -2402,9 +2211,8 @@ test('a queued update that would make no todo item is answered with why and writ
 })
 
 test('a bound interactive session asks the bridge for pending updates for its own notes file on each refresh', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle'), [BRIDGE]: '' }
   const { clock } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   await clock.advance(5_000)
@@ -2413,21 +2221,18 @@ test('a bound interactive session asks the bridge for pending updates for its ow
 })
 
 test('an item linked by id keeps its link and its bridge status when the captain edits its text', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr <!-- id:ab12cd3 -->\n- [ ] Write the docs <!-- id:ef45gh6 -->'), [PYTHON]: '', [BRIDGE]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Review this pr <!-- id:ab12cd3 -->\n- [ ] Write the docs <!-- id:ef45gh6 -->'), [BRIDGE]: '' }
   engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   bridge.links = { 'id:ab12cd3': { status: 'in-progress', task: 'pr-review', id: 'ab12cd3' } }
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   expect(fs[BOUND]).toContain('- [~] Review this pr <!-- id:ab12cd3 -->')
 
-  // The captain rewrites the item and sets it back to todo: the same report leaves it there, and Laya is still not asked.
+  // The captain rewrites the item and sets it back to todo: the same report leaves it there.
   fs[BOUND] = (fs[BOUND] ?? '').replace('- [~] Review this pr <!-- id:ab12cd3 -->', '- [ ] Review the PR again, with diagrams <!-- id:ab12cd3 -->')
-  laya.asks.length = 0
   await complete($, 'Reviewed the PR again with diagrams; started the docs.')
   await flush()
   expect(fs[BOUND]).toContain('- [ ] Review the PR again, with diagrams <!-- id:ab12cd3 -->')
-  expect(laya.asks.flatMap(ask => ask.statuses).map(status => status.text)).not.toContain('Review the PR again, with diagrams')
 
   bridge.links = { 'id:ab12cd3': { status: 'done', task: 'pr-review', id: 'ab12cd3', by: 'crew-7' } }
   await complete($, 'Nothing.')
@@ -2438,37 +2243,33 @@ test('an item linked by id keeps its link and its bridge status when the captain
 })
 
 test('an objective line edited after it got its id stays linked to its item: no second item, and the item keeps its text', async ($, on) => {
-  const fs: Fs = { [BOUND]: CAPTAIN_NOTES, [PYTHON]: '' }
+  const fs: Fs = { [BOUND]: CAPTAIN_NOTES.replace('I want a todo', '1. I want a todo') }
   engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   const line = tag('I want a todo list kept by the plugin')
-  expect(fs[BOUND]).toContain(`\n${line}\n`)
+  expect(fs[BOUND]).toContain(`\n1. ${line}\n`)
   expect(fs[BOUND]).toContain(`- [ ] ${line}`)
 
-  fs[BOUND] = (fs[BOUND] ?? '').replace(`\n${line}\n`, `\n${line.replace('kept by the plugin', 'kept and shown by the plugin')}\n`)
+  fs[BOUND] = (fs[BOUND] ?? '').replace(`\n1. ${line}\n`, `\n1. ${line.replace('kept by the plugin', 'kept and shown by the plugin')}\n`)
   await run($, 'update Ship the bridge')
   await flush()
   expect(bare(fs[BOUND])).not.toContain('- [ ] I want a todo list kept and shown by the plugin')
   expect(fs[BOUND]).toContain(`- [ ] ${line}`)
-  expect(bare(fs[BOUND]).match(/^- \[ \] /gm)).toHaveLength(4)
+  expect(bare(fs[BOUND]).match(/^- \[ \] /gm)).toHaveLength(3)
 })
 
 test('without the bridge file the plugin runs no bridge, and still logs a todo change made outside it as an unknown writer', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle'), [PYTHON]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle') }
   const store: Record<string, unknown> = { ...SESSION_BOUND }
   const { clock } = engine(on, fs, store)
-  fakeLaya({ 'add a ctrl+q toggle': { label: 'started', p: 0.9 } })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
-  await complete($, 'Started on the ctrl+q toggle.')
   await run($, 'update Ship the bridge')
   await flush()
   fs[BOUND] = (fs[BOUND] ?? '').replace('- [ ] Ship the bridge', '- [~] Ship the bridge')
   await clock.advance(5_000)
   await flush()
-  expect(bare(fs[BOUND])).toContain('- [~] Add a ctrl+q toggle')
   expect(bridge.calls).toEqual([])
   expect(logsOf(fs[BOUND]).at(-1)).toBe(`- ${TICK} | unknown | status | ${cell('Ship the bridge')} | todo -> in-progress`)
 })
@@ -2495,18 +2296,17 @@ function fakeLabels() {
 
 test('a new item gets a short label from the model once, written beside its whole text and shown in the todo command and the context', async ($, on) => {
   const sent = submitting(on)
-  const fs: Fs = { [BOUND]: CAPTAIN_NOTES, [PYTHON]: '' }
+  const fs: Fs = { [BOUND]: CAPTAIN_NOTES.replace('I want a todo', '1. I want a todo') }
   engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   fakeLabels()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   expect(bare(fs[BOUND])).toContain(
-    '# Todo\n\n- [ ] **I want a**: I want a todo list kept by the plugin\n- [ ] **ongoing: being worked**: ongoing: being worked on\n- [ ] **I want to**: I want to see it live in the sidepanel.\n\n# Important',
+    '# Todo\n\n- [ ] **I want a**: I want a todo list kept by the plugin\n- [ ] **I want to**: I want to see it live in the sidepanel.\n\n# Important',
   )
-  expect(model.asks).toHaveLength(3)
+  expect(model.asks).toHaveLength(2)
 
-  expect((await run($, 'todo')).text).toBe('In the notes file:\n1  [ ] I want a\n2  [ ] ongoing: being worked\n3  [ ] I want to')
+  expect((await run($, 'todo')).text).toBe('In the notes file:\n1  [ ] I want a\n2  [ ] I want to')
   await run($, 'todo 1 in-progress')
   expect(bare(fs[BOUND])).toContain('- [~] **I want a**: I want a todo list kept by the plugin')
 
@@ -2517,13 +2317,12 @@ test('a new item gets a short label from the model once, written beside its whol
   await run($, 'todo sync')
   await complete($, 'Nothing yet.')
   await flush()
-  expect(model.asks).toHaveLength(3)
+  expect(model.asks).toHaveLength(2)
 })
 
 test('an item already in the list without a label gets one once; a label written by hand is kept', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [x] Fix the flicker in the pane\n- [ ] **Mine**: Rename the pane'), [PYTHON]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [x] Fix the flicker in the pane\n- [ ] **Mine**: Rename the pane') }
   engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   fakeLabels()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
@@ -2533,9 +2332,8 @@ test('an item already in the list without a label gets one once; a label written
 
 test('without a label from the model an item shows its text cut short, the whole text stays in the file, one toast says why, and it is not asked again', async ($, on) => {
   const long = `Ship the todo labels ${'and keep every word of the long line '.repeat(5)}to the end`
-  const fs: Fs = { [BOUND]: CAPTAIN_NOTES.replace('## Updates\n\n', `## Updates\n\n[Update] 2026-10-17-01\n${long}\n\n`), [PYTHON]: '' }
+  const fs: Fs = { [BOUND]: CAPTAIN_NOTES.replace('## Updates\n\n', `## Updates\n\n[Update] 2026-10-17-01\n${long}\n\n`) }
   const { ui } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   expect(bare(fs[BOUND])).toContain(`\n- [ ] ${long}\n`)
@@ -2552,9 +2350,8 @@ test('without a label from the model an item shows its text cut short, the whole
 })
 
 test('a model reply that is not a short label leaves the item unlabeled', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Write the docs'), [PYTHON]: '' }
+  const fs: Fs = { [BOUND]: setTodoFile('- [ ] Write the docs') }
   engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   model.answer = () => 'Here is a label you could use for this item, I think'
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
@@ -2565,66 +2362,26 @@ test('an item cut at 120 characters before the text was kept whole is not added 
   const long = `Keep the whole text ${'of a very long update line '.repeat(6)}to the end`
   const cut = `${long.slice(0, 119).trimEnd()}…`
   const notes = CAPTAIN_NOTES.replace('## Updates\n\n', `## Updates\n\n[Update] 2026-10-17-01\n${long}\n\n`)
-  const fs: Fs = { [BOUND]: notes.replace('# Important', `# Todo\n\n- [ ] **Old label**: ${cut}\n\n# Important`), [PYTHON]: '' }
+  const fs: Fs = { [BOUND]: notes.replace('# Important', `# Todo\n\n- [ ] **Old label**: ${cut}\n\n# Important`) }
   const store = { ...SESSION_BOUND, [`todo:${BOUND}`]: { seen: [cut.toLowerCase()], ai: { [cut.toLowerCase()]: 'todo' }, pins: [] } }
   engine(on, fs, store)
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   expect(fs[BOUND]?.split('Keep the whole text').length).toBe(3)
   expect(bare(fs[BOUND])).toContain(`- [ ] **Old label**: ${cut}`)
 })
 
-// Every host call the plugin makes reaches one of the engine's hooks; each hook notes the time it ran.
-function marking(on: On, marks: number[]): On {
-  return ((event: string, ...rest: unknown[]) => {
-    const hook = rest.pop() as (...args: unknown[]) => unknown
-    // A process.spawn hook must stay an async generator; the editor's spawn is not part of the todo run.
-    if (event === 'process.spawn') return (on as (...args: unknown[]) => unknown)(event, ...rest, hook)
-    return (on as (...args: unknown[]) => unknown)(event, ...rest, (...args: unknown[]) => {
-      marks.push(performance.now())
-      return hook(...args)
-    })
-  }) as On
-}
-
-// The engine unloads the plugin when its hooks worker answers no heartbeat for 5000 ms while a dispatch waits on it; the todo
-// run after a turn holds the worker between two host calls, so the longest such stretch is what a press during it waits on.
-test('the todo run after a turn over 100 items and a long reply never holds the hooks worker for a second between host calls', { timeoutMs: 30_000 }, async ($, on) => {
-  const syllables = ['ba', 'ce', 'di', 'fo', 'gu', 'ha', 'ke', 'li', 'mo', 'nu', 'pa', 're', 'si', 'to', 'vu', 'wa', 'ze', 'ji', 'qo', 'xu']
-  const word = (n: number) => [Math.floor(n / 400) % 20, Math.floor(n / 20) % 20, n % 20].map(i => syllables[i]).join('')
-  const shared = Array.from({ length: 40 }, (_, i) => word(7000 + i))
-  const texts = Array.from({ length: 100 }, (_, i) =>
-    [0, 1, 2, 3].map(j => word(i * 4 + j)).concat(Array.from({ length: 10 }, (_, j) => shared[(i + j * 3) % shared.length] ?? '')).join(' '),
-  )
-  const answer = Array.from({ length: 150 }, (_, s) => `The ${texts[s % texts.length]?.split(' ').slice(0, 12).join(' ')} part is under way.`).join(' ')
-  const fs: Fs = { [BOUND]: setTodoFile(texts.map(text => `- [ ] ${text}`).join('\n')), [PYTHON]: '' }
-  const marks: number[] = []
-  engine(marking(on, marks), fs, { ...SESSION_BOUND })
-  laya.answer = ask => ({ lines: {}, statuses: Object.fromEntries(ask.statuses.map(status => [status.id, verdict({ label: 'started', p: 0.9 })])) })
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await flush()
-  marks.length = 0
-  await complete($, answer)
-  for (let i = 0; i < 20 && !fs[BOUND]?.includes(`- [~] ${texts[99]}`); i++) await flush()
-  expect(bare(fs[BOUND])).toContain(`- [~] ${texts[99]}`)
-  const held = Math.max(...marks.slice(1).map((at, i) => at - (marks[i] ?? at)))
-  expect(held).toBeLessThan(1000)
-})
-
 const SENTRY = 'Investigate the Sentry production alert'
 
-// Audit 2026-10-29, sections 3.1 and 3.5: Laya, leaning "started" with rejected at 0.05, declined the Sentry item on one
-// refusal cue in Claude's reply, firstmate never heard of it, and the captain's four clicks reached firstmate as "(captain)".
-test('the Sentry decline: a refusal word leaves the item, so does Laya however sure of a refusal or a finish; the captain changes reach firstmate as the captain', async ($, on) => {
-  const fs: Fs = { [BOUND]: setTodoFile(`- [ ] ${SENTRY}`), [PYTHON]: '', [BRIDGE]: '' }
+// Audit 2026-10-29, sections 3.1 and 3.5: the Sentry item was declined on one refusal word in Claude's reply, firstmate never
+// heard of it, and the captain's four clicks reached firstmate as "(captain)".
+test('a reply never moves an item, whether it says started, refused or finished; the captain changes reach firstmate as the captain', async ($, on) => {
+  const fs: Fs = { [BOUND]: setTodoFile(`- [ ] ${SENTRY}`), [BRIDGE]: '' }
   engine(on, fs, { ...SESSION_BOUND })
-  let probs = { 'not-mentioned': 0.25, started: 0.6, finished: 0.1, rejected: 0.05 }
-  laya.answer = ask => ({ lines: {}, statuses: Object.fromEntries(ask.statuses.map(status => [status.id, { label: 'started', p: probs.started, probs }])), predictMs: 1 })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   const seeded = bridge.notified.length
-  for (const reply of ['The Sentry alert was skipped this turn.', "I won't touch the Sentry alert now.", 'The Sentry alert is not something I can open without a login.']) {
+  for (const reply of ['The Sentry alert was skipped this turn.', "I won't touch the Sentry alert now.", 'The Sentry alert is not something I can open without a login.', 'Started on the Sentry alert.', 'The Sentry alert is fixed.']) {
     await complete($, reply)
     await flush()
     expect(bare(fs[BOUND])).toContain(`- [ ] ${SENTRY}`)
@@ -2632,24 +2389,7 @@ test('the Sentry decline: a refusal word leaves the item, so does Laya however s
   expect(bridge.notified.slice(seeded)).toEqual([])
   expect(logsOf(fs[BOUND])).toEqual([])
 
-  // Laya itself sure of a refusal: still not declined. Only the captain or firstmate declines.
-  probs = { 'not-mentioned': 0, started: 0.03, finished: 0.02, rejected: 0.95 }
-  laya.answer = ask => ({ lines: {}, statuses: Object.fromEntries(ask.statuses.map(status => [status.id, { label: 'rejected', p: 0.95, probs }])), predictMs: 1 })
-  await complete($, 'The Sentry alert is not ours; I dropped it.')
-  await flush()
-  expect(bare(fs[BOUND])).toContain(`- [ ] ${SENTRY}`)
-  expect(bridge.notified.slice(seeded)).toEqual([])
-
-  // Laya sure of a finish does not close it: only a linked task that is done does.
-  probs = { 'not-mentioned': 0, started: 0.03, finished: 0.95, rejected: 0.02 }
-  laya.answer = ask => ({ lines: {}, statuses: Object.fromEntries(ask.statuses.map(status => [status.id, { label: 'finished', p: 0.95, probs }])), predictMs: 1 })
-  await complete($, 'The Sentry alert is fixed.')
-  await flush()
   const id = idFor(SENTRY, new Set())
-  expect(bare(fs[BOUND])).toContain(`- [ ] ${SENTRY}`)
-  expect(bridge.notified.slice(seeded)).toEqual([])
-  expect(logsOf(fs[BOUND])).toEqual([])
-
   // The captain's own changes, each sent and logged as theirs.
   for (const to of ['in-progress', 'done', 'declined', 'todo']) await run($, `todo 1 ${to}`)
   await flush()
@@ -2671,18 +2411,15 @@ test('an objective, update or status from a command the captain did not type is 
   expect(logsOf(fs[BOUND]).at(-1)).toBe(`- ${UTC} | unknown | status | ${cell('From a script')} | todo -> declined`)
 })
 
-test('the # Logs section stays out of Claude\'s context and Laya\'s input; every prompt says where it is', async ($, on) => {
+test('the # Logs section stays out of Claude\'s context and makes no item; every prompt says where it is', async ($, on) => {
   const sent = submitting(on)
   const row = `- ${UTC} | captain | status | id:ab12cd3 Ship the logs tab | todo -> done`
-  const fs: Fs = { [BOUND]: `${setTodoFile('- [ ] Ship the logs tab <!-- id:ab12cd3 -->')}\n# Logs\n\n${row}\n- Write the release notes for the logs\n`, [PYTHON]: '' }
+  const fs: Fs = { [BOUND]: `${setTodoFile('- [ ] Ship the logs tab <!-- id:ab12cd3 -->')}\n# Logs\n\n${row}\n- Write the release notes for the logs\n` }
   engine(on, fs, { ...SESSION_BOUND }, undefined, { text: 'Earlier prompt' })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await flush()
   await complete($, 'Shipped the logs tab.')
   await flush()
-  const asked = laya.asks.flatMap(ask => [...ask.lines.map(line => line.text), ...ask.statuses.map(status => status.text), ask.answer])
-  expect(asked.join('\n')).not.toContain('release notes')
   expect(bare(fs[BOUND])).not.toContain('- [ ] Write the release notes')
   await submit($, 'first')
   await submit($, 'second')
@@ -2719,16 +2456,13 @@ test('only the objectives and updates make todo items: lines in # Important, # C
   const row = `- ${UTC} | captain | update | - | - | to-do: from the logs`
   const fs: Fs = {
     [BOUND]: setTodoFile('- [ ] Add a ctrl+q toggle').replace('# Important\n', '# Important\n\nto-do: from important\n').replace('# Chat\n', '# Chat\n\nto-do: from the chat\n') + `\n# Logs\n\n${row}\n`,
-    [PYTHON]: '',
     [BRIDGE]: '',
   }
   const { clock } = engine(on, fs, { ...SESSION_BOUND })
-  fakeLaya()
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await flush()
   await complete($, 'Nothing changed.')
   await flush()
-  expect(laya.asks.flatMap(ask => ask.lines.map(line => line.text)).filter(text => text.includes('from'))).toEqual([])
   expect(items(sections(fs[BOUND] ?? '').todo).filter(item => /from|typed/.test(item.text))).toEqual([])
   const notified = bridge.notified.length
   const rows = logsOf(fs[BOUND])

@@ -161,8 +161,8 @@ check 'one change with an id: the first line drops the id tag' 'Review: todo -> 
 check 'the body keeps the id tag' '1' "$(grep -c 'Review: todo -> done (captain) \[id:ab12cd3\]' "$H"/state/inbox/*.note)"
 
 home
-printf 'Review: todo -> declined (laya) [id:ab12cd3]\n' | b notify /notes/a.md
-check 'a change Laya made says so on the first line' 'Review: todo -> declined (laya)' "$(first)"
+printf 'Review: todo -> declined (unknown) [id:ab12cd3]\n' | b notify /notes/a.md
+check 'a change made outside the plugin says so on the first line' 'Review: todo -> declined (unknown)' "$(first)"
 
 home
 printf '+ [ ] Ship the bridge [id:ab12cd3]\n' | b notify /notes/a.md

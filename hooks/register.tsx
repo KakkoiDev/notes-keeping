@@ -37,8 +37,8 @@ import {
   summary,
   withoutLogs,
 } from './notes'
-import { EMPTY, bridgeMoves, candidateKeys, candidates, changeLine, cleanLabel, context, cycleItem, diffSnapshot, format, idFor, idOf, isBackground, items, keyOf, labelPrompt, markOf, moved, parse, pausedContext, pin, reconcile, row, settle, shown, snapshotOf, updateOf, withIds, withoutIds } from './todo'
-import type { Candidate, Change, Item, Memory, Move, Status, Verdict } from './todo'
+import { EMPTY, bridgeMoves, candidateKeys, candidates, changeLine, cleanLabel, context, cycleItem, diffSnapshot, format, idFor, idOf, items, keyOf, labelPrompt, markOf, parse, pausedContext, pin, reconcile, row, settle, shown, snapshotOf, updateOf, withIds, withoutIds } from './todo'
+import type { Candidate, Change, Item, Memory, Status } from './todo'
 import type { Task } from './worklist'
 import { commandDenial, denial, isUnder } from './guard'
 import { changedText, countsOf, dayOf, offerContext, todoLine, type Line } from './offer'
@@ -95,11 +95,9 @@ function markedRuns(parts: readonly MarkedPart[]): ({ start: number; text: strin
   return runs
 }
 
-const LAYA_PYTHON = '.laya-venv/bin/python'
-const LAYA_MS = 60_000
 const LABEL_MODEL = 'haiku'
 const LABEL_MS = 20_000
-// Where Laya and bridge moves were logged before the # Logs section; read once per notes file, never written.
+// Where an earlier version logged status moves before the # Logs section; read once per notes file, never written.
 const LEGACY_LOG = 'todo-changes.log'
 // An executable under the session root, run only when present: `status` reports linked items' statuses, `notify` takes changes on stdin,
 // `pending` hands out the updates firstmate queued for a notes file and `answer` takes the outcome of one on stdin.
@@ -118,7 +116,7 @@ const USAGE = [
   '  paste [--from <source>] [text]  queue pasted text (the clipboard when no text) to go out with your next message',
   '  note <text>                add a note to the last pasted text; the notes panel edits it',
   '  replies                    same as show',
-  '  todo [sync]                list the todos; sync runs Laya over the objectives and the last reply now',
+  '  todo [sync]                list the todos; sync adds new objectives and updates and follows firstmate now',
   '  todo <number> <status>     set an item of the notes file: todo, in-progress, done, declined or paused <reason>',
   '  tasks list|create|edit     work with the shared local task list',
   '  history [n|file|path]      list or continue earlier notes. An absolute or ~/ path imports an external note',
@@ -296,12 +294,9 @@ async function edit($: EngineInterface, subject: string, change: (text: string) 
   return locked(async () => [...said, ...(await save($, path, change(await readText($, path)), subject))])
 }
 
-type Laya = { lines: Record<string, number>; statuses: Record<string, Verdict> }
-
-// A todo run in progress; the newest reply that arrived meanwhile runs after it.
+// A todo run in progress; one asked for meanwhile runs after it.
 let isSyncing = false
-let waiting: string | undefined
-let isToldNoLaya = false
+let isWaiting = false
 let isToldNoLabel = false
 
 function memoryKey(path: string): string {
@@ -311,19 +306,6 @@ function memoryKey(path: string): string {
 async function readMemory($: EngineInterface, path: string): Promise<Memory> {
   const saved = await $.store.get(memoryKey(path))
   return typeof saved === 'object' && saved !== null ? { ...EMPTY, ...(saved as Partial<Memory>) } : EMPTY
-}
-
-// One process per call: Laya loads in about two seconds and answers each question in about fifteen milliseconds.
-async function askLaya($: EngineInterface, request: { lines: { id: string; text: string }[]; statuses: { id: string; text: string }[]; answer: string }): Promise<Laya | undefined> {
-  const python = (await $.env.get('NOTES_KEEPING_PYTHON')) || `${await $.env.get('HOME')}/${LAYA_PYTHON}`
-  if (!(await $.fs.exists(python))) {
-    if (!isToldNoLaya) $.ui.toast(`notes-keeping todo: no Laya at ${python}; set NOTES_KEEPING_PYTHON to a Python with laya-mlx. Updates still become items.`)
-    isToldNoLaya = true
-    return undefined
-  }
-  const done = await $.process.run([python, `${$.plugin.root}/hooks/laya_todo.py`], { stdin: JSON.stringify(request), timeoutMs: LAYA_MS, env: { HF_HUB_DISABLE_PROGRESS_BARS: '1' } })
-  if (done.exitCode !== 0) throw new Error(`Laya failed: ${done.stderr.trim().split('\n').pop() ?? done.exitCode}`)
-  return JSON.parse(done.stdout) as Laya
 }
 
 function snapshotKey(path: string): string {
@@ -534,10 +516,10 @@ async function drainQueue($: EngineInterface): Promise<void> {
     const answer = await queuedUpdate($, path, one).catch((error: unknown): Answer => ({ error: message(error) }))
     await runBridge($, bridge, 'answer', one.request, JSON.stringify(answer)).catch((error: unknown) => $.ui.toast(`notes-keeping: ${message(error)}`))
   }
-  if (queued.length > 0) void syncTodo($, '')
+  if (queued.length > 0) void syncTodo($)
 }
 
-// Laya only picks among given answers, so the label comes from a small model through the session's own client.
+// An item's short label, from a small model through the session's own client.
 // Undefined when the model gives no usable label: the list then shows the text cut short.
 async function askLabel($: EngineInterface, text: string): Promise<string | undefined> {
   const reply = await $.model.complete({ model: LABEL_MODEL, prompt: labelPrompt(text), maxTokens: 40, timeoutMs: LABEL_MS }).catch((error: unknown) => {
@@ -549,8 +531,8 @@ async function askLabel($: EngineInterface, text: string): Promise<string | unde
   return undefined
 }
 
-// Items from the objectives and updates Laya or the code accepts, and status moves from the last reply.
-async function runTodo($: EngineInterface, answer: string): Promise<void> {
+// Adds an item for each new update and numbered objective, labels the items without one and makes the bridge's moves.
+async function runTodo($: EngineInterface): Promise<void> {
   const path = await boundPath($)
   if (path === undefined) return
   const bridge = await bridgeOf($)
@@ -569,53 +551,12 @@ async function runTodo($: EngineInterface, answer: string): Promise<void> {
   // A candidate whose line carries an id is its item's even after either text was edited.
   const isHad = (c: Candidate) => candidateKeys(c).some(key => have.has(key))
   const fresh = candidates(s).filter(c => !candidateKeys(c).some(key => memory.seen.includes(key)))
-  const lines = fresh.filter(c => !c.isSure && !isHad(c)).map(c => ({ id: keyOf(c.text), text: c.text }))
-  // A linked item's status follows its firstmate task; Laya is not asked about it.
-  const open = list.filter(item => (item.status === 'todo' || item.status === 'in-progress') && linkOf(links, item) === undefined)
-  const statuses = answer.trim() === '' ? [] : open.map(item => ({ id: keyOf(item.text), text: item.text }))
-  const laya = lines.length + statuses.length === 0 ? undefined : await askLaya($, { lines, statuses, answer })
   const add: Item[] = []
-  // Who added each new item, by its text key: the plugin for an item as written, Laya for a line it judged a task.
-  const adders: Record<string, ActorId> = {}
-  const addNotes: Record<string, string> = {}
   const seen: string[] = []
-  const itemOf = (c: Candidate): Item => (c.id === undefined ? { status: 'todo', text: c.text } : { status: 'todo', text: c.text, id: c.id })
   for (const c of fresh) {
-    const key = keyOf(c.text)
-    if (isHad(c) || c.isSure) {
-      seen.push(key)
-      if (!isHad(c)) {
-        add.push(itemOf(c))
-        adders[key] = 'plugin'
-      }
-      continue
-    }
-    const p = laya?.lines[key]
-    if (p === undefined) continue
-    seen.push(key)
-    if (!isBackground(p)) {
-      add.push(itemOf(c))
-      adders[key] = 'laya'
-      addNotes[key] = `task ${p.toFixed(2)}`
-    }
-  }
-  const set: Record<string, Move> = {}
-  const decided: Record<string, Verdict> = {}
-  const siblings = list.map(item => item.text)
-  for (const item of statuses.length === 0 ? [] : open) {
-    // A host call per item lets the hooks worker answer the engine's heartbeat between items.
-    await $.clock.now()
-    const key = idOf(item)
-    const verdict = laya?.statuses[keyOf(item.text)]
-    const next = moved(item, answer, verdict, siblings, memory.pins.includes(key))
-    if (next === undefined || verdict === undefined) continue
-    set[key] = { from: item.status, to: next.status }
-    decided[key] = { ...verdict, label: next.label, p: next.p }
-  }
-  // Laya's answer and its probability for the move.
-  const said = (key: string): string => {
-    const verdict = decided[key]
-    return verdict === undefined ? '' : `${verdict.label} ${verdict.p.toFixed(2)}`
+    if (!isHad(c) && !c.isSure) continue
+    seen.push(keyOf(c.text))
+    if (!isHad(c)) add.push(c.id === undefined ? { status: 'todo', text: c.text } : { status: 'todo', text: c.text, id: c.id })
   }
   const unlabeled = [...list.filter(item => item.label === undefined && !memory.labeled.includes(idOf(item))), ...add]
   const named = await Promise.all(unlabeled.map(async item => [idOf(item), await askLabel($, item.text)] as const))
@@ -623,29 +564,23 @@ async function runTodo($: EngineInterface, answer: string): Promise<void> {
   for (const [key, label] of named) if (label !== undefined) labels[key] = label
   const labeled = named.map(([key]) => key)
   const added = add.map(item => (labels[idOf(item)] === undefined ? item : { ...item, label: labels[idOf(item)] }))
-  await applyTodo($, path, bridge, links, list, memory, { add: added, set, seen, labels, labeled, adders, addNotes, said })
+  await applyTodo($, path, bridge, links, list, memory, { add: added, seen, labels, labeled })
 }
 
-// What a todo run writes besides the bridge's moves: new items with who added them, Laya's moves with what it said,
-// labels, and the candidate keys judged.
+// What a todo run writes besides the bridge's moves: new items, labels and the candidate keys judged.
 type Changes = {
   add: readonly Item[]
-  set: Record<string, Move>
   seen: readonly string[]
   labels: Readonly<Record<string, string>>
   labeled: readonly string[]
-  adders: Readonly<Record<string, ActorId>>
-  addNotes: Readonly<Record<string, string>>
-  said: (key: string) => string
 }
 
-const NO_CHANGES: Changes = { add: [], set: {}, seen: [], labels: {}, labeled: [], adders: {}, addNotes: {}, said: () => '' }
+const NO_CHANGES: Changes = { add: [], seen: [], labels: {}, labeled: [] }
 
 // Adds the moves the linked tasks' statuses make to the changes and writes them all onto the file as it is now, logs
 // each and sends them to the bridge.
 async function applyTodo($: EngineInterface, path: string, bridge: string | undefined, links: Record<string, Link>, list: readonly Item[], memory: Memory, changes: Changes): Promise<void> {
-  const { add: added, seen, labels, labeled, adders, addNotes, said } = changes
-  const set = { ...changes.set }
+  const { add: added, seen, labels, labeled } = changes
   const reported: Record<string, Status> = {}
   const reasons: Record<string, string> = {}
   for (const item of list) {
@@ -653,8 +588,8 @@ async function applyTodo($: EngineInterface, path: string, bridge: string | unde
     if (link?.status !== undefined) reported[idOf(item)] = link.status
     if (link?.status === 'paused' && link.reason !== undefined) reasons[idOf(item)] = link.reason
   }
-  Object.assign(set, bridgeMoves(list, reported, memory))
-  // The file may have changed while Laya ran: apply onto what is there now.
+  const set = bridgeMoves(list, reported, memory)
+  // The file may have changed while the labels were asked for: apply onto what is there now.
   const { warned, changes: sent } = await locked(async () => {
     const latest = await readText($, path)
     const body = sections(latest).todo
@@ -665,18 +600,17 @@ async function applyTodo($: EngineInterface, path: string, bridge: string | unde
     const entries = foundEntries(found, at)
     const lines = foundLines(found)
     for (const change of found.filter(change => change.isFound !== true)) {
-      const key = keyOf(change.item.text)
-      entries.push({ at, actor: adders[key] ?? 'plugin', action: 'added', item: change.item, to: change.to, note: addNotes[key] })
-      lines.push(changeLine(change, adders[key] ?? 'plugin', updateOf(sections(latest), change.item)))
+      entries.push({ at, actor: 'plugin', action: 'added', item: change.item, to: change.to })
+      lines.push(changeLine(change, 'plugin', updateOf(sections(latest), change.item)))
     }
     for (const move of out.applied) {
       const item = written.find(one => idOf(one) === move.key || keyOf(one.text) === keyOf(move.text)) ?? { status: move.to, text: move.text }
       const link = links[move.key] ?? links[keyOf(move.text)]
       const task = link === undefined ? '' : link.by === undefined ? link.task : `${link.task}, by ${link.by}`
-      const why = link === undefined ? said(move.key) : (move.to === 'blocked' || move.to === 'paused') && link.reason !== undefined ? `${task}: ${link.reason}` : task
+      const why = (move.to === 'blocked' || move.to === 'paused') && link?.reason !== undefined ? `${task}: ${link.reason}` : task
       const note = [why, ...(move.isHandSet ? ['replaced a hand-set status'] : [])].join(', ')
-      entries.push({ at, actor: link === undefined ? 'laya' : 'firstmate', action: 'status', item, from: move.from, to: move.to, note })
-      lines.push(changeLine({ item, from: move.from, to: move.to }, link === undefined ? 'laya' : `firstmate ${link.task}`))
+      entries.push({ at, actor: 'firstmate', action: 'status', item, from: move.from, to: move.to, note })
+      lines.push(changeLine({ item, from: move.from, to: move.to }, link === undefined ? 'firstmate' : `firstmate ${link.task}`))
     }
     const isSame = out.body === format(parse(body))
     const todo = isSame ? latest : stampIds(setTodo(latest, out.body), written)
@@ -689,7 +623,7 @@ async function applyTodo($: EngineInterface, path: string, bridge: string | unde
 }
 
 // Each refresh moves the linked items to the statuses their firstmate tasks report, without waiting for a turn to end.
-// It asks neither Laya nor the label model and adds no item; while a todo run is under way it leaves the moves to it.
+// It does not ask the label model and adds no item; while a todo run is under way it leaves the moves to it.
 // A failure is told once; the todo run at a turn end still tells each of its own.
 let isToldNoLinks = false
 async function syncLinks($: EngineInterface): Promise<void> {
@@ -707,31 +641,33 @@ async function syncLinks($: EngineInterface): Promise<void> {
   } finally {
     isSyncing = false
   }
-  const next = waiting
-  waiting = undefined
-  if (next !== undefined) await syncTodo($, next)
+  await runWaiting($)
 }
 
-async function syncTodo($: EngineInterface, answer: string): Promise<void> {
+async function runWaiting($: EngineInterface): Promise<void> {
+  if (!isWaiting) return
+  isWaiting = false
+  await syncTodo($)
+}
+
+async function syncTodo($: EngineInterface): Promise<void> {
   if (isSyncing) {
-    waiting = answer === '' ? waiting ?? '' : answer
+    isWaiting = true
     return
   }
   isSyncing = true
   try {
-    await runTodo($, answer)
+    await runTodo($)
   } catch (error) {
     $.ui.toast(`notes-keeping todo: ${message(error)}`)
   } finally {
     isSyncing = false
   }
-  const next = waiting
-  waiting = undefined
-  if (next !== undefined) await syncTodo($, next)
+  await runWaiting($)
 }
 
-// Sets the status of one item, by its place in the list, logged and sent as the actor's. It counts as hand-set: Laya leaves
-// it. Says what changed; undefined when there is no such item.
+// Sets the status of one item, by its place in the list, logged and sent as the actor's. It counts as hand-set.
+// Says what changed; undefined when there is no such item.
 async function setItem($: EngineInterface, number: number, to: Status, reason: string, actor: ActorId): Promise<string | undefined> {
   const path = await boundPath($)
   if (path === undefined) return undefined
@@ -819,7 +755,7 @@ async function objectives($: EngineInterface, text: string, actor: ActorId): Pro
     const entry: Entry = { at, actor, action: isSet ? 'objective' : 'update', note: text }
     return { isSet, written: await save($, path, await logged($, path, out, [entry]), isSet ? 'objectives' : 'update') }
   })
-  void syncTodo($, '')
+  void syncTodo($)
   return told(isSet ? 'Objectives set.' : 'Objectives updated under ## Updates.', [...said, ...written])
 }
 
@@ -839,7 +775,7 @@ const SETTABLE: readonly Status[] = ['todo', 'in-progress', 'done', 'declined', 
 
 // The todos of the store, then those of the notes file with the number that sets their status.
 async function todoCommand($: EngineInterface, args: string, actor: ActorId): Promise<string> {
-  if (args === 'sync') await syncTodo($, '')
+  if (args === 'sync') await syncTodo($)
   else if (args !== '') {
     const [, number, to, reason = ''] = /^(\d+)\s+(\S+)\s*([\s\S]*)$/.exec(args) ?? []
     const status = SETTABLE.find(one => one === to)
@@ -1398,7 +1334,7 @@ export const register: Register = on => {
     resumed = (await $.session.messages()).length > 0
     // The transcript's marks read the notes file from state, which a new process starts without.
     await refresh($)
-    void syncTodo($, '')
+    void syncTodo($)
     if (e.isInteractive) {
       named = undefined
       await showHeld($)
@@ -1430,10 +1366,10 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // Laya reads the reply after the turn and runs beside the next one; nothing waits for it.
+  // The todo run starts after the turn and runs beside the next one; nothing waits for it.
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
-    if (e.agentId === undefined && e.reason === 'answer') void syncTodo($, e.answer)
+    if (e.agentId === undefined && e.reason === 'answer') void syncTodo($)
     if (e.agentId === undefined) void showHeld($)
     return done
   })

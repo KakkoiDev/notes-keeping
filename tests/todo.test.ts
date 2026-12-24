@@ -13,7 +13,6 @@ import {
   diffSnapshot,
   format,
   idFor,
-  isBackground,
   openObjectives,
   snapshotOf,
   sourceOf,
@@ -22,8 +21,6 @@ import {
   keyOf,
   keysOf,
   labelPrompt,
-  mentions,
-  moved,
   parse,
   reconcile,
   settle,
@@ -274,108 +271,6 @@ describe('candidates', () => {
   })
 })
 
-describe('Laya answers', () => {
-  test('a line is dropped as background only at 0.8 or more', () => {
-    expect(isBackground(0.2)).toBe(true)
-    expect(isBackground(0.21)).toBe(false)
-    expect(isBackground(0.9)).toBe(false)
-  })
-
-  const verdict = (label: string, p: number) => {
-    const labels = ['not-mentioned', 'started', 'finished', 'rejected']
-    return { label, p, probs: Object.fromEntries(labels.map(name => [name, name === label ? p : (1 - p) / 3])) }
-  }
-  const item = { status: 'todo' as const, text: 'Add a ctrl+q toggle for the notes pane' }
-
-  // laya-bench 2026-11-06: 19 of 22 real closes came from a cue word lifting Laya's own score under 0.5 to 1.00.
-  test('a cue word in the reply does not lift Laya: a start moves at Laya 0.7 on its own score', () => {
-    expect(moved(item, 'Started on the toggle, still running.', verdict('started', 0.69))).toBeUndefined()
-    expect(moved(item, 'The toggle was reworked.', verdict('started', 0.7))).toMatchObject({ status: 'in-progress', label: 'started', p: 0.7 })
-    expect(moved(item, 'The toggle landed.', verdict('started', 0.5))).toBeUndefined()
-  })
-
-  test('Laya never closes or declines an item, however sure', () => {
-    expect(moved(item, 'The toggle works, tests pass.', verdict('finished', 0.99))).toBeUndefined()
-    expect(moved(item, 'The toggle is dropped.', verdict('rejected', 0.99))).toBeUndefined()
-  })
-
-  test('a reply moves an item only when it shares a word with it, Laya says started, and the item is todo', () => {
-    expect(moved(item, 'The notes pane toggle is partway there.', verdict('started', 0.7))).toMatchObject({ status: 'in-progress' })
-    expect(moved(item, 'Test suite is green, 42 pass.', verdict('started', 0.99))).toBeUndefined()
-    expect(moved(item, 'The toggle was moved.', verdict('not-mentioned', 0.99))).toBeUndefined()
-    expect(moved({ ...item, status: 'in-progress' }, 'The toggle is half done.', verdict('started', 0.99))).toBeUndefined()
-    expect(moved({ ...item, status: 'done' }, 'The toggle is half done.', verdict('started', 0.99))).toBeUndefined()
-  })
-
-  // 2026-10-29 06:32Z: the captain set Review PR #27921 back to in-progress and Laya closed it again on a finish cue.
-  test('Laya never moves a status the captain set', () => {
-    expect(moved(item, 'Started on the toggle.', verdict('started', 0.99), [], true)).toBeUndefined()
-    expect(moved(item, 'Started on the toggle.', verdict('started', 0.99), [], false)).toMatchObject({ status: 'in-progress' })
-  })
-
-  // Audit 2026-10-29, section 3.5 A: Laya leaning "started" on the Sentry item, rejected at 0.05, declined it on one refusal cue.
-  test('a refusal word in the reply does not decline an item', () => {
-    const sentry = { status: 'todo' as const, text: 'Investigate the Sentry production alert' }
-    const weak = { label: 'started', p: 0.6, probs: { 'not-mentioned': 0.25, started: 0.6, finished: 0.1, rejected: 0.05 } }
-    for (const reply of ['The Sentry alert was skipped this turn.', "I won't touch the Sentry alert now.", 'The Sentry alert was dropped.']) {
-      expect(moved(sentry, reply, weak)).toBeUndefined()
-      expect(moved(sentry, reply, verdict('rejected', 0.99))).toBeUndefined()
-    }
-  })
-
-  // 2026-10-29: Laya moves to done on a finish word the reply did not say of the item. Replies cut from firstmate's
-  // real ones; probabilities are Laya's (aac6fef/laya-mlx) on the whole real reply and item.
-  const publicRepo = { status: 'todo' as const, text: "I want to move notes-keeping's plugin to a public repo on KakkoiDev" }
-  const review = { status: 'todo' as const, text: 'review this pr https://github.com/acme/webapp/pull/27921' }
-  const reviewSiblings = [review.text, 'review this pr: https://github.com/acme/webapp/pull/27787']
-
-  test('a word inside a link in the reply names only the item holding that link', () => {
-    const reply = 'Done this turn: pr-review-enhanced is installed. PR https://github.com/KakkoiDev/example/pull/45 is merged.'
-    expect(moved(publicRepo, reply, verdict('started', 0.9))).toBeUndefined()
-    const linked = 'The review of https://github.com/acme/webapp/pull/27921 is drafted, not posted.'
-    expect(moved(review, linked, verdict('started', 0.9), reviewSiblings)).toMatchObject({ status: 'in-progress' })
-  })
-
-  test('the real finish cues no longer close an item: merged, landed, written, done', () => {
-    const economizer = { status: 'in-progress' as const, text: "I want to add this to firstmate's normal behavior https://github.com/microsoft/TokenEconomizer" }
-    for (const said of ['TokenEconomizer is merged into firstmate.', 'The TokenEconomizer worker finished and its PR is merged.', 'TokenEconomizer is done.']) {
-      expect(moved(economizer, said, verdict('finished', 0.99))).toBeUndefined()
-      expect(moved({ ...economizer, status: 'todo' }, said, verdict('finished', 0.99))).toBeUndefined()
-    }
-  })
-
-  test('a word the items share does not count as naming one of them', () => {
-    const others = ['Add a ctrl+q toggle for the notes pane', 'Rename the notes pane to Todo', 'Write the notes docs']
-    expect(mentions(others[0] ?? '', 'The notes pane now says Todo.')).toBe(true)
-    expect(mentions(others[0] ?? '', 'The notes pane now says Todo.', others)).toBe(false)
-    expect(mentions(others[0] ?? '', 'The toggle works.', others)).toBe(true)
-    expect(mentions('Notes pane', 'The notes pane works.', ['Notes pane', 'The notes pane'])).toBe(true)
-  })
-
-  test('Japanese items and replies match on shared two-character runs', () => {
-    expect(mentions('ドキュメントを書く', 'ドキュメントの執筆を始めました')).toBe(true)
-    expect(mentions('ドキュメントを書く', '今日は天気がいいですね')).toBe(false)
-  })
-
-  // The hooks worker is killed when a hook does not yield for 5000 ms; the todo run calls moved() once per open item.
-  test('moved() over 50 items and a long reply naming many of them stays far under the hooks worker heartbeat', () => {
-    const syllables = ['ba', 'ce', 'di', 'fo', 'gu', 'ha', 'ke', 'li', 'mo', 'nu', 'pa', 're', 'si', 'to', 'vu', 'wa', 'ze', 'ji', 'qo', 'xu']
-    const word = (n: number) => [Math.floor(n / 400) % 20, Math.floor(n / 20) % 20, n % 20].map(i => syllables[i]).join('')
-    const shared = Array.from({ length: 30 }, (_, i) => word(7000 + i))
-    const list = Array.from({ length: 50 }, (_, i) => ({
-      status: 'todo' as const,
-      text: [0, 1, 2, 3].map(j => word(i * 4 + j)).concat(Array.from({ length: 10 }, (_, j) => shared[(i + j * 3) % shared.length] ?? '')).join(' '),
-    }))
-    const siblings = list.map(one => one.text)
-    const cues = ['is done and merged', 'was started, still partway', 'was dropped, out of scope', 'landed and works']
-    const answer = Array.from({ length: 70 }, (_, s) => `The ${word((s % 50) * 4)} ${word(((s * 7) % 50) * 4 + 1)} ${shared[s % shared.length]} part ${cues[s % cues.length]}.`).join(' ')
-    expect(answer.length).toBeGreaterThan(3500)
-    const at = performance.now()
-    for (const one of list.slice(0, 20)) moved(one, answer, verdict('finished', 0.9), siblings)
-    expect(performance.now() - at).toBeLessThan(1000)
-  })
-})
-
 describe('memory and reconcile', () => {
   test('an item whose status differs from what the AI wrote, or a non-default one the AI never wrote, is marked hand-set', () => {
     const memory = { seen: [], ai: { one: 'todo' as const, two: 'todo' as const }, pins: [], labeled: [], bridge: {} }
@@ -393,14 +288,14 @@ describe('memory and reconcile', () => {
     expect(settle(memory, [])).toEqual({ seen: ['gone'], ai: {}, pins: [], labeled: [], bridge: {}, pauses: {} })
   })
 
-  test('new items are added once, moves land on the status Laya read, and the AI remembers what it wrote', () => {
+  test('new items are added once, moves land on the status they start from, and the plugin remembers what it wrote', () => {
     const memory = { seen: [], ai: { a: 'todo' as const, b: 'todo' as const, d: 'todo' as const }, pins: [], labeled: [], bridge: {} }
     const out = reconcile('- [ ] A\n- [~] B\n- [ ] D\nnote', memory, {
       add: [{ status: 'todo', text: 'C' }, { status: 'todo', text: 'a' }],
       set: { a: { from: 'todo', to: 'done' }, b: { from: 'todo', to: 'done' }, d: { from: 'in-progress', to: 'done' } },
       seen: ['c'],
     })
-    // b was hand-set to in-progress before Laya read it as todo: its status moved on, so the move is dropped.
+    // b was hand-set to in-progress while its move started from todo: its status moved on, so the move is dropped.
     expect(withoutIds(out.body)).toBe('- [x] A\n- [~] B\n- [ ] D\nnote\n- [ ] C')
     expect(out.applied).toEqual([{ key: 'a', text: 'A', from: 'todo', to: 'done', isHandSet: false }])
     expect(out.memory.ai).toEqual({ a: 'done', b: 'todo', d: 'todo', c: 'todo' })
@@ -608,7 +503,7 @@ describe('bridge', () => {
   test('a change line names the actor that made it, never the captain for a change found in the file', () => {
     const item = { status: 'in-progress' as const, text: 'A', id: 'ab12cd3' }
     expect(changeLine({ item, from: 'todo', to: 'in-progress' }, 'unknown')).toBe('A: todo -> in-progress (unknown) [id:ab12cd3]')
-    expect(changeLine({ item, from: 'todo', to: 'in-progress' }, 'laya')).toBe('A: todo -> in-progress (laya) [id:ab12cd3]')
+    expect(changeLine({ item, from: 'todo', to: 'in-progress' }, 'firstmate pr-review')).toBe('A: todo -> in-progress (firstmate pr-review) [id:ab12cd3]')
     expect(changeLine({ item: { status: 'todo', text: 'B' }, to: 'todo' }, 'plugin')).toBe('+ [ ] B')
   })
 })

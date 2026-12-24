@@ -119,7 +119,7 @@ Session notes in `~/.notes-keeping/<date>-<time>-<project>-<session>.md`, commit
 | `reply <text>` | queue the selected text and your reply |
 | `paste [--from <source>] [text]` | queue pasted text (a Slack message, an email) as its own entry; no text takes the clipboard. `--from` takes one word |
 | `note <text>` | add a note to the last pasted text; each note is one more line |
-| `todo [sync]` | list the todos of the conversation, then the numbered items of the notes file; `sync` runs Laya over the objectives and the last reply now |
+| `todo [sync]` | list the todos of the conversation, then the numbered items of the notes file; `sync` adds new objectives and updates and follows firstmate now |
 | `todo <number> <status>` | set an item of the notes file: `todo`, `in-progress`, `done`, `declined` or `paused <reason>` |
 | `tasks list`, `tasks create <JSON>`, `tasks edit <id> <JSON>` | read and edit the shared local worklist |
 | `history [n\|file\|path]` | list earlier notes or continue one by number, filename, or external path. Copies its objectives, updates, and open todo items with their statuses under a `Continuation of:` line. Objectives with only done or declined items stay behind |
@@ -435,34 +435,28 @@ an item marked `[/]` by hand with no reason reads `(paused: no reason recorded)`
 
 - At session launch and after every `/notes-keeping objectives|update`: one item per numbered objective (`1.` and on,
   with the lines wrapped under it, its bullets and links left out) and one per `[UPDATE]` block (its first sentence, past
-  a `Project: x` label line, quotes removed), kept whole on one line, with no Laya call. A wrapped line joins the one above
-  it when that line does not end a sentence and the next starts in lower case or a digit. Any other paragraph of the
-  objectives is one candidate, and a paragraph of bullets is one per bullet: Laya judges each and it becomes an item
-  unless Laya is at least 0.8 sure it is background. Lines ending in `:`, headings and single-word lines are skipped.
-  A line already judged is never asked twice, so an item you delete stays deleted.
-- At the end of every turn: Laya reads Claude's last reply against every open item (todo or in-progress) and may move
-  it forward from todo to in-progress, except an item whose status you set by command or by hand: Laya never
-  moves that one. Laya never moves an item to done or declined, however sure: only you, or a linked firstmate task the
-  bridge reports, close or decline an item. A move needs the
-  reply to share a word only that item has (two-character runs for Japanese); a link in the reply counts only for the
-  item holding that same link. Laya must answer "started" at 0.7 or more; no word in the reply raises or lowers that
-  (see How accurate it is). Done and declined items are never moved by the plugin. A move is dropped if you
-  changed that item while Laya was running.
-- Every change is logged in the notes file's `# Logs` section with who made it (see [Action log](#action-log)). A Laya
-  move carries Laya's answer and its own probability. Undo one with `/notes-keeping todo <number> <status>`.
+  a `Project: x` label line, quotes removed), kept whole on one line. A wrapped line joins the one above
+  it when that line does not end a sentence and the next starts in lower case or a digit. Any other paragraph or bullet
+  of the objectives makes no item: number the line, or send it with `/notes-keeping update`. An item you delete stays
+  deleted.
+- Nothing Claude says in a reply changes an item. A status changes when you set it, or when a linked firstmate task the
+  bridge reports moves it; the bridge never moves a done or declined item. A move is dropped if the item changed while
+  the run was under way.
+- Every change is logged in the notes file's `# Logs` section with who made it (see [Action log](#action-log)). Undo one
+  with `/notes-keeping todo <number> <status>`.
 - `/notes-keeping todo <number> <status>` sets an item, by the number the list shows: `todo`, `in-progress`, `done`,
   `declined`, or `paused <reason>`, with the reason written on the item and in the log row. Or edit the marker by hand.
-  Those statuses are yours: Laya leaves them, and a firstmate bridge report or another change of yours moves them.
+  Those statuses are yours: only a firstmate bridge report or another change of yours moves them.
 - Firstmate, when the session root holds an executable `config/notes-keeping-bridge` (a firstmate home that opted in;
   the bridge is this plugin's `bin/notes-keeping-bridge`, and `FM_ROOT` / `FM_HOME` name the firstmate checkout and home
   when it is run from here rather than through a link in `config/`):
   - On every todo run, and on every five-second refresh of an interactive session, the plugin runs
-    `bridge status <notes file>`. The refresh applies only these linked-item moves, with no Laya or label call and no
+    `bridge status <notes file>`. The refresh applies only these linked-item moves, with no label call and no
     new item, so a marker follows its task within one refresh instead of waiting for a turn to end; a failing refresh
     is told once. `status` prints
     `{"<item text>": {"status": "blocked" | "paused" | "in-progress" | "done" | null, "task": "<id>"}}` for every item linked to a firstmate
     task; an item linked by id (`bridge link <task> id:<id>`) is printed as `"id:<id>"` with an `"id"` field and
-    matched by id, an item linked by text (older links) by its text. A linked item follows that status forward and Laya is never asked about it; a null status leaves it where it
+    matched by id, an item linked by text (older links) by its text. A linked item follows that status forward; a null status leaves it where it
     is. `done` comes only from a landing: firstmate saw the task's PR merge (`state/<task>.pr-poll-merge-notified`), or
     its cleanup recorded a done outcome. A task with no meta reports `in-progress` from an in-progress outcome
     (`{"task", "outcome": "in-progress", "at"}`, newer than the link), which firstmate records when it releases a
@@ -492,8 +486,8 @@ an item marked `[/]` by hand with no reason reads `(paused: no reason recorded)`
     changes since its last write on stdin: `+ [ ] <item>` for a new item, `<item>: <from> -> <to> (<who>)` for every
     status change, each followed by ` [id:<id>]` when the item has an id. A new item made from an `[UPDATE]` block
     that holds more than the item's text (a pasted list, an ask after a `|||||` separator) is followed by that whole
-    block, each line indented four spaces, so firstmate reads every word of it. `<who>` is `captain` for a status you set by command, `laya`
-    for a Laya move, `firstmate <task>` for a bridge move, and `unknown` for a change found in the file that the plugin
+    block, each line indented four spaces, so firstmate reads every word of it. `<who>` is `captain` for a status you set by command,
+    `firstmate <task>` for a bridge move, and `unknown` for a change found in the file that the plugin
     did not make (a hand edit, another program). The bridge files them as one inbox note whose first line, the part
     firstmate's notification shows, is the first change (`<item>` or `<item>: <from> -> <to> (<who>)`), with
     `(+N more)` when there are several; the indented block lines are not counted.
@@ -554,26 +548,26 @@ Every action on the objectives and the todo list is one row at the end of the no
 ```
 # Logs
 
-- 2026-10-28T08:49:00Z | laya | status | id:1uxnkut Investigate the Sentry alert | in-progress -> declined | rejected 0.95
-- 2026-10-28T09:07:22Z | captain | status | id:1uxnkut Investigate the Sentry alert | declined -> todo
+- 2026-10-28T08:49:00Z | firstmate | status | id:1uxnkut Investigate the Sentry alert | in-progress -> done | sentry-alert
+- 2026-10-28T09:07:22Z | captain | status | id:1uxnkut Investigate the Sentry alert | done -> todo
 - 2026-10-28T09:08:00Z | captain | update | - | - | Add a logs tab
 ```
 
 Columns: UTC time, actor id, action (`status`, `added`, `objective`, `update`, `attach`, `recorded`, `picked-up`), item id and label (`-` for
-none), `from -> to` (`none -> <status>` for an added item, `-` for none), and a note (Laya's answer and probability,
-the firstmate task, the copied file). An attach logs one `attach` row (the source notes file), one `added` row per copied todo item naming its id, and one `objective` row per copied objective no item stands for; items left behind as done or declined are not logged. Files from when the panel answered captain calls hold a `recorded` or `answer` row per answer. The actors are listed once in `hooks/actors.ts`:
+none), `from -> to` (`none -> <status>` for an added item, `-` for none), and a note (the firstmate
+task, the copied file). An attach logs one `attach` row (the source notes file), one `added` row per copied todo item naming its id, and one `objective` row per copied objective no item stands for; items left behind as done or declined are not logged. Files from when the panel answered captain calls hold a `recorded` or `answer` row per answer. The actors are listed once in `hooks/actors.ts`:
 
 | id | kind | who |
 | --- | --- | --- |
 | `captain` | human | a command typed at the prompt or sent from the phone |
 | `firstmate` | AI agent | a bridge move or an update queued through the bridge (Claude Opus 5.5 via the bridge), with the task id and `--by` name |
 | `codex` | AI agent | a todo, objective, or update change made through the Codex adapter |
-| `laya` | AI classifier | a Laya move or a line Laya judged a task (`aac6fef/laya-mlx` on replies, the multilingual checkpoint on objective lines) |
-| `plugin` | plugin | an item made from an objective or update as written, with no Laya call |
+| `laya` | AI classifier | only in rows from earlier versions, which ran a local classifier on replies and objective lines |
+| `plugin` | plugin | an item made from an objective or update as written |
 | `unknown` | unknown | a change found in the file that the plugin did not make, or a command from another origin |
 
-A change the plugin did not make is never logged as the captain. The section is excluded from Claude's context and
-from what Laya reads; every prompt carries one line saying where it is, so Claude reads it when asked about the
+A change the plugin did not make is never logged as the captain. The section is excluded from Claude's context;
+every prompt carries one line saying where it is, so Claude reads it when asked about the
 history of actions or who changed a status. Only content in the objectives and updates makes todo items: lines in
 `# Important`, `# Chat` or `# Logs` never do, and a write to them is not a todo change. The first rows a notes file
 gets bring along its rows from the old `~/.notes-keeping/todo-changes.log`, which is no longer written and is left as
@@ -604,7 +598,7 @@ firstmate on its own, without you sending it, and never enters the queue. Each i
 ```
 
 The time in `picked up by firstmate HH:MM` is when firstmate acknowledged the note (UTC); the row's own time is when the
-plugin saw it. Status changes alone (yours, a Laya or firstmate move) are still sent to firstmate but not recorded.
+plugin saw it. Status changes alone (yours or a firstmate move) are still sent to firstmate but not recorded.
 
 An item recorded 5 minutes ago or more with no `picked-up` row is not picked up: firstmate may have crashed. The panel
 opens on a `Not picked up by firstmate (N)` group, one line per item: what it holds, then `recorded <age> ago`. An item
@@ -612,110 +606,18 @@ leaves it once its `picked-up` row lands.
 
 ### `/notes-keeping todo [sync]`
 
-Prints the todos of the conversation, then the items of the notes file with their numbers. `sync` runs the objectives and the last reply through Laya now.
+Prints the todos of the conversation, then the items of the notes file with their numbers. `sync` first adds the items of new
+objectives and updates, asks for missing labels and follows the linked firstmate tasks, as the end of a turn does.
 
 ## Labels
 
-Laya only picks among given answers, so it cannot write one. Each item without a label is sent once to `haiku` through
+Each item without a label is sent once to `haiku` through
 the session's own client (`$.model.complete`, a 2 to 6 word label in the item's language); the reply is written into the
 file as `**label**: ` before the text. An item is asked once, whatever the answer: a reply that is not one short line
 (more than 6 words or 48 characters) leaves it unlabeled, and a failed call leaves it unlabeled with one toast per
 session. An unlabeled item is shown by its text cut to 120 characters. A label you write or edit by hand is kept. Items
 added before labels existed are asked on the next run; their text, cut at 120 characters back then, still matches its
 whole source line, so they are not added again.
-
-## Laya
-
-Laya is a local classifier (`laya-mlx`, MLX on Apple Silicon; checkpoints `aac6fef/laya-multilingual-mlx` and `aac6fef/laya-mlx`).
-No account, no key, no network after the first weight download of the two checkpoints (`laya-multilingual-mlx` for objective lines, `laya-mlx` for replies). The plugin runs `hooks/laya_todo.py` with
-`~/.laya-venv/bin/python` (override with `NOTES_KEEPING_PYTHON`), one process per sync:
-
-```
-python -m venv ~/.laya-venv && ~/.laya-venv/bin/pip install laya-mlx
-```
-
-Without it the updates still become items and one toast says why; objective lines wait unjudged until Laya runs.
-
-Cost, measured on an Apple Silicon Mac (macOS 15.5): one process per turn end, 1.3 to 1.9 s wall, of which loading is
-about 1.2 s and six questions take about 100 ms (a sync that also judges objective lines loads both checkpoints: about 2.9 s); a question alone takes about 10 to 15 ms warm. The run starts after the
-turn completes and never blocks it. A second turn ending during a run queues one more run with the newest reply.
-
-### How accurate it is
-
-Measured with the files in `eval/`. Every case is hand-written and the author of the cases also wrote the rules, so read
-these as optimistic. `fixtures.json` holds a tune set and a held-out set (88 reply cases and 38 objective lines each, different
-items and reply wordings, 24 of the reply cases in Japanese); `blind.json` (17 reply cases, 24 lines) and `held2.json`
-and `held3.json` (40 reply cases each) are later, smaller sets; `extra_tune.json` is 15 more tune cases. Run
-`collect.py <model> <out.json> [fixtures]` with the venv python, then `KEY=base GATE=v2 CUE=v3 python evalmoves.py <out.json> <split>`.
-
-What Laya alone says about a reply is weak. Right answers out of 88 on tune, 88 on held-out, 17 on the third set: the
-multilingual checkpoint 56, 45, 5; the English checkpoint (`aac6fef/laya-mlx`) 57, 56, 10, and 61, 65 with a prompt that
-describes each option. It also said "started" at 0.81 for "Docs are written." and "started" at 0.02 for "half wired up".
-Its confidence does not track its precision: for the multilingual checkpoint, over the 193 reply cases, a move at 0.6 or
-more was right 88% of the time, at 0.9 or more 93%, at 0.95 or more 89%, at 0.99 or more 80%. Raising the floor does not make it safe.
-
-#### laya-bench (2026-11-06): cue words removed, Laya does not close or decline
-
-`eval/bench.py` scores Laya alone on a tune set (`fixtures.json` tune, `extra_tune.json`, `held2.json`, `real.json`
-tune: 156 replies) and a held-out set (`fixtures.json` held-out, `held3.json`, `blind.json`, `real.json` held-out: 157).
-`real.json` models the real wrong closes (17eirvr, 02jfb2n and others) as neutral rewrites: same labels and cue patterns,
-no real names, vendors, tickets or numbers; its replies are reconstructed, because reply text was never logged. Run
-`~/.laya-venv/bin/python eval/bench.py <variant> <tune|heldout> [out.json]`; `eval/variants.py` holds the 26 prompt and
-input variants tried (options described, yes/no questions, the whole `[UPDATE]` block as the task, only the reply
-sentences about the item, a stricter question, the typed-decisions and multilingual checkpoints).
-
-- Close and decline: the best variant on tune (typed-decisions checkpoint, stricter question, options described, whole
-  update, reply cut to the item's sentences) got 34 of 71 held-out cases right, with 5 wrong moves (35 of 70 and 3 before `real.json` was rewritten neutral), at the thresholds
-  that made no wrong move on tune. 100% was not reached, so Laya still never moves an item to done or declined.
-- Start: the shipped prompt, Laya's own "started" at 0.7 or more, made 16 right and 0 wrong moves on tune (16 of 37
-  starts) and 8 right, 0 wrong on held-out (8 of 38). The cue words that used to add 8 nats to an option are gone: 19 of
-  22 real closes came from a cue lifting Laya's own score under 0.5 to 1.00.
-
-#### Before laya-bench: the cue rules (removed)
-
-The tables below measured moves with the cue words on: a start, finish or refusal word in the reply's sentences about
-the item added 8 nats to that option, then a 0.5 floor on it and 0.9 on any other.
-
-Real moves that landed right, landed wrong, or did not land (right / wrong / missed):
-
-| set (real moves) | before (multilingual, 0.6 floor, word check) | PR 18 first version (English, cues on the whole reply) | last cue rules |
-| --- | --- | --- | --- |
-| tune (75; chosen here) | 49 / 7 / 14 | 62 / 2 / 4 | 70 / 0 / 5 |
-| held-out (66) | 34 / 3 / 31 | 54 / 0 / 12 | 66 / 0 / 0 |
-| `held2` (24) | | | 21 / 1 / 3 |
-| `held3` (24) | | | 20 / 2 / 3 |
-| `blind` (6) | 2 / 2 / 4 | 3 / 0 / 3 | 4 / 0 / 2 |
-
-Do not read the 66 / 0 / 0 as accuracy. The 12 misses of the first version were all the word check failing on two items
-the replies paraphrased ("the file naming" for "name stamped"). The word check and the cues were then rebuilt after
-reading those misses, so the held-out set is tuning data now. `held2` was diagnosed the same way. `held3` was written
-after that rule set was frozen and scored 18 right, 5 wrong, 3 missed; two causes (a refusal cue firing on the item's own
-noun phrase, and "instead of" firing on any reply) were fixed and it was re-scored, so it is tuning data too. No
-untouched set remains. The honest estimate is the fresh-set number: about 1 move in 5 wrong on replies written
-after the rules, before those two fixes.
-
-Per status over all five sets (`base` scores, same gate; right / wrong / missed of the real moves to that status,
-wrong counting a move to that status on a case that said anything else):
-
-| status | before | now |
-| --- | --- | --- |
-| started (62) | 60 / 1 / 2 | 60 / 1 / 2 |
-| done (62) | 59 / 2 / 3 | 59 / 1 / 3 |
-| declined (62) | 54 / 0 / 7 | 0 / 0 / 62 (never moved by Laya) |
-
-The wrong done left is the decoy below; the other was the "not" in "notes" bug. These sets are tuning data (see above),
-so read the zeros as optimistic.
-
-Limits:
-
-- Laya alone moves few items: most starts are missed. Click them.
-- A decoy that shares two or three domain words with an item still passes the word check; Laya then decides alone.
-- Objective lines (task or background), multilingual checkpoint, 0.8 floor: 0 of 18 tasks and 5 of 20 background lines
-  dropped on tune, 0 of 18 and 2 of 20 on held-out. A task-verb rule dropped 19 of 20 background lines but also 6 of
-  12 tasks on the third set, so it was not adopted. Background lines that become items: delete them by hand; they stay
-  deleted. The typed-decisions checkpoint, per-option yes/no questions and described options did not beat the plain prompt on statuses
-  for the multilingual checkpoint (tune 54, 41 and 53 of 88 against 56).
-- The English checkpoint on the 24 Japanese reply cases per set: 14 and 18 right (multilingual 12 and 13). Small sample.
 
 ## ctrl+q
 
