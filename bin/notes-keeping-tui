@@ -376,24 +376,44 @@ def list_popup(session: str) -> None:
 
 def draw_list(session: str, held: dict[str, Any], entries: list[tuple[str, dict[str, Any]]], cursor: int, message: str) -> None:
     size = shutil.get_terminal_size()
-    waiting, todos = len(held["notes"]), held["open"]
-    lines: list[str] = []
+    # Each line with the first and the last line of what it belongs to: an entry, or a heading and the first entry under it.
+    lines: list[tuple[str, int, int]] = []
     selected = 0
+    placed: list[tuple[str, int, int]] = []
     for kind, title, empty in (("note", "NOTES WAITING", "No note waits."), ("keep", "KEPT", "Nothing kept.")):
-        lines.append(title)
+        heading = len(lines)
         own = [(index, entry) for index, (found, entry) in enumerate(entries) if found == kind]
         for index, entry in own or [(-1, {"text": empty})]:
             start, end = ("\x1b[7m", "\x1b[0m") if index == cursor else ("", "")
-            if index == cursor:
-                selected = len(lines)
             texts = [f'"{entry["quote"]}"', f'  -> {entry["text"].strip()}'] if kind == "note" and index >= 0 else [entry["text"]]
-            lines += [f"  {start}{'  ' if text.startswith('  ') else ''}{fit(text, size.columns - 6)}{end}" for text in texts]
-        lines.append("")
+            if len(lines) == heading:
+                lines.append((title, heading, heading + len(texts)))
+            top, bottom = len(lines), len(lines) + len(texts) - 1
+            if index == cursor:
+                selected = top
+            if index >= 0:
+                placed.append((kind, top, bottom))
+            lines += [(f"  {start}{'  ' if text.startswith('  ') else ''}{fit(text, size.columns - 6)}{end}", top, bottom) for text in texts]
+        lines.append(("", len(lines), len(lines)))
     height = max(1, size.lines - 6)
     first = max(0, min(selected + 2 - height, len(lines) - height))
-    count = f"{todos} open todo{'' if todos == 1 else 's'}, {waiting} note{'' if waiting == 1 else 's'} waiting"
-    shown = [fit(f"For {conversation(session)}", size.columns - 1), count, "", *lines[first:first + height], fit(message, size.columns - 1)]
+    last = first + height - 1
+    body = [line if first <= top and bottom <= last or top == selected else "" for line, top, bottom in lines[first:last + 1]]
+    above = left_out([kind for kind, top, _ in placed if top < first], "above")
+    below = left_out([kind for kind, _, bottom in placed if bottom > last], "below")
+    count = f"{counted(held['open'], 'open todo')}, {counted(len(held['notes']), 'note')} waiting"
+    shown = [fit(f"For {conversation(session)}", size.columns - 1), count, above, *body, below, fit(message, size.columns - 1)]
     print("\x1b[2J\x1b[H" + "\r\n".join([*shown, "x Remove   u Undo   Up/Down Move   Esc Close"]), end="", flush=True)
+
+
+def counted(number: int, name: str) -> str:
+    return f"{number} {name}{'' if number == 1 else 's'}"
+
+
+def left_out(kinds: list[str], where: str) -> str:
+    """What the popup has no room for, such as "... 1 note, 2 kept texts below"."""
+    counts = [counted(kinds.count(kind), name) for kind, name in (("note", "note"), ("keep", "kept text")) if kind in kinds]
+    return f"... {', '.join(counts)} {where}" if counts else ""
 
 
 def pick_popup(server: str, pane: str, session: str, path: str) -> None:

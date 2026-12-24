@@ -227,7 +227,8 @@ notes-keeping tmux install              # once; not needed after install-codex
 3. `n` writes a note on it, Ctrl+S saves the note. `i` keeps the text. Esc cancels.
 
 Without marked or copied text, the same key lists the waiting notes and the kept texts, with the number of open todos:
-Up and Down (or `k` and `j`) move, `x` removes, `u` undoes the last removal, Esc or `q` closes.
+Up and Down (or `k` and `j`) move, `x` removes, `u` undoes the last removal, Esc or `q` closes. When not all fit, a line
+says how many are above or below.
 
 - The popup says which conversation it is for. pi and Claude Code name theirs on the tmux pane when they start, Codex
   with your first message. In a pane where none is named, it is the newest conversation of the pane's project that has a

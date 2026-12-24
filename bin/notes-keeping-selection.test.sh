@@ -24,6 +24,7 @@ import os
 import pty
 import select
 import shlex
+import signal
 import sqlite3
 import struct
 import subprocess
@@ -90,6 +91,11 @@ def until_format(fmt, expected):
             return
         time.sleep(0.05)
     raise AssertionError(f'{fmt} did not become {expected}')
+
+def resize(rows, columns):
+    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, columns, 0, 0))
+    client.send_signal(signal.SIGWINCH)
+    until_format('#{window_width}', str(columns))
 
 def select_line_part():
     keys(b'\x01[')
@@ -214,6 +220,20 @@ try:
     assert b'newest conversation' in shown, shown
     keys(b'q')
     until_closed('list-popup')
+
+    # A list longer than the popup says what it leaves out.
+    resize(30, 110)
+    tmux('set-option', '-p', '-t', pane, '@notes-keeping-session', 'long-list')
+    for number in range(3):
+        subprocess.run([cli, 'note', 'add', '--quote', f'quote {number}', '--text', f'note {number}', '--session', 'long-list', '--as', 'human'], check=True, cwd=fixture, env=env, stdout=subprocess.DEVNULL)
+    subprocess.run([cli, 'keep', '--text', 'kept fixture', '--session', 'long-list', '--as', 'human'], check=True, cwd=fixture, env=env, stdout=subprocess.DEVNULL)
+    shown = open_popup(b'Close')
+    assert b'... 1 kept text below' in shown and b'kept fixture' not in shown, shown
+    keys(b'jjj')
+    expect(b'kept fixture')
+    keys(b'q')
+    until_closed('list-popup')
+    resize(36, 120)
 
     copy_log.unlink()
     buffers = tmux('list-buffers', '-F', '#{buffer_name}')

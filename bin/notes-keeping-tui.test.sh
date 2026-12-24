@@ -96,6 +96,50 @@ assert len(picked) == 1 and 'clipboard changed while reading' in messages[-1]
 
 PY
 
+# At every popup size, each entry is either shown whole or counted as above or below, and no heading stands alone.
+TUI="$ROOT/bin/notes-keeping-tui" python3 - <<'PY'
+import contextlib
+import io
+import os
+import re
+from load_script import load_script
+module = load_script('notes_keeping_tui_list', os.environ['TUI'])
+
+def drawn(notes, kept, cursor, rows):
+    module.shutil.get_terminal_size = lambda: os.terminal_size((75, rows))
+    held = {'notes': [{'id': n, 'quote': f'quote{n}', 'text': f'text{n}'} for n in range(notes)], 'kept': [{'id': n, 'text': f'kept{n}'} for n in range(kept)], 'open': 0}
+    entries = [('note', note) for note in held['notes']] + [('keep', text) for text in held['kept']]
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        module.draw_list('session', held, entries, cursor, 'message')
+    return re.sub(r'\x1b\[[0-9;]*[A-Za-z]', '', out.getvalue()).split('\r\n')
+
+# Too low for a whole note, it still shows a part of the selected one.
+assert '-> text1' in '\n'.join(drawn(3, 1, 1, 7))
+
+for rows in range(8, 30):
+    for notes in range(5):
+        for kept in range(4):
+            for cursor in range(max(1, notes + kept)):
+                lines = drawn(notes, kept, cursor, rows)
+                case = (rows, notes, kept, cursor, lines)
+                text = '\n'.join(lines)
+                assert len(lines) <= rows and 'message' in lines and lines[-1].startswith('x Remove'), case
+                shown_notes = [n for n in range(notes) if f'"quote{n}"' in text and f'-> text{n}' in text]
+                shown_kept = [n for n in range(kept) if f'kept{n}' in text]
+                assert not cursor < notes or cursor in shown_notes, case
+                assert not notes <= cursor < notes + kept or cursor - notes in shown_kept, case
+                counted = {'note': 0, 'kept text': 0}
+                for line in lines:
+                    if line.startswith('... '):
+                        for count, kind in re.findall(r'(\d+) (note|kept text)', line):
+                            counted[kind] += int(count)
+                assert (len(shown_notes) + counted['note'], len(shown_kept) + counted['kept text']) == (notes, kept), case
+                assert len(re.findall(r'quote\d', text)) == len(shown_notes) == len(re.findall(r'text\d', text)), case
+                for title in ('NOTES WAITING', 'KEPT'):
+                    assert title not in lines or lines[lines.index(title) + 1].startswith('  '), case
+PY
+
 [ "$NOTE_ONE" != "$NOTE_TWO" ]
 
 REQUEST='{"version":1,"kind":"update","text":"replay once","actor":"captain","transport":"tmux/codex","eventId":"44444444444444444444444444444444","at":1700000000000}'
@@ -123,6 +167,7 @@ kill "$OTHER"
 
 printf 'ok   two panes map to distinct notes\n'
 printf 'ok   event replay writes once\n'
+printf 'ok   a list longer than the popup says what is above and below\n'
 printf 'ok   no-selection opens the list of notes and kept texts\n'
 printf 'ok   clipboard preview requires a fresh one-shot arm and rejects a race\n'
 printf 'ok   a service left by an older version can be stopped, no other process is\n'
