@@ -1,0 +1,111 @@
+import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent'
+import { existsSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { Offer } from '../types'
+import { commandDenial, denial, isUnder } from './guard'
+import { countsOf, dayOf, offerContext } from './offer'
+
+// Notes-keeping in pi. The data and the rules are in bin/notes-keeping-lists; this calls it at fixed moments.
+const NAME = 'notes-keeping'
+const BIN = join(dirname(dirname(fileURLToPath(import.meta.url))), 'bin')
+const TIMEOUT_MS = 10_000
+
+const notesDir = () => process.env.NOTES_KEEPING_DIR || join(homedir(), '.notes-keeping')
+const hasLists = () => existsSync(join(notesDir(), '.lists/lists.sqlite'))
+
+// The real path of a file that may not exist yet.
+function realOf(path: string): string {
+  return existsSync(path) || dirname(path) === path ? realpathSync(path) : join(realOf(dirname(path)), basename(path))
+}
+
+export default function (pi: ExtensionAPI) {
+  let offer: Offer | undefined
+  let isResumed = false
+  // About the message in hand: whether the user sent it, and whether its agent was reminded before it finished.
+  let isUser = false
+  let isReminded = false
+
+  // What one command on this conversation prints. A failure is told to the user and prints nothing.
+  async function lists(ctx: ExtensionContext, ...args: string[]): Promise<string> {
+    try {
+      const command = [...args, '--session', ctx.sessionManager.getSessionId()]
+      const done = await pi.exec(join(BIN, 'notes-keeping-lists'), command, { cwd: ctx.cwd, timeout: TIMEOUT_MS })
+      if (done.code === 0) return done.stdout.trim()
+      throw new Error(done.stderr.trim().replace(`${NAME}: `, '').split('\n')[0] || 'the command failed')
+    } catch (error) {
+      ctx.ui.notify(`${NAME}: ${error instanceof Error ? error.message : String(error)}`, 'warning')
+      return ''
+    }
+  }
+
+  pi.on('session_start', async (e, ctx) => {
+    // A fork copies the messages into a conversation that has no notes yet.
+    const isNew = e.reason === 'fork' || !ctx.sessionManager.getEntries().some(entry => entry.type === 'message')
+    isResumed = !isNew && e.reason !== 'reload'
+    if (!isNew || !ctx.hasUI || process.env.NOTES_KEEPING_OFFER === 'off') return
+    const found = JSON.parse(await lists(ctx, 'notes', 'list', '--json') || 'null') as Offer | null
+    if (found === null || found.notes.length === 0) return
+    offer = found
+    const width = Math.max(...found.notes.map(note => dayOf(note.at).length))
+    ctx.ui.setWidget(NAME, [
+      `Previous notes in ${basename(ctx.cwd)}`,
+      ...found.notes.map((note, index) => `  ${index + 1}  ${dayOf(note.at).padEnd(width)}  ${note.title}  ${countsOf(note)}`),
+      `Say "load 1", or just start.${found.more ? ' Say "show older notes" for the rest.' : ''}`,
+    ])
+  })
+
+  pi.on('input', async (e, ctx) => {
+    isUser = e.source !== 'extension'
+    isReminded = false
+    // A message sent while the agent works joins its turn: before_agent_start does not run for it.
+    if (!isUser || e.streamingBehavior === undefined || e.text.startsWith('/') || !hasLists()) return
+    const changes = await lists(ctx, 'context', '--changes')
+    if (changes !== '') return { action: 'transform', text: `${e.text}\n\n${changes}` }
+  })
+
+  pi.on('before_agent_start', async (_e, ctx) => {
+    const parts: string[] = []
+    if (offer !== undefined) {
+      parts.push(offerContext(offer, `'${join(BIN, NAME)}'`, ctx.sessionManager.getSessionId()))
+      offer = undefined
+      ctx.ui.setWidget(NAME, undefined)
+    }
+    if (isResumed && hasLists()) parts.push(await lists(ctx, 'context', '--full'))
+    isResumed = false
+    const content = parts.filter(part => part !== '').join('\n\n')
+    if (content !== '') return { message: { customType: NAME, content, display: false } }
+  })
+
+  pi.on('before_agent_start', async (_e, ctx) => {
+    if (!isUser || !hasLists()) return
+    const content = await lists(ctx, 'context', '--changes')
+    if (content !== '') return { message: { customType: NAME, content, display: true } }
+  })
+
+  pi.on('session_compact', async (_e, ctx) => {
+    if (!hasLists()) return
+    const content = await lists(ctx, 'context', '--full')
+    // In the middle of a run it joins the next request; it starts none.
+    if (content !== '') pi.sendMessage({ customType: NAME, content, display: false }, { triggerTurn: false })
+  })
+
+  pi.on('agent_before_settle', async (e, ctx) => {
+    if (e.outcome !== 'completed' || e.continue || isReminded || !hasLists()) return
+    const content = await lists(ctx, 'turn-end')
+    if (content === '') return
+    isReminded = true
+    return { entries: [...e.entries, { type: 'custom_message', customType: NAME, content, display: false }], continue: true }
+  })
+
+  pi.on('tool_call', (e, ctx) => {
+    let reason: string | undefined
+    if (e.toolName === 'bash') reason = commandDenial((e.input as { command: string }).command, notesDir())
+    if (e.toolName === 'write' || e.toolName === 'edit') {
+      const path = resolve(ctx.cwd, (e.input as { path: string }).path.replace(/^~(?=\/)/, homedir()))
+      if (isUnder(path, notesDir()) || isUnder(realOf(path), realOf(notesDir()))) reason = denial(path)
+    }
+    if (reason !== undefined) return { block: true, reason }
+  })
+}

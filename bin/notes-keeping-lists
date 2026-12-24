@@ -29,7 +29,7 @@ const usage = `Usage:
   notes-keeping turn-end
 Every command also takes:
   --json          print JSON
-  --as WHO        human or agent:NAME; the default is agent:claude inside Claude Code, else human
+  --as WHO        human or agent:NAME; the default is agent:claude or agent:pi for a command that agent runs, else human
   --session ID    the conversation; the default is the one this command runs in
   --request ID    makes a repeat of the same change harmless
 context and turn-end also take:
@@ -46,7 +46,8 @@ const LIMIT = 10_000
 
 class UsageError extends Error {}
 
-const { NOTES_KEEPING_SESSION, CLAUDE_CODE_SESSION_ID } = process.env
+// Claude Code and pi each set theirs for the commands their agent runs.
+const { NOTES_KEEPING_SESSION, PI_SESSION_ID, CLAUDE_CODE_SESSION_ID } = process.env
 
 function parse(args: string[]) {
   try {
@@ -142,8 +143,8 @@ function run(args: string[]): void {
   const hook = values.hook ? JSON.parse(readFileSync(0, 'utf8')) as HookInput : undefined
   const caller: Caller = {
     cwd: process.cwd(),
-    session: hook?.session_id || conversation || NOTES_KEEPING_SESSION || CLAUDE_CODE_SESSION_ID || undefined,
-    actor: as ?? (CLAUDE_CODE_SESSION_ID ? 'agent:claude' : 'human'),
+    session: hook?.session_id || conversation || NOTES_KEEPING_SESSION || PI_SESSION_ID || CLAUDE_CODE_SESSION_ID || undefined,
+    actor: as ?? (PI_SESSION_ID ? 'agent:pi' : CLAUDE_CODE_SESSION_ID ? 'agent:claude' : 'human'),
     request,
   }
   function show<T>(found: T, text: (found: T) => string): void {
