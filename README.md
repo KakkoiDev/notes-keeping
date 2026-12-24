@@ -12,11 +12,11 @@ git clone --branch main https://github.com/KakkoiDev/notes-keeping.git
 notes-keeping version
 ```
 
-The installer puts `notes-keeping` in `~/.local/bin` and the active package at `~/.local/share/notes-keeping/current`. Add `~/.local/bin` to `PATH` if needed. The installed CLI can run after the clone is removed. Use `notes-keeping update` to install a newer published revision from `main`. It reports when you already have the latest revision and leaves notes, settings, and the previous package intact if staging fails. A running service stays available during an update. It picks up the new package the next time it starts.
+The installer puts `notes-keeping` in `~/.local/bin` and the active package at `~/.local/share/notes-keeping/current`. Add `~/.local/bin` to `PATH` if needed. The installed CLI can run after the clone is removed. Use `notes-keeping update` to install a newer published revision from `main`. It reports when you already have the latest revision and leaves notes, settings, and the previous package intact if staging fails.
 
 ### Claude Code
 
-Add `~/.local/share/notes-keeping/current` as an absolute path in `CLAUDE_CODE_PLUGIN_DIRS` in your Claude Code settings. The native panel and selection band remain available. Claude's `session.start` hook starts or reuses the installed runtime.
+Add `~/.local/share/notes-keeping/current` as an absolute path in `CLAUDE_CODE_PLUGIN_DIRS` in your Claude Code settings. The native panel and selection band remain available.
 
 ### pi
 
@@ -45,9 +45,9 @@ From inside tmux, run:
 notes-keeping codex
 ```
 
-For the same behavior when typing `codex` in an interactive shell, add `alias codex='notes-keeping codex'` to your shell configuration. Launchers can call `notes-keeping codex` directly. The launcher starts or reuses the same runtime as Claude. Codex CLI runs its native `SessionStart` hook on the first turn. Trust the notes-keeping hooks through `/hooks`, then start the first turn to bind a new session to its exact note. An active mapped pane can use the popup while idle. Hooks refresh that mapping, and the mapping stays valid as long as its exact session, process, and note identities match.
+For the same behavior when typing `codex` in an interactive shell, add `alias codex='notes-keeping codex'` to your shell configuration. Launchers can call `notes-keeping codex` directly. Codex CLI runs its native `SessionStart` hook on the first turn. Trust the notes-keeping hooks through `/hooks`, then start the first turn to bind a new session to its exact note.
 
-Inside tmux, the launcher uses Codex's `--no-daemon` flag when available so hooks inherit the source pane identity. The notes runtime remains shared across the hosts.
+Inside tmux, the launcher uses Codex's `--no-daemon` flag when available so hooks inherit the source pane identity.
 
 An older session can be registered once with `bin/notes-keeping-codex register-current <codex-session-id>` in its tmux pane. It resolves the note from the session ID.
 
@@ -68,32 +68,23 @@ allow the todo list from the start, use `notes-keeping codex --add-dir ~/.notes-
 After `notes-keeping update`, run `install-codex` again: Codex keeps its own copy of the plugin. Then trust the changed
 hooks in `/hooks`. Tested with Codex 0.178.0.
 
-### Codex notes popup
+### Copying in Codex
 
-In a pane that runs Codex, press the tmux prefix, then Shift+N. With text marked in tmux copy mode, or copied there with a copy key in the last 30 seconds, it is the [popup of every pane](#selected-text-in-tmux-for-any-agent): `n` for a note, `i` to keep. Codex takes the mouse itself, so mark with the keyboard, or copy as described below. Without a selection, the workspace of the pane's notes file opens on Todos.
+Codex takes the mouse itself, so mark text with the keyboard in tmux copy mode for the
+[popup on selected text](#selected-text-in-tmux-for-any-agent). Or, on macOS, take it from the clipboard:
 
-On macOS, press Prefix then Shift+P to arm one clipboard preview for the current pane for 30 seconds. Copy in Codex, then press Prefix and Shift+N. For `/copy` or Ctrl+O, press Enter when the Codex copy picker appears. The next popup shortcut consumes the arm. A changed clipboard opens the same popup with its text. The clipboard is shared across apps, so check the text before saving.
+1. Press the tmux prefix, then Shift+P. This arms one look at the clipboard for this pane, for 30 seconds.
+2. Copy: Cmd+C on a selection of the terminal, or `/copy` or Ctrl+O in Codex, then Enter in its copy picker.
+3. Press the prefix, then Shift+N. The popup shows the copied text.
 
-For a terminal-emulator selection on macOS, the same arm works with Cmd+C. You can also paste explicitly using Cmd+C → Ctrl+A → Shift+N → `5` → `e` → Cmd+V → Ctrl+S with a Ctrl+A tmux prefix.
+All apps share the clipboard, so check the text before you save it. Text marked in tmux comes first, then text copied in
+tmux, then the clipboard. Only a change counter and the pane are stored before you choose.
 
-- Switch views with `1`–`0`, Shift+T/O/U/I/N/P/C/Q/H/L/W, or Tab. The views are Todos, Objectives, Updates, Important, Notes, Paste, Chat, Queue, History, Logs, and Work.
-- In Todos, use arrows or `j`/`k` to move, Enter to cycle status, `z` to pause with a reason, and `d` for source and status history. Use `m` to cycle filters or `v` followed by a number to toggle a status.
-- In Notes, `e` edits the draft and Ctrl+S keeps the edit in memory. Use `t`, `u`, `o`, or `i` to save to Todo, Update, Objective, or Important. Objective sets an empty objectives section and otherwise appends an update. `E` opens a copy of the full note in `VISUAL` or `EDITOR` and saves only against the revision it opened.
-- In History, Enter previews an earlier note. `a` asks for confirmation to copy its objectives, updates, and open todos into the current note. The earlier note stays intact.
-- Draft replies from Notes or add text and passage annotations from Paste. The shared runtime retains the queue across popup reopen. Queue inserts and records those entries in Chat. Press Enter in Codex when ready to submit.
-- In Work, a configured Firstmate bridge supplies linked work and reports. PR URLs are terminal links. Report edits and window navigation require their own actions.
+### The notes file of a Codex conversation
 
-Press `q` or Esc to close. Unsaved Notes drafts can be discarded without a note write. HTTP/HTTPS and Markdown links are blue, underlined OSC 8 hyperlinks. Click behavior depends on tmux and the terminal. Claude's native selection and transcript anchors remain in its native panel.
-
-The shortcut prioritizes a marked tmux range, then an explicit stamped copy, then a fresh armed clipboard change. Direct capture uses tmux's selection pipe and leaves the clipboard and paste buffers alone. The arm stores only a change count and pane identity. Selected text stays in memory before you choose an action. `notes-keeping manual` is also available as an explicit clipboard fallback from a shell. It reads `pbpaste` when you press `p`.
-
-Both hosts use `~/.notes-keeping/.codex/runtime/tui.sock` by default. The directory is mode `0700`, the socket is mode `0600`, and the runtime checks the peer UID. Use the same `NOTES_KEEPING_DIR` for both hosts when overriding the default notes directory. An active mapped Codex pane also recovers a stopped runtime when you open the popup.
-
-`notes-keeping tmux uninstall` removes the marked config block. Restart tmux to restore its prior bindings. `notes-keeping stop` stops the owned runtime when needed.
-
-The workspace shows the conversation's notes file, in the same `~/.notes-keeping` directory and format as the Claude Code plugin's.
+It has the same format as the Claude Code plugin's.
 While that file has open todos, the hook shows them to Codex with each message, with the command to change one.
-These entry points change the file:
+These commands show and change the file:
 
 ```sh
 bin/notes-keeping-codex --file /path/to/note.md show
@@ -217,7 +208,7 @@ notes-keeping note send                 # print the waiting notes and mark them 
 - A kept text comes back after a resume, a compaction and a load.
 - Loading earlier notes takes their waiting notes along.
 - A note or kept text is at most 4,000 characters, a quote 20,000. An agent adds one only when you ask.
-- Only you change or remove one: these commands refuse an agent. A sent note cannot be edited.
+- Only you change or remove one: these commands refuse an agent. A sent note cannot be edited or removed.
 
 ### Selected text in tmux, for any agent
 
@@ -229,10 +220,16 @@ notes-keeping tmux install              # once; not needed after install-codex
 2. Press the tmux prefix, then Shift+N. A popup shows the text.
 3. `n` writes a note on it, Ctrl+S saves the note. `i` keeps the text. Esc cancels.
 
+Without marked or copied text, the same key lists the waiting notes and the kept texts, with the number of open todos:
+Up and Down (or `k` and `j`) move, `x` removes, `u` undoes the last removal, Esc or `q` closes.
+
 - The popup says which conversation it is for. pi and Claude Code name theirs on the tmux pane when they start, Codex
   with your first message. In a pane where none is named, it is the newest conversation of the pane's project that has a
   list.
 - The name stays on the pane after the agent ends, until another pi, Codex or Claude Code starts there.
+- `notes-keeping tmux uninstall` takes the key out. Restart tmux to get the earlier bindings back.
+- Versions up to 24 December 2026 ran a background service for a larger popup. After the update, `notes-keeping stop`
+  ends one that still runs.
 - A note goes out with your next message in pi, Codex and Claude Code. For another agent, `notes-keeping note send`
   prints it.
 

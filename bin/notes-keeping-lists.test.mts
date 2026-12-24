@@ -429,6 +429,8 @@ test('notes show lists what waits and what is kept; the human edits, removes and
   f.json(here, 'keep', 'restore', `${kept.id}`)
   expect([held().notes.length, held().kept.length]).toEqual([1, 1])
   expect(f.run(here, 'note', 'remove', '99').err).toContain('no note has the id 99')
+  f.run(here, 'note', 'send')
+  expect(f.run(here, 'note', 'remove', `${note.id}`).err).toContain(`note ${note.id} is already sent`)
 })
 
 test('note send hands the waiting notes over once; restore puts one back; a sent note is not edited', () => {
