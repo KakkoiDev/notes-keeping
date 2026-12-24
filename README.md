@@ -35,7 +35,8 @@ Start pi again, or type `/reload`. `notes-keeping update` updates it too. `pi re
 In pi, todos, previous notes, notes and kept texts work as described under [Commands](#commands):
 
 - A new conversation, `/new` and a fork show the three newest previous notes above the prompt until your first message.
-- Your next message takes the waiting notes along. A message that starts with `/` while the agent works does not; they wait for the one after.
+- After the agent loaded one, a summary of what came with it stands there until your next message.
+- Your next message takes the waiting notes along, and pi says how many. A message that starts with `/` while the agent works does not; they wait for the one after.
 - After a resume or a compaction the agent gets its todos and kept texts back.
 - The agent is reminded once, before it finishes, of a todo it left `working` or a title it did not update.
 - The agent cannot run a command `--as human` or write in the notes folder. This stops mistakes, not intent.
@@ -63,7 +64,8 @@ In Codex, todos, previous notes, notes and kept texts work as described under [C
 
 - A new conversation and `/new` show the three newest previous notes. Codex runs that hook with your first message, so
   they appear below it, not before. `codex exec` shows none.
-- Your next message takes the waiting notes along.
+- After the agent loaded one, Codex shows a summary of what came with it.
+- Your next message takes the waiting notes along, and Codex says how many.
 - After a resume or a compaction the agent gets its todos and kept texts back.
 - The agent is reminded once, before it finishes. Codex shows the reminder as "Blocked by hook".
 - The agent cannot run a command `--as human` or write in the notes folder. This stops mistakes, not intent.
@@ -72,7 +74,7 @@ Codex's sandbox lets the agent write only in the workspace, so it may not change
 allow the todo list from the start, use `notes-keeping codex --add-dir ~/.notes-keeping/.lists`.
 
 After `notes-keeping update`, run `install-codex` again: Codex keeps its own copy of the plugin. Then trust the changed
-hooks in `/hooks`. Tested with Codex 0.178.0.
+hooks in `/hooks`. Tested with Codex 0.180.0.
 
 ### Copying in Codex
 
@@ -122,8 +124,8 @@ Session notes in `~/.notes-keeping/<date>-<time>-<project>-<session>.md`, commit
 | `init [--new] [objectives]` | start this session's notes; text sets the objectives |
 | `objectives <text>`, `update <text>` | set the objectives; once set, add an `[UPDATE]` under `## Updates` |
 | `important [text]` | keep text, or the selected text (see [Notes and kept texts](#notes-and-kept-texts-for-any-agent)) |
-| `reply <text>` | queue the selected text and your reply |
-| `paste [--from <source>] [text]` | queue pasted text (a Slack message, an email) as its own entry; no text takes the clipboard. `--from` takes one word |
+| `reply <text>` | write a note on the selected text |
+| `paste [--from <source>] [text]` | write a note on pasted text (a Slack message, an email); no text takes the clipboard. `--from` takes one word |
 | `note <text>` | add a note to the last pasted text; each note is one more line |
 | `todo [sync]` | list the todos of the conversation, then the numbered items of the notes file; `sync` adds new objectives and updates and follows firstmate now |
 | `todo <number> <status>` | set an item of the notes file: `todo`, `in-progress`, `done`, `declined` or `paused <reason>` |
@@ -167,7 +169,7 @@ session notes shown in the panel and from the shared worklist (`notes-keeping ta
 
 ```sh
 notes-keeping notes list                # the three newest earlier conversations of this project; --all for every one
-notes-keeping notes load ID             # continue one here; no ID takes the newest
+notes-keeping notes load 1              # continue one here, by its number in that list or its ID; without either, the newest
 notes-keeping notes unload              # undo that
 notes-keeping notes title 'export half done, waiting on test data'
 ```
@@ -183,7 +185,10 @@ notes-keeping notes title 'export half done, waiting on test data'
 - The printed text stays under 10,000 characters: the oldest todos become a count.
 
 In Claude Code, a new conversation (also after `/clear`) shows the three newest above the prompt until your first
-message, and tells the agent what "load 1" means. A resumed conversation and a `claude -p` run show nothing.
+message, and tells the agent what "load 1" means. Each has its time if it is from today, else its date, then its title
+and what is in it: `2 open, 1 kept, 1 note`. A title of one or two words has its first open todo behind it. After a load,
+`Loaded:` with the todos, kept texts and notes that came stands there until your next message: five lines at most, and
+the last one counts the rest. A resumed conversation and a `claude -p` run show nothing.
 `NOTES_KEEPING_OFFER=off` hides it: set it for agents a program starts.
 
 A conversation that has a todo list is told, with each message of yours, which of its todos someone else changed since
@@ -209,7 +214,7 @@ notes-keeping note send                 # print the waiting notes and mark them 
 ```
 
 - A note is your remark on a part of the agent's reply. It waits, then goes out once with your next message.
-  `context --changes` prints the waiting notes and marks them sent. Those over 10,000 characters wait for the message
+  `context --changes` prints the waiting notes, marks them sent, and says `2 notes sent.` on standard error. Those over 10,000 characters wait for the message
   after.
 - A kept text comes back after a resume, a compaction and a load.
 - Loading earlier notes takes their waiting notes along.
@@ -224,14 +229,20 @@ notes-keeping tmux install              # once; not needed after install-codex
 
 1. Mark text in tmux copy mode, or copy it there with the mouse or a copy key in the last 30 seconds.
 2. Press the tmux prefix, then Shift+N. A popup shows the text.
-3. `n` writes a note on it, Ctrl+S saves the note. `i` keeps the text. Esc cancels.
+3. `n` writes a note on it, `i` keeps the text, Esc cancels.
+
+The note is drawn as it will be saved, with a cursor that the arrows, Home and End move. Enter saves it, Ctrl+J starts a
+new line, and Ctrl+S saves too. A pasted text of several lines stays one note. Esc asks before it drops a text.
 
 Without marked or copied text, the same key lists the waiting notes and the kept texts, with the number of open todos:
-Up and Down (or `k` and `j`) move, `x` removes, `u` undoes the last removal, Esc or `q` closes.
+Up and Down (or `k` and `j`) move, `e` edits a note, `x` removes, `u` undoes the last removal, Esc or `q` closes. The
+text a note is on shows under the selected note.
 
-- The popup says which conversation it is for. pi and Claude Code name theirs on the tmux pane when they start, Codex
+- A note names the conversation it is for by its title. pi and Claude Code name theirs on the tmux pane when they start, Codex
   with your first message. In a pane where none is named, it is the newest conversation of the pane's project that has a
-  list.
+  list, and the popup says so.
+- The popup takes 70% of the width and half the height, at least 16 rows. In a terminal of less than 100 columns it
+  takes 90% of the width.
 - The name stays on the pane after the agent ends, until another pi, Codex or Claude Code starts there.
 - `notes-keeping tmux uninstall` takes the key out. Restart tmux to get the earlier bindings back.
 - Versions up to 24 December 2026 ran a background service for a larger popup. After the update, `notes-keeping stop`
@@ -249,13 +260,14 @@ Toggle with ctrl+q (see below), `/notes-keeping show` / `hide`, or the `Notes` b
 Top to bottom:
 
 1. `Not picked up by firstmate`, when there is something (see [Picked up by firstmate](#picked-up-by-firstmate)).
-2. The queue: every reply and note on pasted text that waits for your next message, each in its own field. Tab to one, edit it, Enter keeps it; `[remove]` drops it.
+2. The waiting notes, with the text each one is on in quote marks. Tab to one, edit it, Enter saves it; `[remove]` takes it out.
 3. The kept texts, each with `[remove]`.
 4. What the notes file holds under `# Important`.
+5. The keys that do something now.
 
 | Key | Does |
 | --- | --- |
-| `s` | Send queue: put every queued reply into the prompt box, clear the queue, record them in `# Chat`; the keyboard moves to the prompt with them, so Enter sends them (ctrl+x tab returns to the panel) |
+| `s` | Move to prompt: put every waiting note into the prompt box and record them in `# Chat`; the keyboard moves to the prompt with them, so Enter sends them (ctrl+x tab returns to the panel) |
 | `u` | after a `[remove]`: puts back the note or kept text removed last |
 | `b` | from a note opened by its mark in the transcript: back to the list |
 
@@ -265,30 +277,30 @@ The panel shows no todos: the status line counts the open ones, and `/notes-keep
 
 `s` moves the keyboard to the prompt because Claude Code takes the keyboard from a panel whenever the prompt's text changes, and gives no panel the keyboard while the prompt holds a draft. ctrl+x tab moves it back to the panel (pressed again when a bar above the prompt takes it first).
 
-Under the prompt, once a reply is queued: click `[send queue: n]` (same as `s`) or `[edit queue]` (opens the panel). The status line counts the open todos of the conversation and what is queued.
+The status line says what your next message takes along, then the open todos of the conversation: `2 notes go out with your next message · 3 open, 1 stuck`. The stuck ones are among the open ones. When the message goes out, a line says `2 notes sent.`
 
 ## Selection pane
 
-Select text in the transcript and hold still. The Selection pane opens (text selected inside the notes panel or the Selection pane itself does not open it; a reply box left behind the Notes tab gives way to a new selection):
+Select text in the transcript and hold still. The Selection pane opens (text selected inside the notes panel or the Selection pane itself does not open it; a note left open behind the Notes tab gives way to a new selection):
 
 | Key | Does |
 | --- | --- |
-| `n` | Note: the box shows the whole selected text, wrapped (the pane grows to 12 rows, then scrolls); type the reply, Enter queues it with the selected text |
+| `n` | Note: the box shows the whole selected text, wrapped (the pane grows to 12 rows, then scrolls); type the note, Enter saves it |
 | `i` | Keep: the selected text comes back after a resume, a compaction and a load |
-| `x` | Dismiss |
+| Esc | leave it |
 
 Any other key hands the keyboard back to the prompt and closes the pane. The pane is opened by a timer, not by a key press, so the terminal seats it only from 144 columns (110 once you have opened it yourself and not closed it by hand). Below that the same actions are a bar above the prompt on keys `1` Note, `2` Keep, `3` Dismiss, and a toast says so once per session with the width it needs.
 
-Leaving the pane never blocks the next selection: Esc, the close mark, `x`, `i`, a sent reply, the Ctrl+q chord, switching tabs, and a click in the transcript (which also closes an open reply box) each leave the next selection free to open the menu. Selecting the same text again after Esc opens the menu once the poll (every 600 ms) has read any other text in between, as it does during a drag; a re-selection quicker than that (a double click on the same word) does nothing while the terminal still holds the old selection, because the plugin cannot tell it from a retained one. An empty reply keeps the box open.
+Leaving the pane never blocks the next selection: Esc, the close mark, `i`, a saved note, the Ctrl+q chord, switching tabs, and a click in the transcript (which also closes an open note) each leave the next selection free to open the menu. Selecting the same text again after Esc opens the menu once the poll (every 600 ms) has read any other text in between, as it does during a drag; a re-selection quicker than that (a double click on the same word) does nothing while the terminal still holds the old selection, because the plugin cannot tell it from a retained one. An empty note keeps the box open.
 
-Queued replies go out ahead of your next message, typed here or sent from your phone, unless you moved them into the prompt first with `s`. They are saved: a conversation that ends before your next message still has them when it is resumed or loaded. After `/clear` they stay with the old conversation. When a reply cannot be saved (over 4,000 characters, or the store is locked), a toast says so and it is queued until the session ends. Notes on pasted text are not saved.
+Waiting notes go out ahead of your next message, typed here or sent from your phone, unless you moved them into the prompt first with `s`. They are saved: a conversation that ends before your next message still has them when it is resumed or loaded. After `/clear` they stay with the old conversation. When a note cannot be saved (over 4,000 characters, or the store is locked), a toast says so and it waits until the session ends. Notes on pasted text are not saved.
 
 ## Pasted text
 
 Text from outside the session, such as a Slack message, goes to Claude with your notes on it:
 
 1. `/notes-keeping paste --from Slack <the message>` (or copy it and run `/notes-keeping paste`).
-2. `/notes-keeping note <text>` once per note, or edit the notes in the panel, where the entry is the line `[PASTED from Slack] ...` with its notes in the field under it.
+2. `/notes-keeping note <text>` once per note, or edit the notes in the panel, where the entry is the line `Pasted from Slack: "..."` with its notes in the field under it.
 3. Press Enter on your next message (or `s` in the panel): Claude gets the text and its notes as one block ahead of what you typed, and `# Chat` records the same block:
 
 ```
@@ -300,15 +312,13 @@ ask for the QA list
 what should I answer?
 ```
 
-The status line counts notes on pasted text apart from replies (`notes: 1 reply, 2 notes on pasted text queued, ...`).
+### Marks on text with a note
 
-### Marks on replied text
-
-A reply to text selected inside one block of Claude's reply is a note anchored there. From the moment it is queued, that text in the transcript is drawn in magenta; a plain click on its line opens the panel at the note: the quoted text, your reply, and whether it is still queued (`b` goes back). A line holding several notes opens the first; each other one has an `also: <quoted text>` button under the line. The mark comes back after scrolling, a resize and `--continue`.
+A note on text selected inside one block of Claude's reply is anchored there. While it waits, that text in the transcript is magenta, with `[note waiting]` behind it. Once your message took it along, the text is drawn as before, with a dim `[note sent]`. A plain click on its line opens the panel at the note: the quoted text, your words, and whether it still waits (`b` goes back). A line holding several notes opens the first; each other one has an `also: <quoted text>` button under the line. The mark comes back after scrolling, a resize and `--continue`. A selection that runs over a mark leaves the mark out.
 
 In `# Chat` the anchor follows the quoted text: `[AI_AGENT] brown fox <!-- note:s12 row:<message id> at:0 -->`. `note` is the note's id, `row` is the transcript row the text was selected in and `at` which occurrence of the text in that row; leave the comment in place when you edit the file. The prompt Claude receives carries the pair without it.
 
-A reply on text that already holds a pair (a note on a note) keeps the quoted tags apart from the pair's own: a line of quoted or pasted text that opens with `[AI_AGENT] ` or `[USER] ` gets a backslash, `\[USER] show me`, as a heading line does. The note reads back with the text as selected.
+A note on text that already holds a pair (a note on a note) keeps the quoted tags apart from the pair's own: a line of quoted or pasted text that opens with `[AI_AGENT] ` or `[USER] ` gets a backslash, `\[USER] show me`, as a heading line does. The note reads back with the text as selected.
 
 Limits:
 
