@@ -260,13 +260,13 @@ def read_workspace(record: dict[str, Any]) -> dict[str, Any]:
     return workspace
 
 
-def bridge_run(record: dict[str, Any], *args: str, body: bytes | None = None) -> bytes:
+def bridge_run(record: dict[str, Any], *args: str) -> bytes:
     cwd = Path(record["realCwd"])
     root = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=False)
     bridge = (Path(root.stdout.strip()) if root.returncode == 0 else cwd) / "config" / "notes-keeping-bridge"
     if not bridge.is_file() or not os.access(bridge, os.X_OK):
         raise FileNotFoundError("No Firstmate bridge is configured for this pane.")
-    done = subprocess.run([str(bridge), *args], input=body, capture_output=True, check=False, timeout=10, cwd=cwd)
+    done = subprocess.run([str(bridge), *args], capture_output=True, check=False, timeout=10, cwd=cwd)
     if done.returncode != 0:
         details = (done.stderr or done.stdout).decode(errors="replace").strip().splitlines()
         raise ValueError(details[-1] if details else f"Firstmate bridge exited {done.returncode}")
@@ -277,7 +277,8 @@ def fleet(record: dict[str, Any]) -> dict[str, Any]:
     work = json.loads(bridge_run(record, "fleet", record["notePath"]))
     if not isinstance(work, dict) or not isinstance(work.get("rows"), list):
         raise ValueError("Firstmate bridge returned invalid work data")
-    return work
+    # A bridge from before calls left the plugin still prints a row per captain call.
+    return {**work, "rows": [row for row in work["rows"] if row.get("word") != "call"]}
 
 
 def work_action(record: dict[str, Any], header: dict[str, Any], body: bytes) -> tuple[dict[str, Any], bytes]:
@@ -291,15 +292,6 @@ def work_action(record: dict[str, Any], header: dict[str, Any], body: bytes) -> 
     row = next((row for row in work["rows"] if row.get("task") == header.get("task")), None)
     if row is None:
         raise ValueError("the work item is no longer available")
-    if action == "work-answer":
-        if (row.get("call") or {}).get("state") != "open" or row.get("flag") != "!":
-            raise ValueError("the call is no longer open")
-        answer = " ".join(body.decode().split())
-        if not answer or len(answer) > 512:
-            raise ValueError("answer must contain 1–512 characters")
-        flags = [] if row.get("kind") == "captain" else ["--release"]
-        bridge_run(record, "call-answer", row["task"], *flags, body=answer.encode())
-        return {"status": "result", "message": "Answer sent to Firstmate."}, b""
     path = Path(row.get("report") or "")
     if (not path.is_absolute() or path.is_symlink() or not path.is_file()
             or path.stat().st_uid != os.getuid() or notes_dir() in path.resolve().parents):
@@ -458,7 +450,7 @@ def serve() -> None:
                     body = json.dumps(preview, ensure_ascii=False).encode() if preview is not None else b""
                     send_frame(conn, {"version": 1, "status": "result", "note": Path(record["notePath"]).name, **result}, body, limit=MAX_RESPONSE)
                     continue
-                if request_type in ("work", "work-answer", "work-report", "work-report-save"):
+                if request_type in ("work", "work-report", "work-report-save"):
                     record = validate_mapping(header)
                     engine_request(record, {"kind": "check"})
                     result, data = work_action(record, header, body)
@@ -1100,18 +1092,12 @@ def workspace_panel(server: str, pane: str, session: str, *, initial_view: int, 
                         print(sanitized(change) + "\r")
                     for row in linked_rows:
                         print(f"   {row.get('flag', '')} {linked(sanitized(str(row.get('title') or row['task'])))}\r")
-                        if row.get("call"):
-                            print(f"     {linked(sanitized(row['call']['question']))}\r")
                     if linked_rows:
-                        print("[w] Linked work  [a] Open call  [v] Work report\r")
+                        print("[w] Linked work  [v] Work report\r")
                     print("\r\n[f] Next status  [p] Previous  [z] Pause with reason  [b] Back\r")
                 else:
                     visible = [status for status in MARKS if status not in hidden]
                     print(f"Filter: {', '.join(visible) or 'blocked'}  [m] Cycle  [v then 1–6] Toggle status\r")
-                    shown_ids = {item.get("id") for item in todo_items}
-                    calls = sum(row.get("flag") == "!" and (not row.get("todos") or not shown_ids.isdisjoint(row["todos"])) for row in work.get("rows", []))
-                    if calls:
-                        print(f"Open calls: {calls}\r")
                     if not value["todos"]:
                         print("No todos in this session. [5/N] Draft a todo.\r")
                         if history_items:
@@ -1193,7 +1179,7 @@ def workspace_panel(server: str, pane: str, session: str, *, initial_view: int, 
             else:
                 all_rows = work.get("rows", [])
                 rows = [row for row in all_rows if row.get("gone")] if work_mode == "gone" else [
-                    row for row in all_rows if not row.get("gone") and not row.get("todos") and (row["word"] == "call" or row.get("live"))
+                    row for row in all_rows if not row.get("gone") and not row.get("todos") and row.get("live")
                 ]
                 cursors["work"] = min(cursors["work"], max(0, len(rows) - 1))
                 row = next((row for row in all_rows if row["task"] == work_task), None)
@@ -1212,18 +1198,7 @@ def workspace_panel(server: str, pane: str, session: str, *, initial_view: int, 
                     for key in ("waiting", "pr", "report", "window"):
                         if row.get(key):
                             print(f"{key}: {linked(sanitized(str(row[key])))}\r")
-                    call = row.get("call")
-                    if call:
-                        print(f"\r\nCall {call['state']} · {age(call.get('at'))} · {linked(sanitized(call['question']))}\r")
-                        for index, choice in enumerate(call.get("options", []), start=1):
-                            print(f"  {index}. {linked(sanitized(choice))}\r")
-                    for step in row.get("trail") or []:
-                        print(f"  {age(step.get('at'))} {step['who']} · {linked(sanitized(step['text']))}\r")
-                    print("[b] Back  [y] Copy link  [g] Go to window  [o] Open PR  [v] Read report  [a] Answer open call\r")
-                elif work_mode == "closed":
-                    closed = work.get("closed") or []
-                    body_lines("\n".join(f"{one['title']} {one.get('evidence') or ''}" for one in closed) or "No closed calls today.")
-                    print("[x] Back to work  [G] Gone workers\r")
+                    print("[b] Back  [y] Copy link  [g] Go to window  [o] Open PR  [v] Read report\r")
                 else:
                     if not rows:
                         print("No Firstmate work rows.\r")
@@ -1233,7 +1208,7 @@ def workspace_panel(server: str, pane: str, session: str, *, initial_view: int, 
                         detail = (row.get("summary") or {}).get("outcome") or row.get("waiting")
                         if detail:
                             print("   " + linked(sanitized(detail)) + "\r")
-                    print(f"[j/k] Move  [Enter] Details  [G] Gone ({work.get('gone', 0)})  [x] Closed today ({work.get('closedToday', 0)})\r")
+                    print(f"[j/k] Move  [Enter] Details  [G] Gone ({work.get('gone', 0)})\r")
             print("\r\n[1-0, Shift+T/O/U/I/N/P/C/Q/H/L/W] Views  [Tab] Next  [E] Edit note  [q/Esc] Close\r")
             if message:
                 print(f"{sanitized(message)}\r")
@@ -1261,7 +1236,7 @@ def workspace_panel(server: str, pane: str, session: str, *, initial_view: int, 
                 view = (view + 1) % len(VIEWS)
                 scroll = 0
                 continue
-            if key in ("j", "k") and (view in (1, 2, 3, 4, 5, 6, 9) or view == 8 and history_open or view == 10 and (report_task or work_mode == "closed")):
+            if key in ("j", "k") and (view in (1, 2, 3, 4, 5, 6, 9) or view == 8 and history_open or view == 10 and report_task):
                 scroll = max(0, scroll + (1 if key == "j" else -1))
                 continue
             try:
@@ -1302,10 +1277,8 @@ def workspace_panel(server: str, pane: str, session: str, *, initial_view: int, 
                     if choice in "123456" and choice:
                         status_value = tuple(MARKS)[int(choice) - 1]
                         hidden.symmetric_difference_update({status_value})
-                elif view == 0 and item_open and key in ("w", "a", "v") and linked_rows:
-                    if key == "a":
-                        chosen = next((item for item in linked_rows if (item.get("call") or {}).get("state") == "open"), None)
-                    elif key == "v":
+                elif view == 0 and item_open and key in ("w", "v") and linked_rows:
+                    if key == "v":
                         chosen = next((item for item in linked_rows if item.get("report")), None)
                     else:
                         chosen = linked_rows[0]
@@ -1430,17 +1403,8 @@ def workspace_panel(server: str, pane: str, session: str, *, initial_view: int, 
                             opened = subprocess.run([opener, url], check=False, capture_output=True)
                             if opened.returncode != 0:
                                 raise ValueError("PR link could not be opened")
-                        elif key == "a" and (row.get("call") or {}).get("state") == "open":
-                            answer, changed = edit_draft("", "Answer (option number or text)")
-                            if changed and answer:
-                                options = row["call"].get("options", [])
-                                if answer.isdecimal() and 1 <= int(answer) <= len(options):
-                                    answer = options[int(answer) - 1]
-                                result, _ = request({"type": "work-answer", **target, "task": row["task"]}, answer.encode())
-                                message = result["message"]
-                    elif key in ("G", "x"):
-                        mode = "gone" if key == "G" else "closed"
-                        work_mode = "unlinked" if work_mode == mode else mode
+                    elif key == "G":
+                        work_mode = "unlinked" if work_mode == "gone" else "gone"
                         cursors["work"] = 0
                         scroll = 0
                     elif key in ("j", "k") and rows:

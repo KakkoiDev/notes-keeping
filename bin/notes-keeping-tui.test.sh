@@ -361,13 +361,23 @@ _, current_body = module.request({'type': 'workspace', **header})
 linked_id = next(item['id'] for item in json.loads(current_body)['todos'] if item['text'] == 'pane one α')
 bridge = Path(os.environ['CWD']) / 'config/notes-keeping-bridge'
 bridge.parent.mkdir()
-fleet = {'rows': [{'task': 'linked-fixture', 'title': 'Linked fixture call', 'flag': '!', 'word': 'call', 'todos': [linked_id]}]}
+fleet = {'rows': [
+    {'task': 'call-fixture', 'title': 'Linked fixture call', 'flag': '!', 'word': 'call', 'todos': [linked_id],
+     'call': {'question': 'Fixture question?', 'options': ['A'], 'at': None, 'state': 'open'}, 'trail': []},
+    {'task': 'worker-fixture', 'title': 'Linked fixture worker', 'flag': '', 'word': 'working', 'todos': [linked_id]},
+], 'gone': 0, 'closedToday': 1, 'closed': [{'task': 'closed-fixture', 'title': 'Closed fixture call', 'evidence': None}]}
 bridge.write_text("#!/bin/sh\nprintf '%s\\n' " + shlex.quote(json.dumps(fleet)) + '\n')
 bridge.chmod(0o700)
-call_frames = run(popup, b'mq').split('\x1b[2J\x1b[H')
-todo_frames = [frame for frame in call_frames if 'Filter:' in frame]
-assert 'Open calls: 1' in todo_frames[0] and 'Linked fixture call' in todo_frames[0]
-assert 'Open calls:' not in todo_frames[-1]
+work_frames = run(popup, b'dbWxq')
+assert 'Linked fixture worker' in work_frames
+for trace in ('Open calls', 'Linked fixture call', 'Fixture question', 'Answer open call', 'Closed today', 'Closed fixture call'):
+    assert trace not in work_frames, trace
+try:
+    module.request({'type': 'work-answer', **header, 'task': 'call-fixture'}, b'yes')
+except ValueError:
+    pass
+else:
+    raise AssertionError('work-answer is still served')
 
 PY
 
@@ -398,5 +408,5 @@ printf 'ok   all workspace views, direct category save, Todo status, and OSC 8 l
 printf 'ok   History arrows, preview, return, and view refresh preserve the workspace mapping\n'
 printf 'ok   all six Todo statuses, filter persistence, and empty-session History attach work\n'
 printf 'ok   large History previews survive the mutation lock and IPC frame\n'
-printf 'ok   visible linked calls are counted and filtered calls are hidden\n'
+printf 'ok   captain calls are neither drawn, counted nor answered\n'
 printf 'ok   clipboard preview requires a fresh one-shot arm and rejects a race\n'

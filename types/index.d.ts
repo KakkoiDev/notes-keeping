@@ -38,15 +38,15 @@ export type Opened = { name: string; step: 'preview' | 'confirm' }
 // the file's mtime in epoch seconds.
 export type ReportSummary = { title: string; outcome: string | null; ask: string | null; at: number }
 
-// One row of `bridge fleet`: a task with a meta, or a live captain hold (word "call"). at: the epoch second of its last
-// state line, or of the hold. flag: "!" waits on the captain, "?" on firstmate. answer: what a reply to it starts with.
+// One row of `bridge fleet`: a task with a meta, or one linked to an open todo item. at: the epoch second of its last
+// state line. flag: "?" waits on firstmate. answer: what a reply to it starts with.
 export type FleetRow = {
   task: string
   kind: string | null
   title: string | null
   word: string
   at: number | null
-  flag: '!' | '?' | ''
+  flag: '?' | ''
   waiting: string
   window: string | null
   live: boolean
@@ -55,34 +55,19 @@ export type FleetRow = {
   report: string | null
   // null when the row names no report or it could not be read.
   summary: ReportSummary | null
-  // The open todo items, by id, a link ties to the row's task or a hold's origin task, in file order.
+  // The open todo items, by id, a link ties to the row's task, in file order.
   todos: string[]
   answer: string | null
-  // On a live captain hold: its Question: line (else its title), one option per Options: line, and when it was set.
-  call?: Call | null
-  // On an answered call: what happened to the answer, from records only, oldest first.
-  trail?: TrailStep[]
 }
 
-// One step of an answer's trail; at is null when the record carries no time.
-export type TrailStep = { at: number | null; who: 'you' | 'firstmate' | 'worker'; text: string }
+// One line under a to-do in the Todos view.
+export type SubLine = { text: string }
 
-// A captain call closed today by a resolution not in the captain's words.
-export type ClosedCall = { task: string; title: string; evidence: string | null }
+// at: when the plugin read it, in clock milliseconds.
+export type Fleet = { rows: FleetRow[]; at: number }
 
-export type Call = { question: string; options: string[]; at: number | null; state: 'open' | 'answered' }
-
-// One line under a to-do in the Todos view; right is drawn at the row's right edge, isCall lines are never dim.
-// task: the call a isCall line is for.
-export type SubLine = { text: string; right?: string; isCall?: true; task?: string }
-
-// at: when the plugin read it, in clock milliseconds. calls: live captain holds tied to no row, counted only.
-// gone: worker records whose window is gone and no open item links, counted only.
-// closedToday: captain calls closed today without the captain, listed in closed.
-export type Fleet = { rows: FleetRow[]; calls: number; gone?: number; closedToday?: number; closed?: ClosedCall[]; at: number }
-
-// What the Work view lists beside the work without a to-do: gone workers (6), calls closed without the captain (x).
-export type WorkShown = 'gone' | 'closed'
+// What the Work view lists beside the work without a to-do: gone workers (6).
+export type WorkShown = 'gone'
 
 export type Todo = { id: string; text: string; status: 'todo' | 'in-progress' | 'done' | 'declined' | 'blocked' | 'paused' }
 
@@ -110,9 +95,6 @@ declare module 'claude-code' {
       workCursor: string | null
       workOpen: string | null
       workAnswering: boolean
-      callAnswering: string | null
-      callSending: Record<string, string>
-      callTyped: Record<string, string>
       reportFrom: View
     }
   }
