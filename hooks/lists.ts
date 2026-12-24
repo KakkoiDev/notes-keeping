@@ -290,6 +290,7 @@ export function fullContext(db: Database, caller: Caller): View | null {
 }
 
 // The todos of the conversation's list that someone else changed since its agent was last told, and the notes that wait.
+// The user is someone else, also with the conversation's --session.
 // The notes wait until markSent, so that an answer nobody read does not lose them.
 export function changedContext(db: Database, caller: Caller): { todos: Todo[]; notes: Note[] } {
   return change(db, caller, ['context.changes'], () => {
@@ -298,7 +299,7 @@ export function changedContext(db: Database, caller: Caller): { todos: Todo[]; n
     const chain = chainOf(db, list)
     const notes = waitingOf(db, chain)
     const changed = new Set(chain.flatMap(id => db.query<{ todo: string }, [number, string]>(`
-      SELECT todo FROM log WHERE list = ?1 AND session IS NOT ?2 AND todo IS NOT NULL
+      SELECT todo FROM log WHERE list = ?1 AND (session IS NOT ?2 OR actor = 'human') AND todo IS NOT NULL
         AND seq > (SELECT told FROM sessions WHERE session = ?2)`).all(id, caller.session!).map(row => row.todo)))
     if (changed.size === 0) return { todos: [], notes }
     tell(db, caller)
@@ -338,13 +339,13 @@ export function turnEnd(db: Database, caller: Caller): { isTitleOld: boolean; wo
     const list = currentList(db, caller)
     if (list === undefined) return nothing
     const last = db.query<{ moved: number; titled: number; reminded: number }, [string]>(`
-      SELECT coalesce(max(CASE WHEN todo IS NOT NULL THEN seq END), 0) AS moved,
+      SELECT coalesce(max(CASE WHEN todo IS NOT NULL AND actor <> 'human' THEN seq END), 0) AS moved,
         coalesce(max(CASE WHEN action = 'notes.title' THEN seq END), 0) AS titled,
         (SELECT reminded FROM sessions WHERE session = ?1) AS reminded
       FROM log WHERE session = ?1`).get(caller.session!)!
     if (last.moved <= last.reminded) return nothing
     const mine = new Set(db.query<{ todo: string }, [string, number]>(`
-      SELECT todo FROM log AS own WHERE session = ? AND seq > ? AND seq = (SELECT max(seq) FROM log WHERE todo = own.todo)`)
+      SELECT todo FROM log AS own WHERE session = ? AND actor <> 'human' AND seq > ? AND seq = (SELECT max(seq) FROM log WHERE todo = own.todo)`)
       .all(caller.session!, last.reminded).map(row => row.todo))
     db.run('UPDATE sessions SET reminded = ? WHERE session = ?', [last.moved, caller.session!])
     return {

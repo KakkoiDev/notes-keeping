@@ -13,7 +13,8 @@ afterEach(() => {
   for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
-type Where = { cwd: string; session?: string }
+// isAgent: the command runs as one the agent of that session runs, else as the user's.
+type Where = { cwd: string; session?: string; isAgent?: boolean }
 
 function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'nk-lists-')))
@@ -26,11 +27,11 @@ function fixture() {
   }
   dir('notes')
   const env = (session?: string) => {
-    const { CLAUDE_CODE_SESSION_ID: _, NOTES_KEEPING_SESSION: __, ...rest } = process.env
+    const { CLAUDE_CODE_SESSION_ID: _, NOTES_KEEPING_SESSION: __, PI_SESSION_ID: ___, ...rest } = process.env
     return { ...rest, NOTES_KEEPING_DIR: notes, ...(session === undefined ? {} : { NOTES_KEEPING_SESSION: session }) }
   }
-  const run = ({ cwd, session }: Where, ...args: string[]) => {
-    const done = Bun.spawnSync([cli, ...args], { cwd, env: env(session) })
+  const run = ({ cwd, session, isAgent }: Where, ...args: string[]) => {
+    const done = Bun.spawnSync([cli, ...args], { cwd, env: isAgent ? { ...env(), PI_SESSION_ID: session } : env(session) })
     return { code: done.exitCode, out: done.stdout.toString(), err: done.stderr.toString() }
   }
   const json = (where: Where, ...args: string[]) => {
@@ -516,10 +517,24 @@ test('context --full prints the list a resumed conversation works on, and nothin
   expect(f.run({ cwd }, 'context', '--full').code).toBe(2)
 })
 
+test('what the user changes with --session is told to its agent, who is not reminded of it', () => {
+  const f = fixture()
+  const agent = { cwd: f.dir('app'), session: 's1', isAgent: true }
+  const user = { cwd: agent.cwd }
+  f.run(agent, 'notes', 'title', 'started')
+  const { id } = f.json(agent, 'todo', 'add', '--title', 'Write the guide')
+  f.run(agent, 'notes', 'title', 'one todo')
+  f.run(agent, 'context', '--full')
+  f.run(user, 'todo', 'set', id, 'working', '--session', 's1')
+  expect(f.run(agent, 'turn-end').out).toBe('')
+  expect(f.run(agent, 'context', '--changes').out).toContain(`${id}  working  Write the guide`)
+  expect(f.run(agent, 'context', '--changes').out).toBe('')
+})
+
 test('context --changes tells once what others changed in the list, never what the conversation did itself', () => {
   const f = fixture()
   const cwd = f.dir('app')
-  const [old, now, terminal] = [{ cwd, session: 'old' }, { cwd, session: 'now' }, { cwd }]
+  const [old, now, terminal] = [{ cwd, session: 'old' }, { cwd, session: 'now', isAgent: true }, { cwd }]
   const [a, b] = ['Task A', 'Task B'].map(title => f.json(old, 'todo', 'add', '--title', title).id)
   f.run(now, 'notes', 'load')
   const own = f.json(now, 'todo', 'add', '--title', 'Task C').id
@@ -544,7 +559,7 @@ test('context --changes tells once what others changed in the list, never what t
 test('turn-end reminds once per change: a title older than the todos, and what is still marked working', () => {
   const f = fixture()
   const cwd = f.dir('app')
-  const [now, other] = [{ cwd, session: 'now' }, { cwd, session: 'other' }]
+  const [now, other] = [{ cwd, session: 'now', isAgent: true }, { cwd, session: 'other' }]
   const remind = () => f.run(now, 'turn-end').out
   expect(f.run(now, 'turn-end')).toMatchObject({ code: 0, out: '' })
   expect(f.run({ cwd }, 'turn-end').code).toBe(2)
@@ -590,7 +605,7 @@ test("the plugin's command hooks: the whole list after a resume or a compaction,
   expect(fire('Stop') + fire('SessionStart')).toBe('')
   expect(existsSync(join(f.root, 'notes', '.lists'))).toBe(false)
 
-  const { id } = f.json({ cwd, session: 'now' }, 'todo', 'add', '--title', 'Write the guide')
+  const { id } = f.json({ cwd, session: 'now', isAgent: true }, 'todo', 'add', '--title', 'Write the guide')
   expect(fire('Stop', { stop_hook_active: true })).toBe('')
   const { hookSpecificOutput: end } = JSON.parse(fire('Stop'))
   expect(end.hookEventName).toBe('Stop')
