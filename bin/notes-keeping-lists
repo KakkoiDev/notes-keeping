@@ -8,32 +8,8 @@ import {
   type Caller, type Move, type Note, type Previous, type Todo, type View,
 } from '../hooks/lists'
 import { changedText, countsOf, dayOf, listCommands, todoLine } from '../hooks/offer'
+import { COMMANDS, UsageError, extraArgument, help, optionError, optionsOf, report, wrongVerb } from '../hooks/help'
 import { notesDirectory } from '../hooks/worklist'
-
-const usage = `Usage:
-  notes-keeping todo add --title TITLE [--detail TEXT]
-  notes-keeping todo set ID working|stuck|done|dropped [--reason TEXT]
-  notes-keeping todo list [--all]
-  notes-keeping notes list [--all]
-  notes-keeping notes load [ID]
-  notes-keeping notes unload
-  notes-keeping notes title TITLE
-  notes-keeping notes show
-  notes-keeping note add --quote TEXT --text TEXT [--row ROW --at N]
-  notes-keeping note edit ID --text TEXT
-  notes-keeping note remove|restore ID
-  notes-keeping note send
-  notes-keeping keep --text TEXT
-  notes-keeping keep remove|restore ID
-  notes-keeping context --full|--changes
-  notes-keeping turn-end
-Every command also takes:
-  --json          print JSON
-  --as WHO        human or agent:NAME; the default is agent:claude or agent:pi for a command that agent runs, else human
-  --session ID    the conversation; the default is the one this command runs in
-  --request ID    makes a repeat of the same change harmless
-context and turn-end also take:
-  --hook          read a Claude Code hook's input from stdin and answer as that hook`
 
 // The most a note or kept text holds, the most a note's quote holds, and how much of the quote an agent reads: with
 // these, every note fits one hook answer.
@@ -44,23 +20,28 @@ const QUOTED = 4000
 // Claude Code lets a hook give an agent this many characters; a load prints no more either.
 const LIMIT = 10_000
 
-class UsageError extends Error {}
+const NOUNS = ['todo', 'notes', 'note', 'keep', 'context', 'turn-end']
 
 // pi, Codex and Claude Code each set theirs for the commands their agent runs.
 const { NOTES_KEEPING_SESSION, PI_SESSION_ID, CODEX_THREAD_ID, CLAUDE_CODE_SESSION_ID } = process.env
 
-function parse(args: string[]) {
+// Every option of these commands. optionsOf says which of them one command takes.
+type Values = Partial<Record<'title' | 'detail' | 'quote' | 'text' | 'row' | 'at' | 'reason' | 'as' | 'session' | 'request', string>
+  & Record<'all' | 'json' | 'quiet' | 'full' | 'changes' | 'hook', boolean>>
+
+// The command that the arguments name, wherever its options stand, with its values and the arguments after its name.
+function parse(args: string[]): { command: string; values: Values; rest: string[] } {
+  const options = Object.assign({}, ...Object.keys(COMMANDS).filter(name => NOUNS.includes(name.split(' ')[0]!)).map(optionsOf))
+  const words = parseArgs({ args, allowPositionals: true, strict: false, options }).positionals
+  const [noun, verb] = words as [string | undefined, string | undefined]
+  const command = `${noun} ${verb}` in COMMANDS ? `${noun} ${verb}` : noun ?? ''
+  if (noun === undefined || !NOUNS.includes(noun)) throw new UsageError(`these are the commands here: ${NOUNS.join(', ')}`)
+  if (!(command in COMMANDS)) throw wrongVerb(command, verb)
   try {
-    return parseArgs({
-      args, allowPositionals: true,
-      options: {
-        title: { type: 'string' }, detail: { type: 'string' }, quote: { type: 'string' }, text: { type: 'string' }, row: { type: 'string' }, at: { type: 'string' }, reason: { type: 'string' }, all: { type: 'boolean' },
-        json: { type: 'boolean' }, as: { type: 'string' }, session: { type: 'string' }, request: { type: 'string' },
-        full: { type: 'boolean' }, changes: { type: 'boolean' }, hook: { type: 'boolean' },
-      },
-    })
+    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: optionsOf(command) })
+    return { command, values: values as Values, rest: positionals.slice(command.split(' ').length) }
   } catch (error) {
-    throw new UsageError(`${(error as Error).message}\n${usage}`)
+    throw optionError(error, command)
   }
 }
 
@@ -130,14 +111,14 @@ function reminder({ isTitleOld, working }: ReturnType<typeof turnEnd>, session: 
 // A Claude Code hook's input, as far as these commands read it.
 type HookInput = { session_id: string; hook_event_name: string; stop_hook_active?: boolean }
 
-function run(args: string[]): void {
-  const { values, positionals } = parse(args)
-  const [noun, verb, ...rest] = positionals
-  const { json, as, session: conversation, request, ...options } = values
-  const only = (most: number, ...names: string[]) => {
-    if (rest.length > most || Object.keys(options).some(name => !names.includes(name))) throw new UsageError(usage)
+function run({ command, values, rest }: ReturnType<typeof parse>): void {
+  const [noun] = command.split(' ')
+  const { json, quiet, as, session: conversation, request } = values
+  const only = (most: number) => {
+    if (rest.length > most) throw extraArgument(command, rest[most]!)
   }
   if (as !== undefined && !/^(human|agent:[a-z0-9][a-z0-9._-]*)$/.test(as)) throw new UsageError('--as takes human or agent:NAME')
+  if (values.hook && process.stdin.isTTY) throw new UsageError('--hook reads the input of a hook from stdin, and this is a terminal')
   const hook = values.hook ? JSON.parse(readFileSync(0, 'utf8')) as HookInput : undefined
   const caller: Caller = {
     cwd: process.cwd(),
@@ -150,31 +131,35 @@ function run(args: string[]): void {
     if (hook !== undefined && out !== '') out = JSON.stringify({ hookSpecificOutput: { hookEventName: hook.hook_event_name, additionalContext: out } })
     if (out !== '') console.log(out)
   }
+  // Answers a change. With --quiet only what it added is named.
+  function changed<T>(found: T, text: (found: T) => string, id: (found: T) => string = () => ''): void {
+    show(found, quiet ? id : text)
+  }
   const root = notesDirectory()
 
-  switch (`${noun} ${verb}`) {
+  switch (command) {
     case 'todo add': {
-      only(0, 'title', 'detail')
+      only(0)
       const title = oneLine('--title', values.title)
       using db = openLists(root)
-      return show(addTodo(db, caller, title, values.detail?.trim() || null), todoLine)
+      return changed(addTodo(db, caller, title, values.detail?.trim() || null), todoLine, todo => todo.id)
     }
     case 'todo set': {
-      only(2, 'reason')
+      only(2)
       const [id, state] = rest as [string | undefined, Move]
       const reason = values.reason?.trim() || null
       if (id === undefined || !MOVES.includes(state)) throw new UsageError('a todo is set to working, stuck, done or dropped')
       if (state === 'stuck' && reason === null) throw new UsageError('stuck needs a --reason')
       using db = openLists(root)
-      return show(setTodo(db, caller, id, state, reason), todoLine)
+      return changed(setTodo(db, caller, id, state, reason), todoLine)
     }
     case 'todo list': {
-      only(0, 'all')
+      only(0)
       using db = openLists(root)
-      return show(listTodos(db, caller, values.all ?? false), todos => todos.map(todoLine).join('\n'))
+      return show(listTodos(db, caller, values.all ?? false), todos => todos.map(todoLine).join('\n') || (process.stdout.isTTY ? 'No open todos. To add one: notes-keeping todo add --title TITLE' : ''))
     }
     case 'notes list': {
-      only(0, 'all')
+      only(0)
       using db = openLists(root)
       return show(listNotes(db, root, caller, values.all ?? false), ({ notes, more }) => notes.length === 0
         ? 'No previous notes for this directory.'
@@ -204,20 +189,20 @@ function run(args: string[]): void {
       only(1)
       const title = oneLine('the title', rest[0])
       using db = openLists(root)
-      return show(titleNotes(db, caller, title), saved => saved.title)
+      return changed(titleNotes(db, caller, title), saved => saved.title)
     }
     case 'note add': {
-      only(0, 'quote', 'text', 'row', 'at')
+      only(0)
       const [quote, text] = [someLines('--quote', values.quote, QUOTE), someLines('--text', values.text, TEXT)]
       const anchor = values.row === undefined ? { row: null, at: null } : { row: oneLine('--row', values.row), at: number('--at', values.at) }
       using db = openLists(root)
-      return show(addNote(db, caller, { quote, text, ...anchor }), () => 'The note goes out with the next message.')
+      return changed(addNote(db, caller, { quote, text, ...anchor }), () => 'The note goes out with the next message.')
     }
     case 'note edit': {
-      only(1, 'text')
+      only(1)
       const [id, text] = [number('ID', rest[0]), someLines('--text', values.text, TEXT)]
       using db = openLists(root)
-      return show(editNote(db, caller, id, text), () => 'Changed.')
+      return changed(editNote(db, caller, id, text), () => 'Changed.')
     }
     case 'note send': {
       only(0)
@@ -229,24 +214,24 @@ function run(args: string[]): void {
       only(1)
       const id = number('ID', rest[0])
       using db = openLists(root)
-      return show(removeOwn(db, caller, noun as 'note' | 'keep', id), () => `Removed. To undo it: notes-keeping ${noun} restore ${id}`)
+      return changed(removeOwn(db, caller, noun as 'note' | 'keep', id), () => `Removed. To undo it: notes-keeping ${noun} restore ${id}`)
     }
     case 'note restore':
     case 'keep restore': {
       only(1)
       const id = number('ID', rest[0])
       using db = openLists(root)
-      return show(restoreOwn(db, caller, noun as 'note' | 'keep', id), () => 'Restored.')
+      return changed(restoreOwn(db, caller, noun as 'note' | 'keep', id), () => 'Restored.')
     }
-    case 'keep undefined': {
-      only(0, 'text')
+    case 'keep': {
+      only(0)
       const text = someLines('--text', values.text, TEXT)
       using db = openLists(root)
-      return show(keepText(db, caller, text), () => 'Kept.')
+      return changed(keepText(db, caller, text), () => 'Kept.')
     }
-    case 'context undefined': {
-      only(0, 'full', 'changes', 'hook')
-      if (values.full === values.changes) throw new UsageError(usage)
+    case 'context': {
+      only(0)
+      if (values.full === values.changes) throw new UsageError('context takes either --full or --changes')
       const { session } = caller
       if (session === undefined) throw new UsageError('context is that of a conversation: pass --session ID')
       using db = openLists(root)
@@ -257,8 +242,8 @@ function run(args: string[]): void {
       show({ todos, notes }, found => changesText(found.todos, found.notes))
       return markSent(db, notes)
     }
-    case 'turn-end undefined': {
-      only(0, 'hook')
+    case 'turn-end': {
+      only(0)
       // It already continues after a Stop hook: it is left to finish.
       if (hook?.stop_hook_active) return
       const { session } = caller
@@ -266,15 +251,18 @@ function run(args: string[]): void {
       using db = openLists(root)
       return show(turnEnd(db, caller), left => reminder(left, session))
     }
-    default:
-      throw new UsageError(usage)
   }
 }
 
-try {
-  run(process.argv.slice(2))
-} catch (error) {
-  if (!(error instanceof UsageError || error instanceof ListError)) throw error
-  console.error(`notes-keeping: ${error.message}`)
-  process.exit(error instanceof UsageError ? 2 : 1)
+const args = process.argv.slice(2)
+if (args[0] === '--help' || args[0] === '-h') console.log(NOUNS.map(noun => help([noun])).join('\n\n'))
+else {
+  let command: string | undefined
+  try {
+    const parsed = parse(args)
+    command = parsed.command
+    run(parsed)
+  } catch (error) {
+    process.exit(report(error, known => known instanceof ListError, command))
+  }
 }

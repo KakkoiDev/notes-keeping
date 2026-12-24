@@ -1,0 +1,18 @@
+#!/usr/bin/env bun
+import { extraArgument, help, report, unknownCommand, wrongVerb } from '../hooks/help'
+
+// bin/notes-keeping runs this:
+//   notes-keeping-help show [WORD...]        the help of a command; what follows its name is ignored
+//   notes-keeping-help unknown WORD          no such command
+//   notes-keeping-help verb GROUP [WORD]     no such command in the group
+//   notes-keeping-help extra COMMAND WORD    an argument the command does not take
+const [kind, ...words] = process.argv.slice(2)
+if (kind === 'show') {
+  const end = words.findIndex(word => word.startsWith('-') && word !== '--file')
+  const text = help(end < 0 ? words : words.slice(0, end))
+  if (text === undefined) process.exitCode = report(unknownCommand(words[0]!), () => false)
+  else console.log(text)
+} else {
+  const [first, second] = words as [string, string | undefined]
+  process.exitCode = report(kind === 'verb' ? wrongVerb(first, second) : kind === 'extra' ? extraArgument(first, second!) : unknownCommand(first), () => false)
+}

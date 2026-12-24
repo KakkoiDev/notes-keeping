@@ -444,6 +444,7 @@ if (isLocked) args.splice(lockedAt, 1)
 const fileAt = args.indexOf('--file')
 if (fileAt < 0 || args[fileAt + 1] === undefined) fail('--file is required')
 const rawFile = args[fileAt + 1]!
+if (process.stdin.isTTY) fail('reads one JSON request from stdin, and this is a terminal; to change a notes file: notes-keeping --file PATH add TEXT')
 const raw = readFileSync(0, 'utf8')
 if (Buffer.byteLength(raw) > MAX_REPLACE + 16 * 1024) fail('request is too large')
 

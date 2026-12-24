@@ -27,7 +27,7 @@ STAMP_SECONDS = 30
 
 
 def die(message: str, code: int = 2) -> NoReturn:
-    print(f"notes-keeping-tui: {message}", file=sys.stderr)
+    print(f"notes-keeping: {message}", file=sys.stderr)
     raise SystemExit(code)
 
 
@@ -537,7 +537,7 @@ def command_of(pid: int) -> str:
 
 def main() -> None:
     if len(sys.argv) < 2:
-        die("usage: notes-keeping-tui stamp|arm-clipboard|capture|stop")
+        die("the tmux keys run this; to set them up: notes-keeping tmux install")
     command = sys.argv[1]
     if command == "stop":
         stop()
@@ -554,7 +554,7 @@ def main() -> None:
     elif command == "list-popup" and len(sys.argv) == 3:
         list_popup(sys.argv[2])
     else:
-        die("invalid command or arguments")
+        die(f"{command} is run by the tmux keys, with a tmux socket and a pane; to set them up: notes-keeping tmux install")
 
 
 if __name__ == "__main__":
