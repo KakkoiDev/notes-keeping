@@ -33,6 +33,9 @@ export type View = 'notes' | 'note'
 // Earlier notes of this directory, newest first, as `notes list` prints them; more when older ones were left out.
 export type Offer = { notes: { id: string; at: number; title: string; open: number; kept: number; waiting: number }[]; more: boolean }
 
+// What a load brought into the conversation. id is new for each load; at is when it happened.
+export type Loaded = { id: number; at: number; title: string; todos: string[]; kept: string[]; notes: string[] }
+
 declare module 'claude-code' {
   interface PluginState {
     'notes-keeping': {
@@ -45,6 +48,7 @@ declare module 'claude-code' {
       view: View
       isNotesOpen: boolean
       offer: Offer | null
+      loaded: Loaded | null
       noteOpen: string | null
     }
   }

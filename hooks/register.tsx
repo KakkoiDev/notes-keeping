@@ -1,7 +1,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ChatNote, Kept, Notes, Offer, Pair, Select, View } from '../types'
+import type { Held } from './lists'
+import type { ChatNote, Kept, Loaded, Notes, Offer, Pair, Select, View } from '../types'
 import { inline, markedParts } from './anchor'
 import type { MarkedPart } from './anchor'
 import type { ActorId } from './actors'
@@ -41,7 +42,7 @@ import { EMPTY, bridgeMoves, candidateKeys, candidates, changeLine, cleanLabel, 
 import type { Candidate, Change, Item, Memory, Status } from './todo'
 import type { Task } from './worklist'
 import { commandDenial, denial, isUnder } from './guard'
-import { changedText, countsOf, dayOf, offerContext, todoLine, type Line } from './offer'
+import { GOES_OUT, UNLOAD_HINT, changedText, countsOf, isLoad, loadedRows, offerContext, sentText, todoLine, whenOf, type Line } from './offer'
 
 const NAME = 'notes-keeping'
 const PANE = 'notes-keeping'
@@ -130,6 +131,8 @@ const notes = atom({ plugin: 'notes-keeping', key: 'notes' } as const, null as N
 const select = atom({ plugin: 'notes-keeping', key: 'select' } as const, null as Select | null)
 const handled = atom({ plugin: 'notes-keeping', key: 'handled' } as const, '')
 const offer = atom({ plugin: 'notes-keeping', key: 'offer' } as const, null as Offer | null)
+// What a load of this turn brought: it stands where the offer was, until the next message.
+const loaded = atom({ plugin: 'notes-keeping', key: 'loaded' } as const, null as Loaded | null)
 // The replies and notes on pasted text that go out with the next message. The replies are the waiting notes of the store.
 const queue = atom({ plugin: 'notes-keeping', key: 'queue' } as const, [] as Pair[])
 const kept = atom({ plugin: 'notes-keeping', key: 'kept' } as const, [] as Kept[])
@@ -849,7 +852,7 @@ function pairOf({ id, quote, text, row, at }: StoredNote): Pair {
 async function showHeld($: EngineInterface): Promise<void> {
   if (!(await hasLists($))) return
   try {
-    const held = await lists<{ open: number; notes: StoredNote[]; kept: Kept[] }>($, ['notes', 'show'])
+    const held = await lists<Held>($, ['notes', 'show'])
     openTodos = held.open
     await update($, kept, () => held.kept)
     showQueue($, await update($, queue, list => [...held.notes.map(pairOf), ...list.filter(pair => pair.saved === undefined)]))
@@ -880,6 +883,17 @@ async function findOffer($: EngineInterface): Promise<void> {
     $.ui.toast(`notes-keeping previous notes: ${message(error)}`)
   }
   offerDue = false
+}
+
+// Runs a command that loads or unloads previous notes. A command that failed leaves the last load as it was.
+async function withLoad<T>($: EngineInterface, run: () => Promise<T>): Promise<T> {
+  const lastLoad = async () => (await lists<Pick<Held, 'loaded'>>($, ['notes', 'show']).catch(() => ({ loaded: null }))).loaded
+  const before = await lastLoad()
+  const result = await run()
+  const after = await lastLoad()
+  if (after?.id !== before?.id) await update($, loaded, () => after)
+  await showHeld($)
+  return result
 }
 
 async function worklistContext($: EngineInterface): Promise<string[]> {
@@ -1385,6 +1399,7 @@ export const register: Register = on => {
     if (e.reason === 'clear' || e.reason === 'resume') carried = await boundPath($)
     offerDue = e.reason === 'clear' && (await $.env.get('NOTES_KEEPING_OFFER')) !== 'off'
     await update($, offer, () => null)
+    await update($, loaded, () => null)
     // The saved notes stay with the conversation that ends; the next one can load them.
     openTodos = 0
     await update($, kept, () => [])
@@ -1496,7 +1511,8 @@ export const register: Register = on => {
 
   on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
     const deny = commandDenial(e.command, await notesDir($))
-    return deny === undefined ? next(e) : { deny }
+    if (deny !== undefined) return { deny }
+    return isLoad(e.command) && e.agentId === undefined && (await hasLists($)) ? withLoad($, () => next(e)) : next(e)
   }).catch(($, e, next) => (next.called ? next(e) : { deny: `${NAME}: its notes guard failed.` }))
 
   // Queued replies go out ahead of the user's own Enter, and that turn is recorded in # Chat.
@@ -1516,6 +1532,7 @@ export const register: Register = on => {
       text = [...pending.map(pair => queuedBlock(pair, false)), e.text].join('\n\n')
       warn($, told('', await edit($, 'reply', md => addTurn(md, pending, e.text))))
       showQueue($, await update($, queue, list => list.filter(pair => (pair.saved === undefined ? !isOwn : !sent.has(pair.saved)))))
+      $.ui.toast(sentText(pending.length))
     }
     const path = await boundPath($)
     const isResumed = resumed
@@ -1525,9 +1542,10 @@ export const register: Register = on => {
     if (e.isMeta !== true) {
       if (changes.todos.length > 0) shared.push(changedText(changes.todos))
       offerDue = false
+      await update($, loaded, () => null)
       const offered = await read($, offer)
       if (offered !== null) {
-        shared.push(offerContext(offered, `'${$.plugin.root}/bin/notes-keeping'`, id))
+        shared.push(offerContext(offered, `'${$.plugin.root}/bin/notes-keeping'`, id, await $.clock.now()))
         await update($, offer, () => null)
       }
     }
@@ -1647,25 +1665,55 @@ export const register: Register = on => {
     if (e.props.hasSurvey || !isDrawn(e.surface)) return next(e)
     const { Box, Button, Text } = $.ui.resolve(e)
     if (current === null || current.mode !== 'menu' || current.isPlaced) {
+      const brought = await read($, loaded)
+      if (brought !== null) {
+        const { rows, rest } = loadedRows(brought)
+        const line = (key: string, text: string, isTitle: boolean, hint: string) => (
+          <Box key={key} flexDirection="row" gap={2}>
+            <Box flexShrink={1}>
+              <Text wrap="truncate-end">
+                {isTitle ? <Text bold>Loaded:</Text> : null}
+                {text}
+              </Text>
+            </Box>
+            <Box flexShrink={0}>
+              <Text dimColor>{hint}</Text>
+            </Box>
+          </Box>
+        )
+        return (
+          <Box flexDirection="column">
+            {line('loaded', ` ${brought.title}`, true, UNLOAD_HINT)}
+            {rows.map(({ kind, text }, index) => line(`loaded:${index}`, `  ${kind}   ${text}`, false, kind === 'Note' ? GOES_OUT : ''))}
+            {rest === '' ? null : <Text dimColor>{`  ... ${rest}`}</Text>}
+          </Box>
+        )
+      }
       const offered = await read($, offer)
       if (offered === null) return next(e)
+      const now = await $.clock.now()
+      const days = offered.notes.map(note => whenOf(note.at, now))
+      const dayWidth = Math.max(...days.map(day => day.length))
+      // Each column is as wide as its longest text, so the counts start right after the longest title.
       return (
         <Box flexDirection="column">
           <Text bold>Previous notes in {projectName(await $.session.root())}</Text>
-          {offered.notes.map((note, index) => (
-            <Box key={`offer:${note.id}`} flexDirection="row" gap={2}>
-              <Box flexShrink={0}>
-                <Text>{`  ${index + 1}  `}</Text>
-                <Text dimColor>{dayOf(note.at).padEnd(10)}</Text>
-              </Box>
-              <Box flexGrow={1} flexShrink={1}>
-                <Text wrap="truncate-end">{note.title}</Text>
-              </Box>
-              <Box flexShrink={0}>
-                <Text dimColor>{countsOf(note)}</Text>
-              </Box>
+          <Box flexDirection="row" gap={2}>
+            <Box flexDirection="column" flexShrink={0}>
+              {offered.notes.map((note, index) => (
+                <Text key={`day:${note.id}`}>
+                  {`  ${index + 1}  `}
+                  <Text dimColor>{days[index]!.padEnd(dayWidth)}</Text>
+                </Text>
+              ))}
             </Box>
-          ))}
+            <Box flexDirection="column" flexShrink={1}>
+              {offered.notes.map(note => <Text key={`title:${note.id}`} wrap="truncate-end">{note.title}</Text>)}
+            </Box>
+            <Box flexDirection="column" flexShrink={0}>
+              {offered.notes.map(note => <Text key={`counts:${note.id}`} dimColor>{countsOf(note)}</Text>)}
+            </Box>
+          </Box>
           <Text dimColor>{`Say "load 1", or just start.${offered.more ? ' Say "show older notes" for the rest.' : ''}`}</Text>
         </Box>
       )

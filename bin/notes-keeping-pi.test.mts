@@ -94,7 +94,7 @@ test('a new conversation shows the earlier notes, and tells the agent once what 
   f.notes('old', 'notes', 'title', 'guide half done')
   const pi = await start(f, 'new')
   expect(pi.widget()?.[0]).toBe('Previous notes in app')
-  expect(pi.widget()?.[1]).toMatch(/^ {2}1 {2}.* guide half done {2}1 open$/)
+  expect(pi.widget()?.[1]).toMatch(/^ {2}1 {2}Today \d\d:\d\d {2}guide half done {2}1 open$/)
   expect(pi.widget()?.at(-1)).toBe('Say "load 1", or just start.')
   await pi.say('load 1')
   expect(pi.widget()).toBeUndefined()
@@ -102,6 +102,26 @@ test('a new conversation shows the earlier notes, and tells the agent once what 
   expect(offered).toContain('notes load ID --session new')
   await pi.say('go on')
   expect(texts(f.requests().at(-1)).filter(text => text.includes('guide half done'))).toHaveLength(1)
+})
+
+test('what a load brought stands above the prompt until the next message; unloading takes it away', async () => {
+  const f = fixture()
+  f.notes('old', 'todo', 'add', '--title', 'Write the guide')
+  f.notes('old', 'keep', '--text', 'Deploys run from main only.')
+  const pi = await start(f, 'new')
+  await pi.say('hello')
+  await pi.say(`run: '${cli}' notes load 1 --session new`)
+  const lines = ['Loaded: Write the guide  Say "unload it" to undo.', '  Todo   Write the guide', '  Kept   Deploys run from main only.']
+  expect(pi.widget()).toEqual(lines)
+  await pi.say('go on')
+  expect(pi.widget()).toBeUndefined()
+  // A load that fails brings nothing.
+  await pi.say(`run: '${cli}' notes load 9 --session new`)
+  expect(pi.widget()).toBeUndefined()
+  await pi.say(`run: '${cli}' notes unload --session new && '${cli}' notes load 1 --session new`)
+  expect(pi.widget()).toEqual(lines)
+  await pi.say(`run: '${cli}' notes unload --session new`)
+  expect(pi.widget()).toBeUndefined()
 })
 
 test('no notes, or NOTES_KEEPING_OFFER=off, shows nothing', async () => {
@@ -120,8 +140,11 @@ test('a waiting note goes out once, with the next message', async () => {
   const pi = await start(f, 's1')
   await pi.say('first')
   f.notes('s1', 'note', 'add', '--quote', 'CSV', '--text', 'or JSON?')
+  expect(pi.warnings()).toEqual([])
   await pi.say('second')
+  expect(pi.warnings()).toEqual(['1 note sent.'])
   await pi.say('third')
+  expect(pi.warnings()).toHaveLength(1)
   expect(texts(f.requests()[1]).some(text => text.includes('> CSV\nor JSON?'))).toBe(true)
   expect(texts(f.requests().at(-1)).filter(text => text.includes('or JSON?'))).toHaveLength(1)
   // The user sees it in the conversation.
@@ -167,6 +190,7 @@ test('a waiting note goes with a message sent while the agent works', async () =
   await pi.until(from, event => event.type === 'agent_settled')
   const sent = texts(f.requests().at(-1)).find(text => text.startsWith('also this'))
   expect(sent).toContain('> CSV\nor JSON?')
+  expect(pi.warnings()).toEqual(['1 note sent.'])
 })
 
 test('a resumed or compacted conversation gets its list and kept texts back', async () => {

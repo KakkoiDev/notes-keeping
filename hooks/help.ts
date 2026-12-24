@@ -58,7 +58,7 @@ export const COMMANDS: Record<string, Command> = {
   'todo set': { about: 'Move a todo.', usage: 'ID working|stuck|done|dropped [--reason TEXT]', options: ['reason', ...CHANGE], examples: ['todo set ab12cd3 done', "todo set ab12cd3 stuck --reason 'waiting for your answer: CSV or JSON?'"], docs: TODOS },
   'todo list': { about: 'List the open todos.', usage: '[--all]', options: ['all', ...LISTS], examples: ['todo list --all'], docs: TODOS },
   'notes list': { about: 'List the three newest earlier conversations of this project.', usage: '[--all]', options: ['all', ...LISTS], examples: ['notes list --all'], docs: PREVIOUS },
-  'notes load': { about: 'Continue an earlier conversation here: its open todos, kept texts and waiting notes.', usage: '[ID]', options: LISTS, examples: ['notes load'], more: 'Without an ID it takes the newest. To undo it: notes-keeping notes unload', docs: PREVIOUS },
+  'notes load': { about: 'Continue an earlier conversation here: its open todos, kept texts and waiting notes.', usage: '[NUMBER|ID]', options: LISTS, examples: ['notes load 1'], more: 'NUMBER is the one that notes list shows. Without it, the newest is loaded. To undo it: notes-keeping notes unload', docs: PREVIOUS },
   'notes unload': { about: 'Undo the last load.', usage: '', options: LISTS, docs: PREVIOUS },
   'notes title': { about: 'Say in one line where the work of this conversation stands.', usage: 'TITLE', options: CHANGE, examples: ["notes title 'export half done, waiting on test data'"], docs: PREVIOUS },
   'notes show': { about: 'Show the waiting notes and the kept texts, with their IDs.', usage: '', options: LISTS, docs: NOTES },

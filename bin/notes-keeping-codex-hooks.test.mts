@@ -69,7 +69,7 @@ test('a new conversation shows the previous notes and tells the agent how to loa
   for (const source of ['startup', 'clear', 'fork']) {
     const { systemMessage, hookSpecificOutput } = f.hook('c2', 'SessionStart', { source })
     expect(systemMessage).toContain('Previous notes in app\n  1  ')
-    expect(systemMessage).toContain('Rate limits  1 open')
+    expect(systemMessage).toMatch(/1 {2}Today \d\d:\d\d {2}Rate limits: Ship it {2}1 open\n/)
     expect(systemMessage).toContain('Say "load 1"')
     expect(hookSpecificOutput).toMatchObject({ hookEventName: 'SessionStart' })
     expect(hookSpecificOutput?.additionalContext).toContain('notes load ID --session c2')
@@ -79,6 +79,18 @@ test('a new conversation shows the previous notes and tells the agent how to loa
   expect(off.systemMessage).toBeUndefined()
   expect(off.hookSpecificOutput?.additionalContext).not.toContain('Rate limits')
   expect(off.hookSpecificOutput?.additionalContext).toContain('todo add --title TITLE --session c2')
+})
+
+test('after a load the user sees what it brought, after another command nothing', () => {
+  const f = fixture()
+  f.agent('c1', 'todo', 'add', '--title', 'Ship it')
+  const after = (command: string) => f.hook('c2', 'PostToolUse', { tool_name: 'Bash', tool_input: { command } })
+  expect(after(`'${cli}' notes load 9 --session c2`)).toEqual({})
+  f.agent('c2', 'notes', 'load', '1')
+  expect(after('git status')).toEqual({})
+  expect(after(`'${cli}' notes load 1 --session c2`)).toEqual({ systemMessage: 'Loaded: Ship it  Say "unload it" to undo.\n  Todo   Ship it' })
+  f.agent('c2', 'notes', 'unload')
+  expect(after(`'${cli}' notes unload --session c2`)).toEqual({})
 })
 
 test('codex exec, where nobody can answer, gets no offer', () => {
@@ -114,7 +126,9 @@ test('a message carries the waiting notes once, and the todos that someone else 
   expect(f.hook('c1', 'UserPromptSubmit', { prompt: 'hi' })).toEqual({})
   f.notes('c1', ['note', 'add', '--quote', 'The limit is 100', '--text', 'per user?'])
   f.notes('c1', ['todo', 'set', id, 'dropped'])
-  const changes = f.context('c1', 'UserPromptSubmit', { prompt: 'go on' })
+  const { systemMessage, hookSpecificOutput } = f.hook('c1', 'UserPromptSubmit', { prompt: 'go on' })
+  expect(systemMessage).toBe('1 note sent.')
+  const changes = hookSpecificOutput?.additionalContext
   expect(changes).toContain('> The limit is 100\nper user?')
   expect(changes).toContain(`${id}  dropped  Ship it`)
   expect(f.hook('c1', 'UserPromptSubmit', { prompt: 'and?' })).toEqual({})

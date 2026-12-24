@@ -3,8 +3,9 @@ import { spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { nameParts, newestFirst, sections } from './notes'
-import { todoLine } from './offer'
+import { columnsOf, todoLine } from './offer'
 import { idFor, items, type Status } from './todo'
+import type { Loaded } from '../types'
 
 // new: nobody started it. stuck always has a reason. done and dropped are closed.
 export const MOVES = ['working', 'stuck', 'done', 'dropped'] as const
@@ -27,6 +28,8 @@ export class ListError extends Error {}
 const TODO = 'id, title, detail, state, reason'
 const NOTE = 'id, quote, text, row, at'
 const OFFERED = 3
+// The columns that two words take at most.
+const SHORT_TITLE = 20
 
 // Each entry upgrades the store by one version.
 const SCHEMA = [
@@ -329,12 +332,33 @@ export function sendNotes(db: Database, caller: Caller): Note[] {
   })
 }
 
-// What the user sees of a conversation: the count of open todos, the notes that wait and the kept texts.
-export function heldOf(db: Database, caller: Caller): { open: number; notes: Note[]; kept: Kept[] } {
+// What the user sees of a conversation: its title, how many todos are open and how many of those are stuck, the notes
+// that wait, the kept texts, and what the notes it loaded last brought.
+export type Held = { title: string; open: number; stuck: number; notes: Note[]; kept: Kept[]; loaded: Loaded | null }
+
+export function heldOf(db: Database, caller: Caller): Held {
   const list = currentList(db, caller)
-  if (list === undefined) return { open: 0, notes: [], kept: [] }
+  if (list === undefined) return { title: '', open: 0, stuck: 0, notes: [], kept: [], loaded: null }
   const chain = chainOf(db, list)
-  return { open: todosOf(db, chain).filter(isOpen).length, notes: waitingOf(db, chain), kept: keptOf(db, chain) }
+  const todos = todosOf(db, chain).filter(isOpen)
+  return {
+    title: headline(titleOf(db, chain), todos, []),
+    open: todos.length,
+    stuck: todos.filter(todo => todo.state === 'stuck').length,
+    notes: waitingOf(db, chain),
+    kept: keptOf(db, chain),
+    loaded: loadedOf(db, list),
+  }
+}
+
+function loadedOf(db: Database, list: number): Loaded | null {
+  const load = db.query<{ loaded: number; id: number; at: number }, [number]>(`
+    SELECT loaded, seq AS id, at FROM lists JOIN log ON log.list = lists.id AND action = 'notes.load'
+    WHERE lists.id = ? AND loaded IS NOT NULL ORDER BY seq DESC LIMIT 1`).get(list)
+  if (load === null) return null
+  const { title, todos, kept } = viewOf(db, load.loaded)
+  const notes = waitingOf(db, chainOf(db, load.loaded)).map(note => note.text)
+  return { id: load.id, at: load.at, title: headline(title, todos, [...kept, ...notes]), todos: todos.map(todo => todo.title), kept, notes }
 }
 
 // What the conversation's agent left open at the end of a turn. Each change is reminded of once.
@@ -396,8 +420,12 @@ function writtenAt(file: string): number {
   return new Date(`${date}T${time}:00`).getTime()
 }
 
+// A title of one or two words says too little: the first open todo follows it. Japanese has no spaces, so its length counts too.
 function headline(title: string | null, todos: readonly { title: string }[], texts: readonly string[]): string {
-  return title ?? todos[0]?.title ?? texts[0]?.split('\n')[0] ?? ''
+  const first = todos[0]?.title
+  if (title === null) return first ?? texts[0]?.split('\n')[0] ?? ''
+  const isShort = title.split(/\s+/).length <= 2 && columnsOf(title) <= SHORT_TITLE
+  return isShort && first !== undefined ? `${title}: ${first}` : title
 }
 
 // The project's earlier conversations that hold an open todo, a kept text or a waiting note, newest first. One that another conversation
@@ -473,11 +501,12 @@ function findNotes(db: Database, root: string, place: Place, id: string): { list
   return importOld(db, root, file, place)
 }
 
-// The conversation's list continues the loaded one from now on. Nothing is copied, so unloading undoes it exactly.
+// The conversation's list continues the loaded one from now on. id: an ID, or the number the previous notes are listed under. Nothing is copied, so unloading undoes it exactly.
 export function loadNotes(db: Database, root: string, caller: Caller, id: string | undefined): View {
   return change(db, caller, ['notes.load', id ?? null], () => {
-    const wanted = id ?? listNotes(db, root, caller, false).notes[0]?.id
-    if (wanted === undefined) throw new ListError('no previous notes for this directory')
+    const isNumber = id !== undefined && /^\d+$/.test(id)
+    const wanted = id !== undefined && !isNumber ? id : listNotes(db, root, caller, isNumber).notes[Number(id ?? 1) - 1]?.id
+    if (wanted === undefined) throw new ListError(isNumber ? `no previous notes have the number ${id} in this directory; see notes-keeping notes list` : 'no previous notes for this directory')
     const { list: found, elsewhere } = findNotes(db, root, placeOf(caller.cwd), wanted)
     const list = ensureList(db, caller)
     if (found === list) throw new ListError(`${wanted} is this same conversation`)

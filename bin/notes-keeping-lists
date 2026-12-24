@@ -7,7 +7,7 @@ import {
   removeOwn, restoreOwn, sendNotes, setTodo, titleNotes, turnEnd, unloadNotes, viewText,
   type Caller, type Move, type Note, type Previous, type Todo, type View,
 } from '../hooks/lists'
-import { changedText, countsOf, dayOf, listCommands, todoLine } from '../hooks/offer'
+import { changedText, countsOf, listCommands, sentText, todoLine, whenOf } from '../hooks/offer'
 import { COMMANDS, UsageError, extraArgument, help, optionError, optionsOf, report, wrongVerb } from '../hooks/help'
 import { notesDirectory } from '../hooks/worklist'
 
@@ -63,7 +63,7 @@ function number(name: string, value: string | undefined): number {
 }
 
 function noteLine(note: Previous, index: number): string {
-  return `${index + 1}  ${dayOf(note.at)}  ${note.title}  ${countsOf(note)}  [${note.id}]`
+  return `${index + 1}  ${whenOf(note.at, Date.now())}  ${note.title}  ${countsOf(note)}  [${note.id}]`
 }
 
 // How an agent's shell runs this command, on PATH or not.
@@ -240,7 +240,10 @@ function run({ command, values, rest }: ReturnType<typeof parse>): void {
       // The notes that do not fit a hook's answer wait for the next message.
       while (!json && notes.length > 0 && changesText(todos, notes).length >= LIMIT) notes.pop()
       show({ todos, notes }, found => changesText(found.todos, found.notes))
-      return markSent(db, notes)
+      markSent(db, notes)
+      // stdout is for the agent; this is for the user.
+      if (!json && notes.length > 0) console.error(sentText(notes.length))
+      return
     }
     case 'turn-end': {
       only(0)

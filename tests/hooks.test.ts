@@ -4,6 +4,7 @@ import type { Engine } from 'claude-code/testing'
 import { idFor, items, pausedContext, withoutIds } from '../hooks/todo'
 import { isNotesFile, projectName, sections, stamp } from '../hooks/notes'
 import type { Previous, Todo } from '../hooks/lists'
+import type { Loaded } from '../types'
 import type { Operation, Task } from '../hooks/worklist'
 
 const HOME = '/home/me'
@@ -110,7 +111,7 @@ function engine(
   // What `notes list` answers, the calls the store got, and the stderr it fails with: every command, or only the verb in `refused`.
   const previous: { notes: Previous[]; more: boolean; calls: string[][]; error: string | undefined; refused: string | undefined } = { notes: [], more: false, calls: [], error: undefined, refused: undefined }
   // The conversation's todos, those others changed, its count of open todos, its notes and its kept texts, as the store holds them.
-  const held: Held = { list: [], todos: [], open: 0, notes: [], kept: [] }
+  const held: Held = { list: [], todos: [], open: 0, stuck: 0, loaded: null, notes: [], kept: [] }
   const ui: Ui = { panes: new Map(), shown: undefined, opened: [], closed: [], status: [], toasts: [], isPlaced: true, isFocusable: true, fills: [], isFillable: true, draft: '', notices: [], copied: [], copyRefused: undefined, rows: {} }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
@@ -256,7 +257,7 @@ function engine(
 }
 
 type HeldNote = { id: number; quote: string; text: string; row: string | null; at: number | null; session: string | null; isGone: boolean }
-type Held = { list: Pick<Todo, 'id' | 'state' | 'title' | 'reason'>[]; todos: Todo[]; open: number; notes: HeldNote[]; kept: { id: number; text: string; isGone: boolean }[] }
+type Held = { list: Pick<Todo, 'id' | 'state' | 'title' | 'reason'>[]; todos: Todo[]; open: number; stuck: number; loaded: Loaded | null; notes: HeldNote[]; kept: { id: number; text: string; isGone: boolean }[] }
 
 // The commands of bin/notes-keeping-lists the plugin runs on one conversation, against `held`.
 function onHeld(held: Held, args: string[]): unknown {
@@ -275,7 +276,7 @@ function onHeld(held: Held, args: string[]): unknown {
     return notes
   }
   const [noun, verb] = args
-  if (noun === 'notes') return { open: held.open, notes: waiting(), kept: held.kept.filter(one => !one.isGone).map(({ id, text }) => ({ id, text })) }
+  if (noun === 'notes') return { title: '', open: held.open, stuck: held.stuck, loaded: held.loaded, notes: waiting(), kept: held.kept.filter(one => !one.isGone).map(({ id, text }) => ({ id, text })) }
   if (noun === 'todo') return held.list
   if (noun === 'context') return { todos: held.todos.splice(0), notes: take() }
   if (verb === 'send') return take()
@@ -549,6 +550,7 @@ test('a queued reply goes out with the next composer Enter, recorded as one turn
     'plain',
   ])
   expect(fs[NOW]?.endsWith(`# Chat\n\n[AI_AGENT] Shall I merge?${anchor('row-1', 1)}\n[USER] Merge it\n\n[USER] carry on\n`)).toBe(true)
+  expect(ui.toasts.filter(text => text.includes('sent'))).toEqual(['1 note sent.'])
   expect(ui.status.at(-1)).toBeUndefined()
   expect(commits(git)).toEqual([`init: ${FILE}`, `reply: ${FILE}`])
 })
@@ -2772,8 +2774,9 @@ test('send with a prompt box that refuses the fill keeps every reply queued and 
   await pane.unmount()
 })
 
+const LISTS = { [`${DIR}/.lists/lists.sqlite`]: 'a database' }
 const PREVIOUS: Previous[] = [
-  { id: 'n7', at: new Date(2026, 9, 24, 9).getTime(), title: 'export half done', open: 12, kept: 5, waiting: 0 },
+  { id: 'n7', at: new Date(2026, 9, 26, 9, 5).getTime(), title: 'export half done', open: 12, kept: 5, waiting: 0 },
   { id: '2026-10-20-09-00-firstmate-aaaaaaaa', at: new Date(2026, 9, 20, 9).getTime(), title: 'import guide', open: 3, kept: 0, waiting: 0 },
 ]
 const START = { cwd: ROOT, surface: 'terminal', isInteractive: true } as const
@@ -2813,7 +2816,7 @@ test('a new conversation shows the previous notes of its directory until the fir
   await clock.advance(1200)
 
   const text = await bandText($)
-  for (const shown of ['Previous notes in firstmate', 'Sat 24 Oct', 'export half done', '12 open · 5 kept', 'Tue 20 Oct', 'import guide', '3 open', 'load 1', 'show older notes']) expect(text).toContain(shown)
+  for (const shown of ['Previous notes in firstmate', 'Today 09:05', 'export half done', '12 open, 5 kept', 'Tue 20 Oct ', 'import guide', '3 open', 'load 1', 'show older notes']) expect(text).toContain(shown)
   expect(text).not.toContain('0 kept')
   expect(previous.calls).toEqual([['notes', 'list', '--json', '--session', SESSION]])
 
@@ -2830,6 +2833,43 @@ test('a new conversation shows the previous notes of its directory until the fir
   await clock.advance(1200)
   expect(await bandText($)).not.toContain('Previous notes')
   expect(previous.calls).toHaveLength(1)
+})
+
+test('what a load brought stands above the prompt until the next message; an unload takes it away', async ($, on) => {
+  const { held } = engine(on, { ...LISTS })
+  engineDraws(on)
+  submitting(on)
+  let after: Loaded | null = null
+  on('tool.call', (_$, e) => {
+    if (JSON.stringify(e).includes('load')) held.loaded = after
+    return { result: {} }
+  })
+  const bash = (command: string, loaded = after) => {
+    after = loaded
+    return $.tool.call({ tool: 'Bash', command })
+  }
+  // A load of an earlier run of this conversation is not news.
+  held.loaded = { id: 3, at: 0, title: 'old load', todos: ['Old todo'], kept: [], notes: [] }
+  await $.session.start(START)
+  await submit($, 'load 1')
+  await bash('git status')
+  expect(await bandText($)).not.toContain('Loaded')
+  // A load that failed.
+  await bash('notes-keeping notes load 9', held.loaded)
+  expect(await bandText($)).not.toContain('Loaded')
+  const brought = { id: 4, at: 0, title: 'export work', todos: ['Export button', 'Get test data'], kept: ['Deploys run from main only.'], notes: ['Is that per user?'] }
+  await bash("'/opt/nk/bin/notes-keeping' notes load 1 --session x", brought)
+  const text = await bandText($)
+  for (const shown of ['Loaded:', 'export work', 'Say \\"unload it\\" to undo.', 'Todo', 'Get test data', 'Kept', 'Deploys run from main only.', 'Note', 'Is that per user?', 'goes out with your next message']) expect(text).toContain(shown)
+  await submit($, 'go on')
+  expect(await bandText($)).not.toContain('Loaded')
+  await bash('git status')
+  expect(await bandText($)).not.toContain('Loaded')
+
+  await bash('notes-keeping notes load 1', { ...brought, id: 5, todos: ['1', '2', '3', '4', '5'] })
+  expect(await bandText($)).toContain('  ... 2 todos, 1 kept text, 1 note more')
+  await bash('notes-keeping notes unload', null)
+  expect(await bandText($)).not.toContain('Loaded')
 })
 
 test('the previous notes are offered again after /clear, for the new conversation', async ($, on) => {
@@ -2894,8 +2934,6 @@ test('no previous notes draw nothing and tell the agent nothing; a failed look i
   expect(ui.toasts.filter(text => text.includes('database is locked'))).toHaveLength(1)
   expect(previous.calls).toHaveLength(2)
 })
-
-const LISTS = { [`${DIR}/.lists/lists.sqlite`]: 'a database' }
 
 test('each message carries what others changed in the todo list, once', async ($, on) => {
   const sent = submitting(on)

@@ -3,15 +3,18 @@ import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import type { Held } from './lists'
 import type { Offer } from '../types'
 import { commandDenial, denial } from './guard'
-import { offerContext, offerLines } from './offer'
+import { isLoad, loadedLines, offerContext, offerLines } from './offer'
 import { isInNotes } from './real'
 
 // Notes-keeping in pi. The data and the rules are in bin/notes-keeping-lists; this calls it at fixed moments.
 const NAME = 'notes-keeping'
 const BIN = join(dirname(dirname(fileURLToPath(import.meta.url))), 'bin')
 const TIMEOUT_MS = 10_000
+// pi keeps one column free on each side of a line above the prompt.
+const columns = () => (process.stdout.columns ?? 82) - 2
 
 const notesDir = () => process.env.NOTES_KEEPING_DIR || join(homedir(), '.notes-keeping')
 const hasLists = () => existsSync(join(notesDir(), '.lists/lists.sqlite'))
@@ -23,12 +26,15 @@ export default function (pi: ExtensionAPI) {
   let isUser = false
   let isReminded = false
 
-  // What one command on this conversation prints. A failure is told to the user and prints nothing.
+  // What one command on this conversation prints. What it says on stderr is told to the user; a failure prints nothing.
   async function lists(ctx: ExtensionContext, ...args: string[]): Promise<string> {
     try {
       const command = [...args, '--session', ctx.sessionManager.getSessionId()]
       const done = await pi.exec(join(BIN, 'notes-keeping-lists'), command, { cwd: ctx.cwd, timeout: TIMEOUT_MS })
-      if (done.code === 0) return done.stdout.trim()
+      if (done.code === 0) {
+        if (done.stderr.trim() !== '') ctx.ui.notify(done.stderr.trim(), 'info')
+        return done.stdout.trim()
+      }
       throw new Error(done.stderr.trim().replace(`${NAME}: `, '').split('\n')[0] || 'the command failed')
     } catch (error) {
       ctx.ui.notify(`${NAME}: ${error instanceof Error ? error.message : String(error)}`, 'warning')
@@ -47,7 +53,7 @@ export default function (pi: ExtensionAPI) {
     const found = JSON.parse(await lists(ctx, 'notes', 'list', '--json') || 'null') as Offer | null
     if (found === null || found.notes.length === 0) return
     offer = found
-    ctx.ui.setWidget(NAME, offerLines(found, basename(ctx.cwd), 'or just start'))
+    ctx.ui.setWidget(NAME, offerLines(found, basename(ctx.cwd), 'or just start', Date.now(), columns()))
   })
 
   pi.on('input', async (e, ctx) => {
@@ -61,11 +67,9 @@ export default function (pi: ExtensionAPI) {
 
   pi.on('before_agent_start', async (_e, ctx) => {
     const parts: string[] = []
-    if (offer !== undefined) {
-      parts.push(offerContext(offer, `'${join(BIN, NAME)}'`, ctx.sessionManager.getSessionId()))
-      offer = undefined
-      ctx.ui.setWidget(NAME, undefined)
-    }
+    if (offer !== undefined) parts.push(offerContext(offer, `'${join(BIN, NAME)}'`, ctx.sessionManager.getSessionId(), Date.now()))
+    offer = undefined
+    ctx.ui.setWidget(NAME, undefined)
     if (isResumed && hasLists()) parts.push(await lists(ctx, 'context', '--full'))
     isResumed = false
     const content = parts.filter(part => part !== '').join('\n\n')
@@ -76,6 +80,13 @@ export default function (pi: ExtensionAPI) {
     if (!isUser || !hasLists()) return
     const content = await lists(ctx, 'context', '--changes')
     if (content !== '') return { message: { customType: NAME, content, display: true } }
+  })
+
+  // What a load brought stands where the offer was, until the next message.
+  pi.on('tool_result', async (e, ctx) => {
+    if (e.toolName !== 'bash' || e.isError || !isLoad(String(e.input.command))) return
+    const { loaded } = JSON.parse(await lists(ctx, 'notes', 'show', '--json') || '{"loaded":null}') as Pick<Held, 'loaded'>
+    ctx.ui.setWidget(NAME, loaded === null ? undefined : loadedLines(loaded, columns()))
   })
 
   pi.on('session_compact', async (_e, ctx) => {
