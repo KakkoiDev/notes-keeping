@@ -52,8 +52,7 @@ jobs:
         run: bin/notes-keeping-cli.test.sh
 
   tmux:
-    # The newest runner image with a build of Python 3.9.
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -61,14 +60,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-      - uses: actions/setup-python@v5
+      # setup-python has no Python 3.9 for this runner image; an older image has a tmux the selection suite fails on.
+      - uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ matrix.python }}
+          activate-environment: true
+          enable-cache: false
       - name: tmux workspace tests
         run: |
           if ! command -v tmux; then
             sudo apt-get update
             sudo apt-get install -y tmux
           fi
+          python3 --version
+          tmux -V
           bin/notes-keeping-tui.test.sh
           bin/notes-keeping-selection.test.sh
