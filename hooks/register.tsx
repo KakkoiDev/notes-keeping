@@ -10,8 +10,6 @@ import type { Entry } from './logs'
 import { addsItem, ageOf, importLegacy, logRow, overdue, pickedEntry, recordedEntry, unpicked } from './logs'
 import { revisionOf } from './mutation'
 import {
-  AGENT_TAG,
-  USER_TAG,
   addQueued,
   addLogs,
   addSession,
@@ -68,6 +66,14 @@ const NEAR = 2
 
 type DrawnPart = MarkedPart & { index: number }
 
+// What stands behind the words a note is on.
+const MARKS = { waiting: ' [note waiting]', sent: ' [note sent]' }
+const MARK = /\s*\[note\s+(?:waiting|sent)\]/g
+
+function withoutMarks(text: string): string {
+  return text.replace(MARK, '').trim()
+}
+
 // Split at source newlines so lines holding note buttons keep their own rows and indentation.
 function markedLines(parts: readonly MarkedPart[]): DrawnPart[][] {
   const lines: DrawnPart[][] = [[]]
@@ -113,8 +119,8 @@ const USAGE = [
   '  objectives <text>          set the objectives; once set, add an [UPDATE] under ## Updates',
   '  update <text>              same as objectives',
   '  important [text]           keep text, or the selected text',
-  '  reply <text>               queue the selected text and your reply; they go out with your next message',
-  '  paste [--from <source>] [text]  queue pasted text (the clipboard when no text) to go out with your next message',
+  '  reply <text>               write a note on the selected text; it goes out with your next message',
+  '  paste [--from <source>] [text]  a note on pasted text (the clipboard when no text); it goes out with your next message',
   '  note <text>                add a note to the last pasted text; the notes panel edits it',
   '  replies                    same as show',
   '  todo [sync]                list the todos; sync adds new objectives and updates and follows firstmate now',
@@ -133,7 +139,7 @@ const handled = atom({ plugin: 'notes-keeping', key: 'handled' } as const, '')
 const offer = atom({ plugin: 'notes-keeping', key: 'offer' } as const, null as Offer | null)
 // What a load of this turn brought: it stands where the offer was, until the next message.
 const loaded = atom({ plugin: 'notes-keeping', key: 'loaded' } as const, null as Loaded | null)
-// The replies and notes on pasted text that go out with the next message. The replies are the waiting notes of the store.
+// The notes that go out with the next message: those on replies, which the store holds too, and those on pasted text.
 const queue = atom({ plugin: 'notes-keeping', key: 'queue' } as const, [] as Pair[])
 const kept = atom({ plugin: 'notes-keeping', key: 'kept' } as const, [] as Kept[])
 // What u in the panel puts back: the note or kept text removed last.
@@ -848,12 +854,12 @@ function pairOf({ id, quote, text, row, at }: StoredNote): Pair {
   return { agent: quote, user: text, saved: id, ...(row === null || at === null ? {} : { note: { id: `s${id}`, row, at } }) }
 }
 
-// Reads the conversation's waiting notes, kept texts and count of open todos into the state the UI draws.
+// Reads the conversation's waiting notes, kept texts and counts of todos into the state the UI draws.
 async function showHeld($: EngineInterface): Promise<void> {
   if (!(await hasLists($))) return
   try {
     const held = await lists<Held>($, ['notes', 'show'])
-    openTodos = held.open
+    todos = { open: held.open, stuck: held.stuck }
     await update($, kept, () => held.kept)
     showQueue($, await update($, queue, list => [...held.notes.map(pairOf), ...list.filter(pair => pair.saved === undefined)]))
   } catch (error) {
@@ -1029,7 +1035,7 @@ async function isReleased($: EngineInterface, text: string): Promise<boolean> {
   try {
     const pasted = await $.process.run(['pbpaste'], { timeoutMs: PASTE_MS })
     if (pasted.exitCode !== 0) canPaste = false
-    return pasted.exitCode !== 0 || pasted.stdout.trim() === text || (await $.clock.now()) - stillSince >= HOLD_MS
+    return pasted.exitCode !== 0 || withoutMarks(pasted.stdout) === text || (await $.clock.now()) - stillSince >= HOLD_MS
   } catch {
     canPaste = false
     return true
@@ -1042,8 +1048,10 @@ async function clipboardText($: EngineInterface): Promise<string> {
   return pasted?.exitCode === 0 ? pasted.stdout.trim() : ''
 }
 
-async function selected($: EngineInterface): Promise<string> {
-  return ((await $.ui.selection())?.text ?? '').trim()
+// The selected text without the marks the plugin draws in a reply.
+async function selected($: EngineInterface): Promise<{ text: string; row?: string }> {
+  const picked = await $.ui.selection()
+  return { text: withoutMarks(picked?.text ?? ''), ...(picked?.requestId === undefined ? {} : { row: picked.requestId }) }
 }
 
 async function keep($: EngineInterface, text: string): Promise<void> {
@@ -1088,23 +1096,19 @@ async function rewordQueued($: EngineInterface, at: number, user: string): Promi
   await update($, queue, list => list.map((one, i) => (i === at ? { ...one, user } : one)))
 }
 
-let openTodos = 0
+let todos = { open: 0, stuck: 0 }
 
-// The queue counted by kind: replies to Claude's text and notes on pasted text.
-function queuedText(list: readonly Pair[]): string | undefined {
-  const pasted = list.filter(pair => pair.pasted !== undefined).length
-  const replies = list.length - pasted
+// What the next message takes along, then the open todos and how many of them are stuck.
+function statusText(waiting: number): string | undefined {
   const parts = [
-    replies === 0 ? '' : `${replies} repl${replies === 1 ? 'y' : 'ies'}`,
-    pasted === 0 ? '' : `${pasted} note${pasted === 1 ? '' : 's'} on pasted text`,
+    waiting === 0 ? '' : `${waiting} note${waiting === 1 ? ' goes' : 's go'} out with your next message`,
+    todos.open === 0 ? '' : `${todos.open} open${todos.stuck === 0 ? '' : `, ${todos.stuck} stuck`}`,
   ].filter(part => part !== '')
-  const open = openTodos === 0 ? [] : [`${openTodos} open`]
-  const waiting = parts.length === 0 ? [] : [`${parts.join(', ')} queued, sent with your next message. Ctrl+q: edit, remove, send`]
-  return open.length + waiting.length === 0 ? undefined : `notes: ${[...open, ...waiting].join(' · ')}`
+  return parts.length === 0 ? undefined : parts.join(' · ')
 }
 
 function showQueue($: EngineInterface, list: readonly Pair[]): void {
-  $.ui.status(queuedText(list))
+  $.ui.status(statusText(list.length))
 }
 
 // The selection is answered: the same text does not raise the pane again until it changes.
@@ -1123,7 +1127,7 @@ async function queueReply($: EngineInterface, agent: string, user: string, row?:
   try {
     pair = pairOf(await lists<StoredNote>($, ['note', 'add', `--quote=${agent}`, `--text=${user}`, ...(row === undefined ? [] : ['--row', row, '--at', String(at)]), ...AS_USER]))
   } catch (error) {
-    $.ui.toast(`The reply is queued, but only until this session ends: ${message(error)}`)
+    $.ui.toast(`The note waits, but only until this session ends: ${message(error)}`)
     pair = { agent, user, ...(row === undefined ? {} : { note: { id: idFor(`${row}\n${agent}\n${user}`, new Set(held.map(one => one.id))), row, at } }) }
   }
   const next = await update($, queue, list => [...list, pair])
@@ -1132,7 +1136,7 @@ async function queueReply($: EngineInterface, agent: string, user: string, row?:
   await finish($, agent)
 }
 
-// Moves every queued reply into the prompt box; the user presses Enter. Nothing is sent from here. The replies leave the
+// Moves every waiting note into the prompt box; the user presses Enter. Nothing is sent from here. The notes leave the
 // queue before the fill, so a second press or an Enter during the move finds nothing left to add.
 async function sendQueue($: EngineInterface): Promise<void> {
   let pending: Pair[] = []
@@ -1141,7 +1145,7 @@ async function sendQueue($: EngineInterface): Promise<void> {
     return []
   })
   if (pending.length === 0) {
-    $.ui.toast('No replies queued.')
+    $.ui.toast('No note waits.')
     return
   }
   showQueue($, rest)
@@ -1166,7 +1170,7 @@ async function sendQueue($: EngineInterface): Promise<void> {
       back.push(isBack ? { ...pair, saved } : pair)
     }
     showQueue($, await update($, queue, list => [...back, ...list]))
-    $.ui.toast('The prompt box cannot take the replies now; they stay queued.')
+    $.ui.toast('The prompt box cannot take the notes now; they still wait.')
     return
   }
   warn($, told('', await edit($, 'reply', md => addQueued(md, pending))))
@@ -1188,7 +1192,7 @@ async function openSelect($: EngineInterface, selection: string, row: string | u
 async function openReply($: EngineInterface, current: Select): Promise<void> {
   await update($, select, () => ({ ...current, mode: 'reply', isPlaced: true, hadFocus: false }))
   // One row per line of the selection and three for the field, up to 12 rows; the rest of a longer selection scrolls.
-  await $.ui.open({ id: SELECT, title: 'Reply', focus: true, closeOnEscape: true, rows: Math.min(12, current.selection.split('\n').length + 3) })
+  await $.ui.open({ id: SELECT, title: 'Note', focus: true, closeOnEscape: true, rows: Math.min(12, current.selection.split('\n').length + 3) })
 }
 
 async function refresh($: EngineInterface): Promise<void> {
@@ -1228,7 +1232,7 @@ async function poll($: EngineInterface): Promise<string> {
   const panes = await $.ui.panes()
   const selectPane = panes.find(pane => pane.id === SELECT)
   const isFocused = selectPane?.isFocused === true
-  // A key that is none of r/i/x, or a click in the transcript, hands the keyboard back to the prompt: the menu or the reply box goes with it.
+  // A key that is neither n nor i, or a click in the transcript, hands the keyboard back to the prompt: the menu or the reply box goes with it.
   // A click on another tab hides the pane instead: it stays behind its tab until shown again.
   if (current !== null && current.hadFocus && !isFocused) {
     if (selectPane !== undefined && !selectPane.isShown) {
@@ -1241,9 +1245,9 @@ async function poll($: EngineInterface): Promise<string> {
   }
   if (current !== null && isFocused && !current.hadFocus) await update($, select, () => ({ ...current, hadFocus: true }))
   // A selection with no transcript row lies in a pane or the prompt: while a pane of this plugin is shown it is the pane's text.
-  const picked = await $.ui.selection()
-  const isInPane = picked !== undefined && picked.requestId === undefined && panes.some(pane => (pane.id === PANE || pane.id === SELECT) && pane.isShown)
-  const text = isInPane ? '' : (picked?.text ?? '').trim()
+  const picked = await selected($)
+  const isInPane = picked.text !== '' && picked.row === undefined && panes.some(pane => (pane.id === PANE || pane.id === SELECT) && pane.isShown)
+  const text = isInPane ? '' : picked.text
   // The first selection read after the dock opens or closes is the old one, moved by the reflow: it counts as answered.
   if (isReflowed) {
     isReflowed = false
@@ -1257,7 +1261,7 @@ async function poll($: EngineInterface): Promise<string> {
     seen = ''
     if (current !== null && !current.isPlaced) await update($, select, () => null)
     if (current === null && (await read($, handled)) !== '') await update($, handled, () => '')
-    return isInPane ? `selection in a notes pane: ${(picked?.text ?? '').trim()}` : 'no selection'
+    return isInPane ? `selection in a notes pane: ${picked.text}` : 'no selection'
   }
   const answered = await read($, handled)
   if (text === answered) return `already answered: ${text}`
@@ -1271,7 +1275,7 @@ async function poll($: EngineInterface): Promise<string> {
     return `still changing: ${text}`
   }
   if (!(await isReleased($, text))) return `held, the clipboard has not taken it: ${text}`
-  await openSelect($, text, picked?.requestId)
+  await openSelect($, text, picked.row)
   return `opened: ${text}`
 }
 
@@ -1308,12 +1312,12 @@ async function debug($: EngineInterface): Promise<string> {
 // The notes file's # Chat, parsed once per change of it.
 let parsedChat = { chat: '', notes: [] as ChatNote[] }
 
-// Every anchored reply: those in the notes file, then those still queued.
+// Every anchored note: those in the notes file, then those that wait.
 async function allNotes($: EngineInterface): Promise<ChatNote[]> {
   const chat = (await read($, notes))?.sections.chat ?? ''
   if (chat !== parsedChat.chat) parsedChat = { chat, notes: chatNotes(chat) }
-  const queued = (await read($, queue)).flatMap(pair => (pair.note === undefined ? [] : [{ ...pair.note, agent: pair.agent, user: pair.user }]))
-  return [...parsedChat.notes, ...queued]
+  const waiting = (await read($, queue)).flatMap(pair => (pair.note === undefined ? [] : [{ ...pair.note, agent: pair.agent, user: pair.user }]))
+  return [...parsedChat.notes, ...waiting]
 }
 
 async function openNote($: EngineInterface, id: string): Promise<void> {
@@ -1401,7 +1405,7 @@ export const register: Register = on => {
     await update($, offer, () => null)
     await update($, loaded, () => null)
     // The saved notes stay with the conversation that ends; the next one can load them.
-    openTodos = 0
+    todos = { open: 0, stuck: 0 }
     await update($, kept, () => [])
     await update($, removed, () => null)
     showQueue($, await update($, queue, list => (e.reason === 'clear' ? [] : list.filter(pair => pair.saved === undefined))))
@@ -1445,18 +1449,17 @@ export const register: Register = on => {
           if (rest === '') return { text: `Usage: /notes-keeping ${sub} <text>` }
           return { text: await objectives($, rest, actor) }
         case 'important': {
-          const text = rest || (await selected($))
+          const text = rest || (await selected($)).text
           if (text === '') return { text: 'Nothing to keep: give text or select some first.' }
           await keep($, text)
           return { text: 'Kept.' }
         }
         case 'reply': {
-          const picked = await $.ui.selection()
-          const agent = (picked?.text ?? '').trim()
+          const { text: agent, row } = await selected($)
           if (agent === '') return { text: 'Select the text to reply to first.' }
           if (rest === '') return { text: 'Usage: /notes-keeping reply <your reply>' }
-          await queueReply($, agent, rest, picked?.requestId)
-          return { text: 'Reply queued; it goes out with your next message.' }
+          await queueReply($, agent, rest, row)
+          return { text: 'Note saved; it goes out with your next message.' }
         }
         case 'paste': {
           const from = /^--from\s+(\S+)\s*/.exec(rest)
@@ -1464,7 +1467,7 @@ export const register: Register = on => {
           if (text === '') return { text: 'Nothing to paste: give text, or copy some first.' }
           const next = await update($, queue, list => [...list, { agent: text, user: '', pasted: from === null ? {} : { source: from[1] } }])
           showQueue($, next)
-          return { text: `Pasted text queued${from === null ? '' : ` (from ${from[1]})`}; add notes with /notes-keeping note <text>. It goes out with your next message.` }
+          return { text: `Pasted text saved${from === null ? '' : ` (from ${from[1]})`}; add notes with /notes-keeping note <text>. It goes out with your next message.` }
         }
         case 'note': {
           if (rest === '') return { text: 'Usage: /notes-keeping note <text>' }
@@ -1515,7 +1518,7 @@ export const register: Register = on => {
     return isLoad(e.command) && e.agentId === undefined && (await hasLists($)) ? withLoad($, () => next(e)) : next(e)
   }).catch(($, e, next) => (next.called ? next(e) : { deny: `${NAME}: its notes guard failed.` }))
 
-  // Queued replies go out ahead of the user's own Enter, and that turn is recorded in # Chat.
+  // Waiting notes go out ahead of the user's own Enter, and that turn is recorded in # Chat.
   // A compaction is the flag session.compact sets, or a changed first message where compaction puts its summary there.
   // Claude Code 2.1.312 keeps the first message, and fires session.compact for this plugin in a HOME with no other plugins;
   // a managed-settings plugin has bypassed classic.SessionStart, prompt.context and session.compact for user plugins.
@@ -1584,7 +1587,6 @@ export const register: Register = on => {
     if (!isDrawn(e.surface)) return next(e)
     const { Box, Button, Text } = $.ui.resolve(e)
     const isOpen = await read($, isNotesOpen)
-    const waiting = (await read($, queue)).length
     return (
       <Box flexDirection="row" gap={2}>
         <Text dimColor wrap="truncate-end">
@@ -1598,13 +1600,11 @@ export const register: Register = on => {
           label={`Notes: ${isOpen ? 'hide' : 'show'} (${CHORD})`}
           onPress={() => toggleNotes($)}
         />
-        {waiting === 0 ? null : <Button key="send-queue" plain dimColor label={`[send queue: ${waiting}]`} onPress={() => sendQueue($)} />}
-        {waiting === 0 ? null : <Button key="edit-queue" plain dimColor label="[edit queue]" onPress={() => showNotes($)} />}
       </Box>
     )
   })
 
-  // A reply block holding text a note was written on draws it as a link through the engine's own markdown; a click opens the note.
+  // A reply block holding text a note was written on tells behind that text whether the note waits or was sent; a click opens the note.
   on('ui.render', { component: 'AssistantMessage' }, async ($, e, next) => {
     if (!isDrawn(e.surface) || e.props.isSummary === true) return next(e)
     const here = (await allNotes($)).filter(note => note.row === e.requestId)
@@ -1612,6 +1612,9 @@ export const register: Register = on => {
     const parts = markedParts(e.props.text, here)
     if (!parts.some(part => part.note !== undefined)) return next(e)
     const { Box, Button, Markdown, Text } = $.ui.resolve(e)
+    const waiting = new Set((await read($, queue)).map(pair => pair.note?.id))
+    // The part each note ends in: its mark stands there once, however many lines the note is on.
+    const ends = new Map(parts.map((part, index) => [part.note, index]))
     // The tree replaces the engine's drawing of the row, its two-column gutter and the bullet opening a reply included.
     return (
       <Box flexDirection="row">
@@ -1645,11 +1648,15 @@ export const register: Register = on => {
                       Object.keys(style).length === 0 ? piece : <Text {...style}>{piece}</Text>,
                     )
                     if (part.note === undefined) return pieces
-                    return [<Text color="magenta">{pieces}</Text>]
+                    const isWaiting = waiting.has(part.note)
+                    return [
+                      isWaiting ? <Text color="magenta">{pieces}</Text> : <Text>{pieces}</Text>,
+                      ends.get(part.note) !== part.index ? null : isWaiting ? <Text bold>{MARKS.waiting}</Text> : <Text dimColor>{MARKS.sent}</Text>,
+                    ]
                   })}
                 </Button>
                 {others.map(id => (
-                  <Button key={`also:${id}:${run.start}`} plain dimColor label={`also: ${(here.find(note => note.id === id)?.agent ?? '').split('\n')[0]?.slice(0, 40)}`} onPress={() => openNote($, id)} />
+                  <Button key={`also:${id}:${run.start}`} plain dimColor label={`also: ${(here.find(note => note.id === id)?.agent ?? '').split('\n')[0]?.slice(0, 40)}${waiting.has(id) ? MARKS.waiting : MARKS.sent}`} onPress={() => openNote($, id)} />
                 ))}
               </Box>
             )
@@ -1740,17 +1747,16 @@ export const register: Register = on => {
     if (current === null) return <Text dimColor>Nothing selected.</Text>
     const preview = current.selection.replace(/\s+/g, ' ')
     if (current.mode === 'reply') {
-      if (Input === undefined) return <Text dimColor>Reply from a terminal or desktop: this surface draws no field.</Text>
+      if (Input === undefined) return <Text dimColor>Write a note from a terminal or desktop: this surface draws no field.</Text>
       return (
         <Box flexDirection="column">
           <Text dimColor wrap="wrap">
-            {AGENT_TAG} {current.selection}
+            {`"${current.selection}"`}
           </Text>
           <Input
             key="reply"
-            label={USER_TAG}
-            placeholder="your reply; it goes out with your next message"
-            submitLabel="queue"
+            placeholder="your note; it goes out with your next message"
+            submitLabel="save"
             autoFocus
             onSubmit={async (value: string) => {
               if (value.trim() === '') return
@@ -1763,12 +1769,12 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         <Text dimColor wrap="truncate-end">
-          {AGENT_TAG} {preview}
+          {`"${preview}"`}
         </Text>
         <Box flexDirection="row" gap={2}>
           <Button key="reply-open" plain hotkey="n" action={ACTION} label="Note" onPress={() => openReply($, current)} />
           <Button key="keep" plain hotkey="i" label="Keep" onPress={() => keepSelected($, current.selection)} />
-          <Button key="dismiss" plain hotkey="x" label="Dismiss" onPress={() => finish($, current.selection)} />
+          <Text dimColor>Esc Cancel</Text>
         </Box>
       </Box>
     )
@@ -1781,16 +1787,16 @@ export const register: Register = on => {
     const Input = 'Input' in table ? table.Input : undefined
     const s = (await read($, notes))?.sections
     const list = await read($, queue)
-    const send = <Button key="send" plain hotkey="s" label="Send queue" onPress={() => sendQueue($)} />
+    const send = <Button key="send" plain hotkey="s" label="Move to prompt" onPress={() => sendQueue($)} />
     const hint = (text: string) => <Text dimColor>{text}</Text>
     if ((await read($, view)) === 'note') {
       const openId = await read($, noteOpen)
       const one = (await allNotes($)).find(note => note.id === openId)
-      const isQueued = list.some(pair => pair.note?.id === openId)
-      const editQueued = async (value: string) => {
+      const isWaiting = list.some(pair => pair.note?.id === openId)
+      const editWaiting = async (value: string) => {
         if (value.trim() === '') return
         await rewordQueued($, list.findIndex(one => one.note?.id === openId), value.trim())
-        $.ui.toast('Queued note updated.')
+        $.ui.toast('Note saved.')
         $.ui.invalidate('ui.render')
       }
       const back = async () => {
@@ -1799,16 +1805,17 @@ export const register: Register = on => {
       }
       return (
         <Box flexDirection="column">
-          <Box flexDirection="row" columnGap={2} marginBottom={1}>
-            {send}
+          <Text bold>{isWaiting ? 'Note waiting' : 'Note sent'}</Text>
+          {one === undefined ? <Text dimColor>This note was removed.</Text> : null}
+          {one === undefined ? null : <Text dimColor>{`"${one.agent}"`}</Text>}
+          {one === undefined || (isWaiting && Input !== undefined) ? null : <Text>{one.user}</Text>}
+          {isWaiting && one !== undefined && Input !== undefined ? <Input key="note:reply" value={one.user} submitLabel="save" onSubmit={editWaiting} /> : null}
+          <Box flexDirection="row" columnGap={3} marginTop={1}>
+            {isWaiting && Input !== undefined ? hint('Enter Save') : null}
+            {isWaiting ? send : null}
             <Button key="view:back" plain hotkey="b" label="Back" onPress={back} />
+            {hint('Esc Close')}
           </Box>
-          {one === undefined ? <Text dimColor>This note is no longer in the notes file or the queue.</Text> : null}
-          {one === undefined ? null : <Text dimColor>{`${AGENT_TAG} ${one.agent}`}</Text>}
-          {one === undefined || isQueued ? null : <Text>{`${USER_TAG} ${one.user}`}</Text>}
-          {isQueued && one !== undefined && Input !== undefined ? <Input key="note:reply" label="Your note" value={one.user} submitLabel="update note" onSubmit={editQueued} /> : null}
-          {isQueued ? <Text dimColor>Queued: edit it here; it goes out with your next message.</Text> : null}
-          {hint(isQueued ? 'Enter updates it. b goes back' : 'Read-only. b goes back')}
         </Box>
       )
     }
@@ -1818,9 +1825,6 @@ export const register: Register = on => {
     const late = overdue(unpicked(s?.logs ?? ''), now)
     return (
       <Box flexDirection="column">
-        <Box flexDirection="row" marginBottom={1}>
-          {send}
-        </Box>
         {late.length === 0 ? null : (
           <Box key="unpicked" flexDirection="column" marginBottom={1}>
             <Text bold>{`Not picked up by firstmate (${late.length})`}</Text>
@@ -1829,37 +1833,43 @@ export const register: Register = on => {
             ))}
           </Box>
         )}
-        <Text bold>Queued replies ({list.length})</Text>
-        {list.length === 0 ? <Text dimColor>No replies queued.</Text> : null}
+        <Box flexDirection="row" columnGap={2} marginBottom={list.length === 0 ? 0 : 1}>
+          <Text bold>Notes waiting ({list.length})</Text>
+          {list.length === 0 ? null : hint(`${list.length === 1 ? 'goes' : 'go'} out with your next message`)}
+        </Box>
+        {list.length === 0 ? <Box marginBottom={1}>{hint('No note waits.')}</Box> : null}
         {list.map((pair, i) => (
-          <Box key={`queued:${i}`} flexDirection="column" marginBottom={1}>
+          <Box key={`waiting:${i}`} flexDirection="column" marginBottom={1}>
             <Text dimColor wrap="truncate-end">
-              {pair.pasted === undefined ? AGENT_TAG : queuedBlock({ ...pair, user: '' }, false).split('\n')[0]} {pair.agent.replace(/\s+/g, ' ')}
+              {`${pair.pasted === undefined ? '' : pair.pasted.source === undefined ? 'Pasted: ' : `Pasted from ${pair.pasted.source}: `}"${pair.agent.replace(/\s+/g, ' ')}"`}
             </Text>
-            {Input === undefined ? (
-              <Text>{`${USER_TAG} ${pair.user}`}</Text>
-            ) : (
-              <Input
-                key={`reply:${i}`}
-                label={USER_TAG}
-                value={pair.user}
-                submitLabel="keep"
-                onSubmit={async (value: string) => {
-                  if (value.trim() === '') return
-                  await rewordQueued($, i, value.trim())
+            <Box flexDirection="row" columnGap={2}>
+              <Box flexGrow={1} flexShrink={1}>
+                {Input === undefined ? (
+                  <Text>{pair.user}</Text>
+                ) : (
+                  <Input
+                    key={`reply:${i}`}
+                    value={pair.user}
+                    submitLabel="save"
+                    onSubmit={async (value: string) => {
+                      if (value.trim() === '') return
+                      await rewordQueued($, i, value.trim())
+                    }}
+                  />
+                )}
+              </Box>
+              <Button
+                key={`remove:${i}`}
+                plain
+                dimColor
+                label="[remove]"
+                onPress={async () => {
+                  if (pair.saved !== undefined) return changeHeld($, 'note', pair.saved, 'remove')
+                  showQueue($, await update($, queue, rows => rows.filter((_, j) => j !== i)))
                 }}
               />
-            )}
-            <Button
-              key={`remove:${i}`}
-              plain
-              dimColor
-              label="[remove]"
-              onPress={async () => {
-                if (pair.saved !== undefined) return changeHeld($, 'note', pair.saved, 'remove')
-                showQueue($, await update($, queue, rows => rows.filter((_, j) => j !== i)))
-              }}
-            />
+            </Box>
           </Box>
         ))}
         <Text bold>Kept ({keptTexts.length})</Text>
@@ -1872,14 +1882,19 @@ export const register: Register = on => {
             <Button key={`drop:${id}`} plain dimColor label="[remove]" onPress={() => changeHeld($, 'keep', id, 'remove')} />
           </Box>
         ))}
-        {undo === null ? null : <Button key="undo" plain hotkey="u" label="Undo remove" onPress={() => changeHeld($, undo.noun, undo.id, 'restore')} />}
         {s === undefined || s.important === '' ? null : (
-          <Box key="important" flexDirection="column">
+          <Box key="important" flexDirection="column" marginTop={1}>
             <Text bold>Important, from the notes file</Text>
             <Text>{withoutIds(s.important)}</Text>
           </Box>
         )}
-        {hint('Tab to a reply, edit it, Enter keeps it. [remove] drops it. s moves the replies into the prompt, Esc closes.')}
+        <Box flexDirection="row" columnGap={3} marginTop={1}>
+          {list.length + keptTexts.length === 0 ? null : hint('Tab Next')}
+          {list.length === 0 || Input === undefined ? null : hint('Enter Save')}
+          {list.length === 0 ? null : send}
+          {undo === null ? null : <Button key="undo" plain hotkey="u" label="Undo" onPress={() => changeHeld($, undo.noun, undo.id, 'restore')} />}
+          {hint('Esc Close')}
+        </Box>
       </Box>
     )
   })
