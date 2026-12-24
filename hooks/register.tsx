@@ -133,12 +133,13 @@ const USAGE = [
   'Session-note writes start a notes file when the session has none.',
 ].join('\n')
 
-// The keys of the panel's buttons and of the selection pane's; about is what the help says of one.
+// The keys of the panel's buttons and of the selection pane's; about is what the help says of one. Claude Code
+// 2.1.322 and 2.1.327 draw no panel when a key is a punctuation mark.
 const PANEL_KEYS = {
   send: { hotkey: 's', label: 'Move to prompt', about: 'puts every waiting note in the prompt box, then Enter there sends them' },
   undo: { hotkey: 'u', label: 'Undo', about: 'puts back what was removed last' },
   back: { hotkey: 'b', label: 'Back', about: 'from a note or this help' },
-  help: { hotkey: '?', label: 'Help', about: 'this list' },
+  help: { hotkey: 'h', label: 'Help', about: 'this list' },
 }
 const SELECT_KEYS = {
   note: { hotkey: 'n', label: 'Note', about: 'write a note on the text' },

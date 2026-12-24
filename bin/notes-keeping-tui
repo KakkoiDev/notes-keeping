@@ -38,7 +38,7 @@ class Bound(NamedTuple):
 
 
 # The popups act on these keys only, and the help lists them.
-HELP = Bound("help", ("?",), "?", "this help")
+HELP = Bound("help", ("?", "h"), "?, h", "this help")
 LIST_KEYS = (
     Bound("up", ("k", UP, "\x1bOA"), "Up, k", "the entry above"),
     Bound("down", ("j", DOWN, "\x1bOB"), "Down, j", "the entry below"),

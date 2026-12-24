@@ -1560,7 +1560,7 @@ test('the panel is the waiting notes and the kept texts: no tab, no todo list, n
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   await run($, 'show')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.findAll({ type: 'Button' })).map(button => [button.key, button.props.hotkey])).toEqual([['help', '?']])
+  expect((await pane.findAll({ type: 'Button' })).map(button => [button.key, button.props.hotkey])).toEqual([['help', 'h']])
   const texts = (await pane.findAll({ type: 'Text' })).map(found => found.text)
   expect(texts.at(-1)).toBe('Esc Close')
   expect(texts).toContain('Notes waiting (0)')
@@ -1575,7 +1575,7 @@ test('the panel is the waiting notes and the kept texts: no tab, no todo list, n
   await pane.unmount()
 })
 
-test('? in the panel lists every key of its views and how to send the notes; b goes back to the view it was pressed in', async ($, on) => {
+test('h in the panel lists every key of its views and how to send the notes; b goes back to the view it was pressed in', async ($, on) => {
   const { held } = engine(on, { ...LISTS, [BOUND]: NOTES }, { [`session:${SESSION}`]: BOUND }, () => 'brown fox')
   engineDraws(on)
   held.kept.push({ id: 1, text: 'Deploys run from main only.', isGone: false })
@@ -1599,7 +1599,7 @@ test('? in the panel lists every key of its views and how to send the notes; b g
   await pane.press({ key: 'help' })
   await collect()
   const help = (await pane.findAll({ type: 'Text' })).map(found => found.text)
-  expect([...drawn.keys()].sort()).toEqual(['?', 'b', 's', 'u'])
+  expect([...drawn.keys()].sort()).toEqual(['b', 'h', 's', 'u'])
   for (const [hotkey, label] of drawn) expect([hotkey, help.includes(hotkey), help.some(text => text.startsWith(`${label}: `))]).toEqual([hotkey, true, true])
   for (const name of ['Tab', 'Enter', 'Esc', 'ctrl+q', 'n', 'i']) expect([name, help.includes(name)]).toEqual([name, true])
   expect(help.slice(0, 2)).toEqual(['Send notes to Claude', 'Your next message takes every waiting note along.'])
