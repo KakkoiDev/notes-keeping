@@ -52,7 +52,8 @@ jobs:
         run: bin/notes-keeping-cli.test.sh
 
   tmux:
-    runs-on: ubuntu-latest
+    # The newest runner image with a build of Python 3.9.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
