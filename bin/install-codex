@@ -1,12 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+case "${1:-}" in
+  '') ;;
+  -h|--help)
+    printf '%s\n' 'Install the Codex plugin and the tmux keys of notes-keeping. Run it again after notes-keeping update.' '' 'Usage:' '  install-codex' '' \
+      'Documentation: https://github.com/KakkoiDev/notes-keeping#codex-cli'
+    exit
+    ;;
+  *) printf 'install-codex: takes no "%s"\nFor help: install-codex --help\n' "$1" >&2; exit 2 ;;
+esac
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-command -v codex >/dev/null || { echo 'install-codex: codex is not installed' >&2; exit 1; }
-command -v bun >/dev/null || { echo 'install-codex: bun is not installed' >&2; exit 1; }
+command -v codex >/dev/null || { echo 'install-codex: codex is not installed. Get it from https://github.com/openai/codex' >&2; exit 1; }
+command -v bun >/dev/null || { echo 'install-codex: bun is not installed. Get it from https://bun.sh' >&2; exit 1; }
 command -v python3 >/dev/null || { echo 'install-codex: python3 is not installed' >&2; exit 1; }
-command -v tmux >/dev/null || { echo 'install-codex: tmux is not installed' >&2; exit 1; }
+command -v tmux >/dev/null || { echo 'install-codex: tmux is not installed. Get it from https://github.com/tmux/tmux/wiki/Installing' >&2; exit 1; }
 if ! command -v lockf >/dev/null && ! command -v flock >/dev/null; then
   echo 'install-codex: lockf (macOS) or flock (Linux) is not installed' >&2
   exit 1

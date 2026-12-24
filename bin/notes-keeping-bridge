@@ -849,6 +849,9 @@ def crew(task):
 
 def main(argv):
     verb, args = (argv[0], argv[1:]) if argv else ('', [])
+    if verb in ('-h', '--help', 'help'):
+        print(__doc__)
+        return
     if verb == 'status' and len(args) == 1:
         status(args[0])
     elif verb == 'notify' and len(args) == 1:

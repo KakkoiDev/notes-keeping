@@ -40,7 +40,7 @@ added="$($ADAPTER --file "$file" add 'Ship the adapter')"
 id="${added%% *}"
 check 'add writes an open item with an id' yes "$(grep -q -- "- \[ \] Ship the adapter <!-- id:$id -->" "$file" && echo yes || echo no)"
 check 'add records Codex in the action log' yes "$(grep -q '| codex | added |' "$file" && echo yes || echo no)"
-check 'add refuses a duplicate item' 2 "$($ADAPTER --file "$file" add 'Ship the adapter' >/dev/null 2>&1; echo $?)"
+check 'add refuses a duplicate item' 1 "$($ADAPTER --file "$file" add 'Ship the adapter' >/dev/null 2>&1; echo $?)"
 
 prompt="$(hook UserPromptSubmit)"
 check 'prompt hook says how to change a todo of the old file' yes "$(case "$prompt" in *"--file \\\"$file\\\" status"*) echo yes ;; *) echo no ;; esac)"

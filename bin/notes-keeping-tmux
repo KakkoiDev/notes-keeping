@@ -8,8 +8,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TUI="${NOTES_KEEPING_COMMAND:-$ROOT/bin/notes-keeping}"
 
 fail() {
-  printf 'notes-keeping-tmux: %s\n' "$*" >&2
+  printf 'notes-keeping: %s\n' "$*" >&2
   exit 1
+}
+
+# What a change says; --quiet leaves it out.
+say() {
+  # shellcheck disable=SC2059
+  [ "$QUIET" = 1 ] || printf "$@"
 }
 
 version_ok() {
@@ -63,13 +69,13 @@ rewrite_without_block() {
 }
 
 install_config() {
-  command -v tmux >/dev/null || fail 'tmux is not installed'
+  command -v tmux >/dev/null || fail 'tmux is not installed. Get it from https://github.com/tmux/tmux/wiki/Installing'
   command -v python3 >/dev/null || fail 'python3 is not installed'
-  version_ok || fail 'tmux 3.3 or newer is required'
+  version_ok || fail "tmux 3.3 or newer is required, and this is $(tmux -V)"
   [ -x "$TUI" ] || fail "$TUI is not executable"
   local table key
   while read -r table key; do
-    canonical "$table" "$key" || fail "unsupported $table $key binding; expected copy-pipe-and-cancel"
+    canonical "$table" "$key" || fail "the tmux key $key in $table does not run copy-pipe-and-cancel, so notes-keeping cannot extend it. Take your own binding of it out of the tmux config, restart tmux, then run this again"
   done <<'EOF'
 copy-mode-vi Enter
 copy-mode-vi y
@@ -85,7 +91,7 @@ EOF
       ''|*notes-keeping*arm-clipboard*) ;;
       *)
         arm=0
-        printf '%s\n' 'notes-keeping-tmux: Prefix then Shift+P is already bound. Kept it and installed the regular popup shortcut.' >&2
+        printf '%s\n' 'notes-keeping: Prefix then Shift+P is already bound. Kept it and installed the regular popup shortcut.' >&2
         ;;
     esac
   fi
@@ -106,22 +112,27 @@ EOF
   chmod 600 "$temp"
   mv "$temp" "$CONFIG"
   tmux source-file "$owned"
-  printf 'Installed Prefix then Shift+N popup binding in %s\n' "$CONFIG"
+  say 'Installed Prefix then Shift+N popup binding in %s\n' "$CONFIG"
 }
 
 uninstall_config() {
-  [ -f "$CONFIG" ] || exit 0
+  if ! grep -qxF "$BEGIN" "$CONFIG" 2>/dev/null; then
+    say 'No notes-keeping keys in %s. Nothing changed.\n' "$CONFIG"
+    return
+  fi
   local temp
   temp="$(mktemp "${TMPDIR:-/tmp}/notes-keeping-tmux.XXXXXX")"
   rewrite_without_block "$CONFIG" "$temp"
   chmod 600 "$temp"
   mv "$temp" "$CONFIG"
-  printf 'Removed notes-keeping block from %s. Restart tmux to restore prior/default copy bindings.\n' "$CONFIG"
+  say 'Removed notes-keeping block from %s. Restart tmux to restore prior/default copy bindings.\n' "$CONFIG"
 }
 
+QUIET=0
+case "${2:-}" in -q|--quiet) QUIET=1 ;; esac
 case "${1:-}" in
   install) install_config ;;
   uninstall) uninstall_config ;;
   print) block ;;
-  *) fail 'usage: notes-keeping-tmux install|uninstall|print' ;;
+  *) fail 'usage: notes-keeping tmux install|uninstall|print' ;;
 esac

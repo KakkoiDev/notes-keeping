@@ -14,6 +14,12 @@ notes-keeping version
 
 The installer puts `notes-keeping` in `~/.local/bin` and the active package at `~/.local/share/notes-keeping/current`. Add `~/.local/bin` to `PATH` if needed. The installed CLI can run after the clone is removed. Use `notes-keeping update` to install a newer published revision from `main`. It reports when you already have the latest revision and leaves notes, settings, and the previous package intact if staging fails.
 
+`notes-keeping --help` lists the commands. Every command takes `--help`, as in `notes-keeping todo add --help`, except
+`notes-keeping codex`, where `--help` shows Codex's own help. Results go to stdout, and errors and progress to stderr.
+`-q` or `--quiet` on a command that changes something prints only errors, and the ID of what it added. No command prints
+colors. Exit code 0 means done, 1 that it was refused or failed, 2 that the command is typed wrong. `DEBUG=1` adds the
+trace to an unexpected error.
+
 ### Claude Code
 
 Add `~/.local/share/notes-keeping/current` as an absolute path in `CLAUDE_CODE_PLUGIN_DIRS` in your Claude Code settings. The native panel and selection band remain available.
@@ -101,7 +107,7 @@ Status, add, objective, update, and important commands also append a `codex` act
 The existing panel and firstmate bridge continue to read the same file format.
 When a session root has `config/notes-keeping-bridge`, add and status commands also send their shared-format change lines through its existing `notify` entry point.
 
-Use the same commands from the installed CLI with `notes-keeping --file /path/to/note.md`. Those writes are attributed to the person using the CLI.
+Use the same commands from the installed CLI with `notes-keeping --file /path/to/note.md`. Those writes are attributed to the person using the CLI. Quote the text, or write its words without quotes: they become one text. Put `--` before a text that is itself `--help`.
 
 License: MIT.
 
@@ -152,7 +158,7 @@ notes-keeping todo list                 # --all adds the done and dropped ones
   for a command that agent runs, else `human`. All three deny their agent a shell command with `--as human`. This stops
   mistakes, not intent.
 - `--request ID` makes a repeat harmless: the same id answers what it answered the first time.
-- `--json` prints JSON. Exit code 0 means the change is saved, 1 that it was refused, 2 that the command is wrong.
+- `--json` prints JSON.
 
 The lists and their action log are in `.lists/lists.sqlite` under the notes directory. They are separate from the
 session notes shown in the panel and from the shared worklist (`notes-keeping tasks`): nothing is copied between them.
@@ -327,7 +333,8 @@ notes-keeping tasks edit ID --date none
 notes-keeping dashboard
 ```
 
-The CLI prints JSON with the stable task ID. Open the dashboard URL printed by the command (port 4370 by default).
+In a terminal the CLI prints one line per task, starting with its stable ID. Into a pipe it prints JSON. `--json` and
+`--plain` choose one of the two anywhere. Open the dashboard URL printed by the command (port 4370 by default).
 Choose **New task** or select a task row to edit the title, destination, status and date. Reload to pick up edits
 from another surface. Without Notion sync, `team` is only a local destination label.
 
@@ -635,4 +642,4 @@ The Notes button's chord works only when `~/.claude/keybindings.json` binds it:
 
 ## Tests
 
-`claude plugin test .` and `claude plugin validate .` from this folder; `bun test bin/notes-keeping-pi.test.mts` for the pi extension (runs the `pi` on `PATH` with a fake model); `bin/notes-keeping-bridge.test.sh` for the bridge (needs a firstmate checkout at `FM_ROOT`, default `~/Code/firstmate`).
+`claude plugin test .` and `claude plugin validate .` from this folder; `bun test bin/notes-keeping-help.test.mts` for the help, errors and exit codes of every command; `bun test bin/notes-keeping-pi.test.mts` for the pi extension (runs the `pi` on `PATH` with a fake model); `bin/notes-keeping-bridge.test.sh` for the bridge (needs a firstmate checkout at `FM_ROOT`, default `~/Code/firstmate`).

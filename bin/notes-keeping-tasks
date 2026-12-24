@@ -5,17 +5,9 @@ import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { serveDashboard } from '../hooks/dashboard'
 import { IdentityError, resolve as resolveTask, syncOnce } from '../hooks/notion'
-import { recap } from '../hooks/recap'
-import { createTask, editTask, notesDirectory, runTask, TaskError, type Operation } from '../hooks/worklist'
-
-const usage = `Usage:
-  notes-keeping tasks list
-  notes-keeping tasks create TITLE [--status STATUS] [--date YYYY-MM-DD] [--destination private|team]
-  notes-keeping tasks edit ID [--title TITLE] [--status STATUS] [--date YYYY-MM-DD|none] [--destination private|team]
-  notes-keeping tasks sync [--watch SECONDS]
-  notes-keeping tasks resolve ID --keep local|remote
-  notes-keeping tasks recap [--today YYYY-MM-DD]
-  notes-keeping dashboard [--port PORT]`
+import { COMMANDS, UsageError, complain, extraArgument, help, optionError, optionsOf, report, wrongVerb } from '../hooks/help'
+import { recap, type Recap } from '../hooks/recap'
+import { createTask, editTask, notesDirectory, runTask, TaskError, type Operation, type Task } from '../hooks/worklist'
 
 function configuredBridge(): string | undefined {
   if (process.env.NOTES_KEEPING_BRIDGE !== undefined) {
@@ -33,32 +25,16 @@ const bridge = path === undefined ? undefined : {
   read(command: string, todo: string) {
     const result = spawnSync(command, ['status', '-'], { input: todo, timeout: 3500, encoding: 'utf8' })
     if (result.status !== 0) {
-      console.error(`notes-keeping tasks: bridge status unavailable: ${(result.stderr || result.error?.message || result.status).toString().trim()}`)
+      complain(`bridge status unavailable: ${(result.stderr || result.error?.message || result.status).toString().trim()}`)
       return undefined
     }
     try {
       const report = JSON.parse(result.stdout)
       if (report !== null && typeof report === 'object' && !Array.isArray(report)) return report
     } catch {}
-    console.error('notes-keeping tasks: invalid bridge status response')
+    complain('invalid bridge status response')
     return undefined
   },
-}
-
-function command(kind: string | undefined, args: string[]): Operation {
-  if (kind === 'list' && args.length === 0) return { kind }
-  if (kind !== 'create' && kind !== 'edit') throw new TaskError(usage)
-  const { values, positionals } = parseArgs({
-    args, allowPositionals: true,
-    options: {
-      title: { type: 'string' }, status: { type: 'string' },
-      date: { type: 'string' }, destination: { type: 'string' },
-    },
-  })
-  if (positionals.length !== 1 || (kind === 'create' && values.title !== undefined)) throw new TaskError(usage)
-  const [target] = positionals as [string]
-  const fields = values.date === 'none' ? { ...values, date: null } : values
-  return kind === 'create' ? createTask({ ...fields, title: target }) : editTask(target, fields)
 }
 
 function fromHook(): Operation {
@@ -69,55 +45,134 @@ function fromHook(): Operation {
   throw new TaskError('Unknown worklist operation.')
 }
 
-function sync(args: string[]): void {
-  const { values } = parseArgs({ args, options: { watch: { type: 'string' } } })
-  const seconds = values.watch === undefined ? undefined : Number(values.watch)
-  if (seconds !== undefined && !(Number.isInteger(seconds) && seconds >= 10)) throw new TaskError('--watch takes whole seconds, at least 10.')
+type Values = Partial<Record<'title' | 'status' | 'date' | 'destination' | 'watch' | 'keep' | 'today' | 'port', string>
+  & Record<'json' | 'plain' | 'quiet', boolean>>
+
+function parse(command: string, args: string[]): { values: Values; words: string[] } {
+  try {
+    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: optionsOf(command) })
+    return { values, words: positionals }
+  } catch (error) {
+    throw optionError(error, command)
+  }
+}
+
+// What the user typed is checked here; a TaskError about it is a wrong command, not a refused one.
+function checked<T>(read: () => T): T {
+  try { return read() } catch (error) {
+    throw error instanceof TaskError ? new UsageError(error.message.replace(/\.$/, '')) : error
+  }
+}
+
+function taskLine(task: Task): string {
+  const facts = [task.date, task.destination === 'team' ? 'team' : null, task.sync?.state ?? null, task.sync?.error ?? null, task.reason].filter(fact => fact !== null)
+  return `${task.id}  ${task.status}  ${task.title}${facts.length === 0 ? '' : `  (${facts.join(', ')})`}`
+}
+
+function tasksText(tasks: readonly Task[]): string {
+  return tasks.map(taskLine).join('\n') || (process.stdout.isTTY ? 'No tasks yet. To add one: notes-keeping tasks create TITLE' : '')
+}
+
+function recapText({ date, completed }: Recap): string {
+  return [`Done on ${date}: ${completed.length}`, ...completed.map(({ id, title }) => `${id}  ${title}`)].join('\n')
+}
+
+function sync(seconds: number | undefined, show: <T>(found: T, text: (found: T) => string) => void): void {
   for (;;) {
     try {
       const summary = syncOnce(root)
-      console.log(JSON.stringify(summary, null, 2))
-      if (summary.errors.length > 0 && seconds === undefined) {
-        console.error(`notes-keeping tasks: ${summary.errors.join('\n')}`)
-        process.exit(1)
-      }
+      show(summary, ({ synced, pending, attention, imported }) => `Synced: ${synced}  Pending: ${pending}  Needs attention: ${attention}  Imported: ${imported}`)
+      if (summary.errors.length > 0 && seconds === undefined) throw new Error(summary.errors.join('\n'))
     } catch (error) {
       // A wrong identity stops the worker; other failures leave the queue for the next pass.
       if (seconds === undefined || error instanceof IdentityError || error instanceof TaskError) throw error
-      console.error(`notes-keeping tasks: ${error instanceof Error ? error.message : String(error)}`)
+      complain(error instanceof Error ? error.message : String(error))
     }
     if (seconds === undefined) return
     Bun.sleepSync(seconds * 1000)
   }
 }
 
-const [kind, ...args] = process.argv.slice(2)
+function serve(typed: string): void {
+  const port = Number(typed)
+  if (!/^\d+$/.test(typed) || port > 65535) throw new UsageError('--port takes a number from 0 to 65535')
+  let server
+  try {
+    server = serveDashboard(port, operation => runTask(root, operation, 'dashboard', bridge))
+  } catch (error) {
+    if ((error as { code?: string }).code !== 'EADDRINUSE') throw error
+    throw new Error(`port ${port} is in use. Choose another with --port, or --port 0 for any free one.`)
+  }
+  console.log(`Notes-keeping dashboard at http://127.0.0.1:${server.port}/`)
+  if (process.stderr.isTTY) process.stderr.write('Press Ctrl+C to stop it.\n')
+}
+
+function run(command: string, { values, words }: ReturnType<typeof parse>): void {
+  const { json, plain, quiet, keep, ...typed } = values
+  if (json && plain) throw new UsageError('--json and --plain are two formats: pass one')
+  const most = ['tasks create', 'tasks edit', 'tasks resolve'].includes(command) ? 1 : 0
+  if (words.length > most) throw extraArgument(command, words[most]!)
+  // A person reads lines; what reads a pipe gets the JSON it always got.
+  function show<T>(found: T, text: (found: T) => string): void {
+    const out = json || !(plain || process.stdout.isTTY) ? JSON.stringify(found, null, 2) : text(found)
+    if (out !== '') console.log(out)
+  }
+  const [word] = words
+  const list = () => runTask(root, { kind: 'list' }, 'cli', bridge) as Task[]
+
+  switch (command) {
+    case 'tasks list':
+      return show(list(), tasksText)
+    case 'tasks create': {
+      const title = word ?? typed.title
+      if (title === undefined) throw new UsageError('tasks create needs a title')
+      if (word !== undefined && typed.title !== undefined) throw new UsageError('the title is given twice')
+      const operation = checked(() => createTask({ ...typed, title, ...(typed.date === 'none' ? { date: null } : {}) }))
+      const task = runTask(root, operation, 'cli', bridge) as Task
+      return quiet && !json ? console.log(task.id) : show(task, taskLine)
+    }
+    case 'tasks edit': {
+      if (word === undefined) throw new UsageError('tasks edit needs an ID')
+      if (Object.keys(typed).length === 0) throw new UsageError('nothing to change: pass --title, --status, --date or --destination')
+      const operation = checked(() => editTask(word, { ...typed, ...(typed.date === 'none' ? { date: null } : {}) }))
+      let task
+      try { task = runTask(root, operation, 'cli', bridge) as Task } catch (error) {
+        throw error instanceof TaskError && error.status === 404 ? new TaskError(`no task has the ID ${word}. To see them: notes-keeping tasks list`, 404) : error
+      }
+      return quiet && !json ? undefined : show(task, taskLine)
+    }
+    case 'tasks sync': {
+      const seconds = values.watch === undefined ? undefined : Number(values.watch)
+      if (seconds !== undefined && !(Number.isInteger(seconds) && seconds >= 10)) throw new UsageError('--watch takes whole seconds, at least 10')
+      return sync(seconds, show)
+    }
+    case 'tasks resolve': {
+      if (word === undefined) throw new UsageError('tasks resolve needs an ID')
+      if (keep !== 'local' && keep !== 'remote') throw new UsageError('say which side to keep: --keep local or --keep remote')
+      resolveTask(root, word, keep)
+      return show(list(), tasks => tasksText(tasks.filter(task => task.id === word)))
+    }
+    case 'tasks recap': {
+      const { today } = values
+      if (today !== undefined && !(/^\d{4}-\d{2}-\d{2}$/.test(today) && Number.isFinite(Date.parse(today)))) throw new UsageError('--today takes a date as YYYY-MM-DD')
+      return show(recap(root, today), recapText)
+    }
+    case 'dashboard':
+      return serve(values.port ?? '4370')
+  }
+}
+
+const [verb, ...args] = process.argv.slice(2)
+let command: string | undefined
 try {
-  if (kind === 'sync') {
-    sync(args)
-  } else if (kind === 'resolve') {
-    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { keep: { type: 'string' } } })
-    if (positionals.length !== 1 || (values.keep !== 'local' && values.keep !== 'remote')) throw new TaskError(usage)
-    resolveTask(root, positionals[0]!, values.keep)
-    console.log(JSON.stringify(runTask(root, { kind: 'list' }, 'cli', bridge), null, 2))
-  } else if (kind === 'recap') {
-    const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { today: { type: 'string' } } })
-    if (positionals.length !== 0 || (values.today !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(values.today))) throw new TaskError(usage)
-    console.log(JSON.stringify(recap(root, values.today), null, 2))
-  } else if (kind === 'serve') {
-    const { values } = parseArgs({ args, options: { port: { type: 'string', default: '4370' } } })
-    const port = Number(values.port)
-    if (!/^\d+$/.test(values.port) || port > 65535) throw new TaskError('Port must be an integer from 0 to 65535.')
-    const server = serveDashboard(port, operation => runTask(root, operation, 'dashboard', bridge))
-    console.log(`Notes-keeping dashboard at http://127.0.0.1:${server.port}/`)
-  } else if (kind === '--help' || kind === '-h') {
-    console.log(usage)
-  } else {
-    const operation = kind === '--hook' ? fromHook() : command(kind, args)
-    const result = runTask(root, operation, kind === '--hook' ? 'claude' : 'cli', bridge)
-    console.log(JSON.stringify(result, null, kind === '--hook' ? undefined : 2))
+  if (verb === '--help' || verb === '-h') console.log(help(['tasks']))
+  else if (verb === '--hook') console.log(JSON.stringify(runTask(root, fromHook(), 'claude', bridge)))
+  else {
+    const name = verb === 'serve' ? 'dashboard' : `tasks ${verb}`
+    if (!(name in COMMANDS)) throw wrongVerb('tasks', verb)
+    command = name
+    run(name, parse(name, args))
   }
 } catch (error) {
-  console.error(`notes-keeping tasks: ${error instanceof Error ? error.message : String(error)}`)
-  process.exit(error instanceof TaskError ? 2 : 1)
+  process.exit(report(error, known => known instanceof Error, command))
 }

@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 
 import { commandDenial, denial } from '../hooks/guard'
+import { FILE_VERBS, UsageError, complain, extraArgument, help, report, wrongVerb } from '../hooks/help'
 import { create, fileName, logsHint, projectName, sections } from '../hooks/notes'
 import { listCommands, offerContext, offerLines } from '../hooks/offer'
 import { isInNotes } from '../hooks/real'
@@ -29,7 +30,7 @@ const statuses = new Set<Status>(['todo', 'in-progress', 'done', 'declined', 'bl
 const marks: Record<string, Status> = { '[ ]': 'todo', '[~]': 'in-progress', '[x]': 'done', '[-]': 'declined', '[!]': 'blocked', '[/]': 'paused' }
 
 function fail(message: string, code = 2): never {
-  console.error(`notes-keeping-codex: ${message}`)
+  complain(message)
   process.exit(code)
 }
 
@@ -81,10 +82,10 @@ function engine(path: string, input: Record<string, unknown>): EngineResult {
   const options = { input: `${JSON.stringify(request)}\n`, encoding: 'utf8' as const }
   let done = standalone ? spawnSync(engineExecutable(), args, options) : spawnSync('notes-keeping', ['engine', ...args], options)
   if (done.error?.code === 'ENOENT' && !standalone) done = spawnSync(engineExecutable(), args, options)
-  if (done.status !== 0) fail((done.stderr || done.stdout || String(done.error || done.status)).trim().split('\n').pop() || 'mutation engine failed', 1)
+  if (done.status !== 0) fail((done.stderr || done.stdout || String(done.error || done.status)).trim().split('\n').pop()?.replace(/^notes-keeping-engine: /, '') || 'mutation engine failed', 1)
   let result: EngineResult
   try { result = JSON.parse(done.stdout) as EngineResult } catch { fail('mutation engine returned invalid JSON', 1) }
-  for (const warning of result.warnings) console.error(`notes-keeping-codex: ${warning}`)
+  for (const warning of result.warnings) complain(warning)
   return result
 }
 
@@ -305,41 +306,49 @@ function hook(): void {
   answerContext(parts)
 }
 
-function option(args: string[], name: string): string | undefined {
-  const at = args.indexOf(name)
+function wrong(error: UsageError): never {
+  process.exit(report(error, () => false, '--file'))
+}
+
+// Takes NAME VALUE or NAME=VALUE out of the arguments. After -- there are no options.
+function option(args: string[], name: string, needs: string): string | undefined {
+  const end = args.indexOf('--')
+  const at = args.findIndex((arg, index) => (end < 0 || index < end) && (arg === name || arg.startsWith(`${name}=`)))
   if (at < 0) return undefined
-  const value = args[at + 1]
-  if (value === undefined) fail(`${name} needs a value`)
-  args.splice(at, 2)
+  const isJoined = args[at] !== name
+  const value = isJoined ? args[at]!.slice(name.length + 1) : args[at + 1]
+  if (value === undefined || value === '') wrong(new UsageError(`${name} needs ${needs}`))
+  args.splice(at, isJoined ? 1 : 2)
   return value
 }
 
 function statusOf(value: string): Status {
   const status = marks[value] || value
-  if (!statuses.has(status as Status)) fail(`unknown status: ${value}`)
+  if (!statuses.has(status as Status)) wrong(new UsageError(`no status "${value}". There are: ${[...statuses].join(', ')}`))
   return status as Status
 }
 
 function mutate(path: string, verb: string, args: string[]): void {
-  if (!existsSync(path)) fail(`notes file does not exist: ${path}`)
+  if (!existsSync(path)) fail(`no notes file at ${path}. Your notes files are in ${notesDir()}`, 1)
   const before = read(path)
   if (verb === 'show') {
+    if (args.length > 0) wrong(extraArgument('--file PATH show', args[0]!))
     process.stdout.write(before)
     return
   }
   if (verb === 'status') {
-    const reason = option(args, '--reason')
-    if (args.length !== 2) fail('status needs <id-or-exact-label> <status>')
+    const reason = option(args, '--reason', 'a text')
+    if (args.length !== 2) wrong(new UsageError('status needs an item and its status: status ITEM STATUS'))
     const to = statusOf(args[1]!)
     const result = engine(path, { kind: 'status', selector: args[0], status: to, reason })
     console.log(`${markOf(to)} ${result.message}`)
     return
   }
   const text = args.join(' ').trim()
-  if (text === '') fail(`${verb} needs text`)
+  if (text === '') wrong(new UsageError(`${verb} needs a text`))
   if (verb === 'add') {
     const result = engine(path, { kind: 'add', text })
-    if (!result.saved) fail(result.message)
+    if (!result.saved) fail(result.message, 1)
     console.log(result.message)
     return
   }
@@ -351,11 +360,7 @@ function mutate(path: string, verb: string, args: string[]): void {
     console.log(engine(path, { kind: 'update', text }).message)
     return
   }
-  if (verb === 'important') {
-    console.log(engine(path, { kind: 'important', text }).message)
-    return
-  }
-  fail(`unknown command: ${verb}`)
+  console.log(engine(path, { kind: 'important', text }).message)
 }
 
 const args = process.argv.slice(2)
@@ -369,9 +374,20 @@ else if (args[0] === 'register-current') {
   console.log(`Registered ${process.env.TMUX_PANE} to ${basename(binding.path)} for Codex ${binding.sessionId.slice(0, 8)}`)
 }
 else {
-  const file = option(args, '--file')
-  if (file === undefined) fail('--file is required')
+  const isHelp = (arg: string | undefined) => arg === '--help' || arg === '-h'
+  if (isHelp(args[0]) || isHelp(args[1])) {
+    console.log(help(['--file']))
+    process.exit()
+  }
+  const file = option(args, '--file', 'a path')
+  if (file === undefined) wrong(new UsageError('name the notes file: --file PATH'))
   const verb = args.shift()
-  if (verb === undefined) fail('usage: notes-keeping-codex --file <path> show | status <item> <status> | add|objective|update|important <text>')
+  // Only right after the command: among the words of a text, -h belongs to it.
+  if (isHelp(verb) || isHelp(args[0])) {
+    console.log(help(['--file']))
+    process.exit()
+  }
+  if (verb === undefined || !FILE_VERBS.includes(verb)) wrong(wrongVerb('--file', verb))
+  if (args[0] === '--') args.shift()
   mutate(resolve(file), verb, args)
 }

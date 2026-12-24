@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -23,6 +24,11 @@ def ancestor(repo, before, after):
         ["git", "-C", repo, "merge-base", "--is-ancestor", before, after],
         capture_output=True, check=False,
     ).returncode == 0
+
+
+def say(args, message, stream=None):
+    if not args.quiet:
+        print(message, file=stream, flush=True)
 
 
 def point(link, target):
@@ -64,12 +70,12 @@ def install(args, prefix):
         fcntl.flock(lock, fcntl.LOCK_EX)
         if launcher.is_symlink():
             if launcher.readlink() != entrypoint:
-                raise ValueError(f"{launcher} already points to a different install")
+                raise ValueError(f"{launcher} already points to a different install. Remove it, or choose another folder with --prefix.")
         elif launcher.exists():
-            raise ValueError(f"{launcher} already exists")
+            raise ValueError(f"{launcher} already exists. Remove it, or choose another folder with --prefix.")
         previous = json.loads((current / ".release.json").read_text()) if current.is_dir() else None
         if args.update and previous is None:
-            raise ValueError("no managed installation at this prefix")
+            raise ValueError(f"no installed notes-keeping in {prefix}. To install it, run bin/install-cli in a clone of {UPSTREAM}")
         with tempfile.TemporaryDirectory() as scratch:
             repo = Path(scratch) / "source"
             if args.source:
@@ -80,52 +86,62 @@ def install(args, prefix):
                 git(repo, "checkout", "--quiet", "--detach", revision)
             else:
                 remote = os.environ.get("NOTES_KEEPING_RELEASE_SOURCE", UPSTREAM)
-                subprocess.run(["git", "clone", "--quiet", "--single-branch", "--branch", "main", "--", remote, repo], check=True)
+                say(args, f"Checking {remote} ...", sys.stderr)
+                if subprocess.run(["git", "clone", "--quiet", "--single-branch", "--branch", "main", "--", remote, repo]).returncode != 0:
+                    raise ValueError(f"could not download {remote}. Check the connection and run this again. Nothing changed.")
                 revision = git(repo, "rev-parse", "HEAD")
                 base = revision
             if previous and not args.source:
                 if not (repo / "bin/notes-keeping").is_file():
-                    print(f"No standalone CLI release on main yet. Keeping {previous['revision'][:12]}.")
+                    say(args, f"No standalone CLI release on main yet. Keeping {previous['revision'][:12]}.")
                     return
                 if revision == previous["base"] or ancestor(repo, revision, previous["base"]):
-                    print(f"notes-keeping is up to date ({previous['revision'][:12]})")
+                    say(args, f"notes-keeping is up to date ({previous['revision'][:12]})")
                     return
                 if not ancestor(repo, previous["base"], revision):
                     raise ValueError("published main does not descend from the installed release")
             destination = package(repo, revision, versions, base)
         if previous and previous["revision"] == revision:
-            print(f"notes-keeping is up to date ({revision[:12]})")
+            say(args, f"notes-keeping is up to date ({revision[:12]})")
             return
         # Prepare the stable launcher before activating the new package. The old
         # package remains available throughout an update and on any staging error.
         if not launcher.is_symlink():
             point(launcher, entrypoint)
         point(current, destination)
-    print(f"Installed notes-keeping {revision[:12]} at {launcher}")
+    say(args, f"Installed notes-keeping {revision[:12]} at {launcher}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--prefix", type=Path, default=None)
+    is_update = "--update" in sys.argv[1:]
+    name = "notes-keeping" if is_update else "install-cli"
+    parser = argparse.ArgumentParser(
+        prog="notes-keeping update" if is_update else "install-cli",
+        description="Install notes-keeping, or with --update its newest published version.",
+        epilog="Documentation: https://github.com/KakkoiDev/notes-keeping#install",
+    )
+    parser.error = lambda message: parser.exit(2, f"{name}: {message}\nFor help: {parser.prog} --help\n")
+    parser.add_argument("--prefix", type=Path, default=None, help="folder that gets bin/notes-keeping; ~/.local by default")
     parser.add_argument("--source", type=Path, help="install a committed preview from a local checkout")
     parser.add_argument("--ref", default="HEAD", help="local preview revision")
     parser.add_argument("--main-ref", default="origin/main", help="local ref for published main")
-    parser.add_argument("--update", action="store_true")
+    parser.add_argument("--update", action="store_true", help="update an installed notes-keeping")
+    parser.add_argument("-q", "--quiet", action="store_true", help="print only errors")
     args = parser.parse_args()
     if args.update and args.source:
         parser.error("updates are published from main")
     embedded = Path(__file__).resolve().parent.parent
     prefix = args.prefix or (embedded.parents[3] if args.update else Path.home() / ".local")
-    for command in ("git", "bun"):
+    for command, source in (("git", "https://git-scm.com"), ("bun", "https://bun.sh")):
         if not shutil.which(command):
-            parser.error(f"{command} is required")
+            parser.exit(1, f"{name}: {command} is not installed. Get it from {source}\n")
     lock = "lockf" if os.uname().sysname == "Darwin" else "flock"
     if not shutil.which(lock):
-        parser.error(f"{lock} is required")
+        parser.exit(1, f"{name}: {lock} is not installed. It comes with macOS, and with util-linux on Linux\n")
     try:
         install(args, prefix.expanduser().resolve())
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
-        parser.exit(1, f"install-cli: {error}\n")
+        parser.exit(1, f"{name}: {error}\n")
 
 
 if __name__ == "__main__":

@@ -7,8 +7,40 @@ while [[ -L "$SELF" ]]; do
   case "$LINK" in /*) SELF="$LINK" ;; *) SELF="$(dirname "$SELF")/$LINK" ;; esac
 done
 ROOT="$(cd "$(dirname "$SELF")/.." && pwd -P)"
-case "${1:-}" in
+
+need() {
+  command -v "$1" >/dev/null || { printf 'notes-keeping: %s is not installed. Get it from %s\n' "$1" "$2" >&2; exit 1; }
+}
+
+run_bun() {
+  need bun https://bun.sh
+  exec "$@"
+}
+
+helper() { run_bun "$ROOT/bin/notes-keeping-help" "$@"; }
+
+alone() {
+  [[ $# -eq 1 ]] || helper extra "$1" "$2"
+}
+
+COMMAND="${1:-}"
+case "$COMMAND" in
+  ''|-h|--help|help) shift $(($# > 0)); helper show "$@" ;;
+  # Codex has its own --help, and the text of a --file command may hold one.
+  codex|--file|--file=*) ;;
+  *)
+    for arg in "$@"; do
+      case "$arg" in
+        --) break ;;
+        -h|--help) helper show "$@" ;;
+      esac
+    done
+    ;;
+esac
+
+case "$COMMAND" in
   version|--version)
+    shift; alone version "$@"
     python3 - "$ROOT" <<'PY'
 import json, sys
 from pathlib import Path
@@ -20,12 +52,13 @@ print(f'notes-keeping {version}+{build}')
 PY
     ;;
   update) shift; exec "$ROOT/bin/install-cli" --update "$@" ;;
-  engine) shift; exec "$ROOT/bin/notes-keeping-engine" "$@" ;;
-  tasks) shift; exec "$ROOT/bin/notes-keeping-tasks" "$@" ;;
-  todo|notes|note|keep|context|turn-end) exec "$ROOT/bin/notes-keeping-lists" "$@" ;;
-  dashboard) shift; exec "$ROOT/bin/notes-keeping-tasks" serve "$@" ;;
+  engine) shift; run_bun "$ROOT/bin/notes-keeping-engine" "$@" ;;
+  tasks) shift; run_bun "$ROOT/bin/notes-keeping-tasks" "$@" ;;
+  todo|notes|note|keep|context|turn-end) run_bun "$ROOT/bin/notes-keeping-lists" "$@" ;;
+  dashboard) shift; run_bun "$ROOT/bin/notes-keeping-tasks" serve "$@" ;;
   codex)
     shift
+    need codex https://github.com/openai/codex
     for arg in "$@"; do
       case "$arg" in --remote|--remote=*) exec codex "$@" ;; esac
     done
@@ -36,22 +69,22 @@ PY
     fi
     exec codex "$@"
     ;;
-  tmux) shift; NOTES_KEEPING_COMMAND="${NOTES_KEEPING_COMMAND:-$0}" exec "$ROOT/bin/notes-keeping-tmux" "$@" ;;
-  stop|stamp|arm-clipboard|capture) exec "$ROOT/bin/notes-keeping-tui" "$@" ;;
-  --file) NOTES_KEEPING_STANDALONE=1 exec "$ROOT/bin/notes-keeping-codex" "$@" ;;
-  ''|-h|--help)
-    cat <<'HELP'
-Usage: notes-keeping version | update | stop
-       notes-keeping codex [Codex arguments]
-       notes-keeping tmux install|uninstall
-       notes-keeping todo add|set|list [arguments]
-       notes-keeping notes list|show|load|unload|title [arguments]
-       notes-keeping note add|edit|remove|restore|send [arguments]
-       notes-keeping keep [remove|restore] [arguments]
-       notes-keeping tasks list|create|edit|sync|resolve|recap [arguments]
-       notes-keeping dashboard [--port PORT]
-       notes-keeping --file PATH show|status|add|objective|update|important [arguments]
-HELP
+  tmux)
+    shift
+    case "${1:-}" in
+      install|uninstall)
+        for arg in "${@:2}"; do
+          case "$arg" in -q|--quiet) ;; *) helper extra "tmux $1" "$arg" ;; esac
+        done
+        ;;
+      print) shift; alone 'tmux print' "$@"; set -- print ;;
+      *) helper verb tmux "$@" ;;
+    esac
+    NOTES_KEEPING_COMMAND="${NOTES_KEEPING_COMMAND:-$0}" exec "$ROOT/bin/notes-keeping-tmux" "$@"
     ;;
-  *) echo "notes-keeping: unknown command: $1" >&2; exit 2 ;;
+  stop) shift; alone stop "$@"; exec "$ROOT/bin/notes-keeping-tui" stop ;;
+  # The tmux keys run these.
+  stamp|arm-clipboard|capture) exec "$ROOT/bin/notes-keeping-tui" "$@" ;;
+  --file|--file=*) export NOTES_KEEPING_STANDALONE=1; run_bun "$ROOT/bin/notes-keeping-codex" "$@" ;;
+  *) helper unknown "$COMMAND" ;;
 esac
