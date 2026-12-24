@@ -192,7 +192,7 @@ KEYS = [chr(code) for code in range(1, 127)] + [module.UP, module.DOWN, module.L
 SEND = [
     '*Send notes to the agent*',
     '  Your next message in the chat takes every waiting note along.',
-    "  In Claude Code's Notes panel, s puts them in the prompt box first.",
+    "  In Claude Code's Notes panel, s moves them to the prompt box.",
 ]
 PICKED = os.path.join(os.environ['H'], 'picked')
 
@@ -233,6 +233,8 @@ def pick():
     module.pick_popup('server', '%1', 'session', PICKED)
 
 for popup, first in ((the_list, ['j', 'x']), (pick, [])):
+    # The smallest popup, on a screen of 100 columns, shows the help on one page.
+    assert after(popup, [*first, '?'], (68, 14))[0][-1] == '*any key* Back'
     before = after(popup, first)
     assert '*?* Help' in before[0][-1], before[0]
     shown, asked, state = after(popup, [*first, '?'])

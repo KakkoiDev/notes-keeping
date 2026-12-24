@@ -57,7 +57,7 @@ PICK_KEYS = (
 SEND_TITLE = "Send notes to the agent"
 SEND = (
     "Your next message in the chat takes every waiting note along.",
-    "In Claude Code's Notes panel, s puts them in the prompt box first.",
+    "In Claude Code's Notes panel, s moves them to the prompt box.",
 )
 MAX_BODY = 256 * 1024
 STAMP_SECONDS = 30
