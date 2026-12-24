@@ -1,10 +1,15 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import { ACTORS, actorLabel } from '../hooks/actors'
-import { PICKUP_MS, addsItem, importLegacy, logRow, overdue, pickedEntry, readRows, recordedEntry, unpicked } from '../hooks/logs'
+import { PICKUP_MS, addsItem, ageOf, importLegacy, logRow, overdue, pickedEntry, readRows, recordedEntry, unpicked } from '../hooks/logs'
 import { addChat, addLogs, addUpdate, create, inject, injectPrevious, logsHint, sections, setTodo } from '../hooks/notes'
 
 const AT = Date.UTC(2026, 9, 29, 1, 12, 43, 512)
+
+test('an age is the largest whole unit, and never negative', () => {
+  const ages = [-5_000, 59_999, 60_000, 3_599_999, 3_600_000, 86_399_999, 86_400_000].map(ms => ageOf(AT, AT + ms))
+  expect(ages).toEqual(['0s', '59s', '1m', '59m', '1h', '23h', '1d'])
+})
 
 describe('actors', () => {
   test('the config names each actor once with a kind and a label, Laya by the models it runs', () => {

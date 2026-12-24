@@ -6,7 +6,6 @@ import {
   bridgeMoves,
   candidates,
   context,
-  cycle,
   cleanLabel,
   clip,
   changeLine,
@@ -137,15 +136,13 @@ describe('todo lines', () => {
     expect(format(parse(body))).toBe('- [ ] one\n- [~] two\n- [x] three\n- [-] four\nnotes by hand\n- [?] odd')
   })
 
-  test('a click moves todo to in-progress to done to declined and back around', () => {
-    expect([cycle('todo'), cycle('in-progress'), cycle('done'), cycle('declined')]).toEqual(['in-progress', 'done', 'declined', 'todo'])
-    expect(withoutIds(cycleItem('- [ ] one\n- [ ] two', keyOf('Two')))).toBe('- [ ] one\n- [~] two')
+  test('a status is set on the item found by its text, whatever the case', () => {
+    expect(withoutIds(cycleItem('- [ ] one\n- [ ] two', keyOf('Two'), () => 'in-progress'))).toBe('- [ ] one\n- [~] two')
   })
 
-  test('- [!] reads and writes back as blocked; a click on a blocked item sets it back to todo', () => {
+  test('- [!] reads and writes back as blocked', () => {
     expect(items('- [!] spawn it').map(item => item.status)).toEqual(['blocked'])
     expect(format(parse('- [!] spawn it'))).toBe('- [!] spawn it')
-    expect(cycle('blocked')).toBe('todo')
   })
 
   test('- [/] reads and writes back as paused with its reason; the reason sits before the id', () => {
@@ -156,11 +153,10 @@ describe('todo lines', () => {
     expect(row(items(body)[0] ?? { status: 'todo', text: '' })).toBe('[/] Ship (paused: waiting on the review slot)')
   })
 
-  test('pausing sets the reason; any later status drops it; a click on a paused item sets it back to todo', () => {
+  test('pausing sets the reason; any later status drops it', () => {
     const paused = withoutIds(cycleItem('- [ ] one\n- [~] two', keyOf('two'), () => 'paused', 'the CI queue is full'))
     expect(paused).toBe('- [ ] one\n- [/] two <!-- paused:the CI queue is full -->')
-    expect(cycle('paused')).toBe('todo')
-    expect(withoutIds(cycleItem(paused, keyOf('two')))).toBe('- [ ] one\n- [ ] two')
+    expect(withoutIds(cycleItem(paused, keyOf('two'), () => 'todo'))).toBe('- [ ] one\n- [ ] two')
   })
 
   test('a reason cannot close its comment: -- is written as a single dash and the text is one line', () => {
@@ -176,7 +172,7 @@ describe('labels', () => {
     expect(second).toEqual({ status: 'todo', text: 'Plain item' })
     expect(format(parse(body))).toBe(body)
     expect(keyOf(first?.text ?? '')).toBe('i want a todo list kept by the plugin: shown live')
-    expect(cycleItem(body, keyOf(first?.text ?? ''))).toContain('- [x] **Todo list in the panel**: I want a todo list kept by the plugin: shown live')
+    expect(cycleItem(body, keyOf(first?.text ?? ''), () => 'done')).toContain('- [x] **Todo list in the panel**: I want a todo list kept by the plugin: shown live')
   })
 
   test('the model reply becomes a label only when it is one short line', () => {
