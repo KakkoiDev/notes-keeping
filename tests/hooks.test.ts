@@ -5,7 +5,7 @@ import { actorLabel } from '../hooks/actors'
 import { nextStatus } from '../hooks/todos'
 import { context, idFor, items, pausedContext, withoutIds } from '../hooks/todo'
 import { isNotesFile, projectName, sections, stamp } from '../hooks/notes'
-import type { Previous } from '../hooks/lists'
+import type { Previous, Todo } from '../hooks/lists'
 import type { Operation, Task } from '../hooks/worklist'
 
 const HOME = '/home/me'
@@ -29,7 +29,7 @@ const cell = (text: string) => `id:${idFor(text, new Set())} ${text}`
 const logsOf = (md: string | undefined) => sections(md ?? '').logs.split('\n').filter(line => line !== '')
 const bare = (text: string | undefined) => withoutIds(text ?? '')
 // The note a reply to text selected in `row` carries in # Chat, the first in that row.
-const anchor = (row: string, agent: string, user: string) => ` <!-- note:${idFor(`${row}\n${agent}\n${user}`, new Set())} row:${row} at:0 -->`
+const anchor = (row: string, note: number) => ` <!-- note:s${note} row:${row} at:0 -->`
 
 type Ask = { lines: { id: string; text: string }[]; statuses: { id: string; text: string }[]; answer: string }
 const BRIDGE = `${ROOT}/config/notes-keeping-bridge`
@@ -122,8 +122,10 @@ function engine(
   // replaceError: when set, every write of the notes file fails with it.
   const mutation = { objectiveError: undefined as string | undefined, replaceError: undefined as string | undefined, objectives: [] as unknown[] }
   const worklist: { tasks: Task[]; requests: Operation[] } = { tasks: [], requests: [] }
-  // What `notes list` and `context --changes` answer, the calls they got, and the stderr they fail with.
-  const previous: { notes: Previous[]; more: boolean; changes: string; calls: string[][]; error: string | undefined } = { notes: [], more: false, changes: '', calls: [], error: undefined }
+  // What `notes list` answers, the calls the store got, and the stderr it fails with: every command, or only the verb in `refused`.
+  const previous: { notes: Previous[]; more: boolean; calls: string[][]; error: string | undefined; refused: string | undefined } = { notes: [], more: false, calls: [], error: undefined, refused: undefined }
+  // The conversation's todos others changed, its count of open todos, its notes and its kept texts, as the store holds them.
+  const held: Held = { todos: [], open: 0, notes: [], kept: [] }
   const ui: Ui = { panes: new Map(), shown: undefined, opened: [], closed: [], status: [], toasts: [], isPlaced: true, isFocusable: true, fills: [], isFillable: true, draft: '', notices: [], copied: [], copyRefused: undefined, rows: {} }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
@@ -160,8 +162,11 @@ function engine(
     }
     if (e.argv[0]?.endsWith('/notes-keeping-lists')) {
       previous.calls.push(e.argv.slice(1))
-      const { notes, more, changes, error } = previous
-      const stdout = e.argv[1] === 'context' ? changes : JSON.stringify({ notes, more })
+      const { notes, more, refused } = previous
+      const error = refused === undefined || e.argv.includes(refused) ? previous.error : undefined
+      const isList = e.argv[1] === 'notes' && e.argv[2] === 'list'
+      const stdout = error !== undefined ? '' : JSON.stringify(isList ? { notes, more } : onHeld(held, e.argv.slice(1)))
+      if (error === undefined && !isList) fs[`${DIR}/.lists/lists.sqlite`] ??= 'a database'
       return { value: { exitCode: error === undefined ? 0 : 1, stdout, stderr: error ?? '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     if (e.argv.at(-1) === '--hook') {
@@ -282,7 +287,48 @@ function engine(
     ui.toasts.push(e.text)
     return { value: undefined }
   })
-  return { clock, git, ui, worklist, mutation, previous }
+  return { clock, git, ui, worklist, mutation, previous, held }
+}
+
+type HeldNote = { id: number; quote: string; text: string; row: string | null; at: number | null; session: string | null; isGone: boolean }
+type Held = { todos: Todo[]; open: number; notes: HeldNote[]; kept: { id: number; text: string; isGone: boolean }[] }
+
+// The commands of bin/notes-keeping-lists the plugin runs on one conversation, against `held`.
+function onHeld(held: Held, args: string[]): unknown {
+  // As the real command: a value that opens with a dash is taken only behind `=`.
+  const option = (name: string) => {
+    const joined = args.find(arg => arg.startsWith(`${name}=`))
+    if (joined !== undefined) return joined.slice(name.length + 1)
+    const value = args.includes(name) ? args[args.indexOf(name) + 1] : undefined
+    if (value?.startsWith('-')) throw new Error(`${name} is ambiguous`)
+    return value ?? null
+  }
+  const waiting = () => held.notes.filter(note => !note.isGone && note.session === option('--session')).map(({ isGone: _, session: __, ...note }) => note)
+  const take = () => {
+    const notes = waiting()
+    for (const note of held.notes) if (note.session === option('--session')) note.isGone = true
+    return notes
+  }
+  const [noun, verb] = args
+  if (noun === 'notes') return { open: held.open, notes: waiting(), kept: held.kept.filter(one => !one.isGone).map(({ id, text }) => ({ id, text })) }
+  if (noun === 'context') return { todos: held.todos.splice(0), notes: take() }
+  if (verb === 'send') return take()
+  if (verb === 'add') {
+    const at = option('--at')
+    const note = { id: held.notes.length + 1, quote: option('--quote') ?? '', text: option('--text') ?? '', row: option('--row'), at: at === null ? null : Number(at), session: option('--session'), isGone: false }
+    held.notes.push(note)
+    return note
+  }
+  if (noun === 'keep' && verb?.startsWith('--text')) {
+    const one = { id: held.kept.length + 1, text: option('--text') ?? '', isGone: false }
+    held.kept.push(one)
+    return one
+  }
+  const one = (noun === 'keep' ? held.kept : held.notes).find(row => row.id === Number(args[2]))
+  if (one === undefined) throw new Error(`the fake store cannot run ${args.join(' ')}`)
+  if (verb === 'edit') one.text = option('--text') ?? ''
+  else one.isGone = verb === 'remove'
+  return { id: one.id }
 }
 
 function run($: Engine, args: string) {
@@ -338,9 +384,9 @@ test('a new Claude session reads the shared worklist before its first prompt, ev
   ])
 })
 
-test('init, objectives, update and important write the session notes file and commit each write', async ($, on) => {
+test('init, objectives and update write the session notes file and commit each write; important keeps a text in the store', async ($, on) => {
   const fs: Fs = {}
-  const { git } = engine(on, fs, {}, () => 'Agent says merge?')
+  const { git, held } = engine(on, fs, {}, () => 'Agent says merge?')
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
 
   expect((await run($, 'init')).text).toBe(`Notes started: ${NOW}`)
@@ -352,6 +398,8 @@ test('init, objectives, update and important write the session notes file and co
   expect((await run($, 'init Via init')).text).toBe(`This session keeps ${NOW}.\nObjectives updated under ## Updates.`)
   await run($, 'important')
   await run($, 'important typed by me')
+  await flush()
+  expect(held.kept.map(one => one.text)).toEqual(['Agent says merge?', 'typed by me'])
 
   const expected =
     [
@@ -380,10 +428,6 @@ test('init, objectives, update and important write the session notes file and co
       '',
       '# Important',
       '',
-      '[AI_AGENT] Agent says merge?',
-      '',
-      '[USER] typed by me',
-      '',
       '# Chat',
       '',
       '# Logs',
@@ -405,8 +449,6 @@ test('init, objectives, update and important write the session notes file and co
     `update: ${FILE}`,
     `update: ${FILE}`,
     `update: ${FILE}`,
-    `important: ${FILE}`,
-    `important: ${FILE}`,
   ])
   expect(git.calls.filter(argv => argv[3] === 'init')).toEqual([['git', '-C', DIR, 'init', '-q']])
   expect(git.calls.some(argv => argv.includes('push'))).toBe(false)
@@ -426,10 +468,10 @@ test('a write with no notes file starts one, tells the user, and never takes the
   const fs: Fs = {}
   const { git, ui } = engine(on, fs, {}, undefined, { text: 'First prompt of the session' })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  expect((await run($, 'important keep me')).text).toBe('Added to # Important.')
+  expect((await run($, 'update keep me')).text).toBe('Objectives set.')
   expect(ui.toasts).toEqual([`Notes started: ${NOW}`])
-  expect(fs[NOW]).toBe(`# Objectives\n\nSessions: ${SESSION}\n\n## Updates\n\n# Important\n\n[USER] keep me\n\n# Chat\n`)
-  expect(commits(git)).toEqual([`init: ${FILE}`, `important: ${FILE}`])
+  expect(fs[NOW]).toContain(`# Objectives\n\nSessions: ${SESSION}\n\nkeep me\n\n## Updates\n`)
+  expect(commits(git)).toEqual([`init: ${FILE}`, `objectives: ${FILE}`])
 })
 
 // $.fs.read rejects on a missing file: a binding to a deleted notes file failed every write, prompt and refresh.
@@ -437,12 +479,12 @@ test('a session bound to a notes file that was deleted starts a new one on its n
   const fs: Fs = {}
   const { ui } = engine(on, fs, { [`session:${SESSION}`]: `${DIR}/2026-10-20-09-00-firstmate-abcdef12.md` })
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  expect((await run($, 'important keep me')).text).toBe('Added to # Important.')
+  expect((await run($, 'update keep me')).text).toBe('Objectives set.')
   expect(ui.toasts).toEqual([`Notes started: ${NOW}`])
-  expect(fs[NOW]).toContain('[USER] keep me')
-  await run($, 'important and me')
-  expect(fs[NOW]).toContain('[USER] and me')
-  expect(ui.toasts).toHaveLength(1)
+  expect(fs[NOW]).toContain('\n\nkeep me\n')
+  await run($, 'update and me')
+  expect(bare(fs[NOW])).toContain('\nand me\n')
+  expect(ui.toasts.filter(text => text.startsWith('Notes started'))).toHaveLength(1)
 })
 
 test('an unknown subcommand names the nearest one; a bare command or a bare objectives prints usage and writes nothing', async ($, on) => {
@@ -540,7 +582,7 @@ test('a queued reply goes out with the next composer Enter, recorded as one turn
     '[AI_AGENT] Shall I merge?\n[USER] Merge it\n\ncarry on',
     'plain',
   ])
-  expect(fs[NOW]?.endsWith(`# Chat\n\n[AI_AGENT] Shall I merge?${anchor('row-1', 'Shall I merge?', 'Merge it')}\n[USER] Merge it\n\n[USER] carry on\n`)).toBe(true)
+  expect(fs[NOW]?.endsWith(`# Chat\n\n[AI_AGENT] Shall I merge?${anchor('row-1', 1)}\n[USER] Merge it\n\n[USER] carry on\n`)).toBe(true)
   expect(ui.status.at(-1)).toBeUndefined()
   expect(commits(git)).toEqual([`init: ${FILE}`, `reply: ${FILE}`])
 })
@@ -1117,10 +1159,10 @@ function hostClose(ui: ReturnType<typeof engine>['ui'], id: string) {
   if (ui.shown === id) ui.shown = ui.panes.keys().next().value
 }
 
-test('a selection opens a focused pane: i keeps it, r queues a reply, x dismisses; each answered text stays down', async ($, on) => {
+test('a selection opens a focused pane: i keeps it, n queues a note, x dismisses; each answered text stays down', async ($, on) => {
   const fs: Fs = { [BOUND]: '# Objectives\n\nPlan\n\n## Updates\n\n# Important\n\n# Chat\n' }
   let selection: string | undefined
-  const { clock, ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => selection)
+  const { clock, ui, held } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => selection)
   engineDraws(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
 
@@ -1131,11 +1173,11 @@ test('a selection opens a focused pane: i keeps it, r queues a reply, x dismisse
   await clock.advance(1200)
   expect(ui.opened).toEqual([{ id: 'notes-keeping-select', focus: true }])
   const first = await $.ui.mount({ ...SELECT_PANE, surface: 'terminal' })
-  expect((await first.find({ key: 'important' }))?.props.hotkey).toBe('i')
+  expect((await first.find({ key: 'keep' }))?.props.hotkey).toBe('i')
   expect((await first.find({ key: 'dismiss' }))?.props.hotkey).toBe('x')
-  expect((await first.find({ key: 'reply-open' }))?.props).toMatchObject({ hotkey: 'r', action: ACTION })
-  await first.press({ key: 'important' })
-  expect(fs[BOUND]).toContain('# Important\n\n[AI_AGENT] Keep this fact\n\n# Chat')
+  expect((await first.find({ key: 'reply-open' }))?.props).toMatchObject({ hotkey: 'n', action: ACTION })
+  await first.press({ key: 'keep' })
+  expect(held.kept.map(one => one.text)).toEqual(['Keep this fact'])
   expect(ui.closed).toEqual(['notes-keeping-select'])
   await clock.advance(1200)
   expect(ui.opened).toHaveLength(1)
@@ -1482,7 +1524,7 @@ test('switching to the Notes tab keeps the Selection pane and both tabs; it clos
 test('the open pane outlives the selection the terminal drops when the dock narrows the transcript', async ($, on) => {
   const fs: Fs = { [BOUND]: NOTES }
   let selection: string | undefined
-  const { clock, ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => selection)
+  const { clock, ui, held } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => selection)
   engineDraws(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
   selection = 'alpha bravo'
@@ -1492,8 +1534,8 @@ test('the open pane outlives the selection the terminal drops when the dock narr
   await clock.advance(1200)
   expect(ui.closed).toEqual([])
   const pane = await $.ui.mount({ ...SELECT_PANE, surface: 'terminal' })
-  await pane.press({ key: 'important' })
-  expect(fs[BOUND]).toContain('[AI_AGENT] alpha bravo')
+  await pane.press({ key: 'keep' })
+  expect(held.kept.map(one => one.text)).toEqual(['alpha bravo'])
   await pane.unmount()
   selection = 'alpha bravo'
   await clock.advance(1200)
@@ -1558,12 +1600,12 @@ test('the reply quotes the text selected, not the text the opened dock reflows u
   await box.unmount()
   await submit($, 'next')
   expect(sent.at(-1)?.text).toBe(`[AI_AGENT] ${PICKED}\n[USER] ok\n\nnext`)
-  expect(fs[BOUND]?.endsWith(`[USER] a\n\n[AI_AGENT] ${PICKED}${anchor('row-1', PICKED, 'ok')}\n[USER] ok\n\n[USER] next\n`)).toBe(true)
+  expect(fs[BOUND]?.endsWith(`[USER] a\n\n[AI_AGENT] ${PICKED}${anchor('row-1', 1)}\n[USER] ok\n\n[USER] next\n`)).toBe(true)
 })
 
 test('with a draft in the prompt the unfocused pane also keeps the text selected through the reflow', async ($, on) => {
   const fs: Fs = { [BOUND]: NOTES }
-  const { clock, ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => (ui.panes.has('notes-keeping-select') ? REFLOWED : PICKED))
+  const { clock, ui, held } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => (ui.panes.has('notes-keeping-select') ? REFLOWED : PICKED))
   ui.isFocusable = false
   engineDraws(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
@@ -1571,9 +1613,9 @@ test('with a draft in the prompt the unfocused pane also keeps the text selected
   await clock.advance(3000)
   expect(ui.opened).toHaveLength(1)
   const menu = await $.ui.mount({ ...SELECT_PANE, surface: 'terminal' })
-  await menu.press({ key: 'important' })
+  await menu.press({ key: 'keep' })
   await menu.unmount()
-  expect(fs[BOUND]).toContain(`[USER] agreed X\n\n[AI_AGENT] ${PICKED}\n\n# Chat`)
+  expect(held.kept.map(one => one.text)).toEqual([PICKED])
 })
 
 test('the text a closed dock leaves under the kept selection does not raise the pane again', async ($, on) => {
@@ -1615,7 +1657,7 @@ test('with a draft in the prompt the pane opens unfocused and stays until answer
 test('the band carries the menu with digit keys only when the pane is not drawn', async ($, on) => {
   const fs: Fs = { [BOUND]: NOTES }
   let selection: string | undefined
-  const { clock, ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => selection)
+  const { clock, ui, held } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => selection)
   engineDraws(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: true })
 
@@ -1632,11 +1674,11 @@ test('the band carries the menu with digit keys only when the pane is not drawn'
   await clock.advance(1200)
   const band = await $.ui.mount({ ...BAND, surface: 'terminal' })
   expect((await band.find({ key: 'reply-open' }))?.props).toMatchObject({ hotkey: '1', action: ACTION })
-  expect((await band.find({ key: 'important' }))?.props.hotkey).toBe('2')
+  expect((await band.find({ key: 'keep' }))?.props.hotkey).toBe('2')
   expect((await band.find({ key: 'dismiss' }))?.props.hotkey).toBe('3')
-  await band.press({ key: 'important' })
-  expect(fs[BOUND]).toContain('[AI_AGENT] narrow terminal')
-  expect(await band.find({ key: 'important' })).toBeUndefined()
+  await band.press({ key: 'keep' })
+  expect(held.kept.map(one => one.text)).toEqual(['narrow terminal'])
+  expect(await band.find({ key: 'keep' })).toBeUndefined()
   await band.unmount()
 })
 
@@ -1945,7 +1987,6 @@ test('the panel opens on the Todos view, t brings it back, and the other views c
     'view:todos',
     'view:paste',
     'view:objectives',
-    'view:important',
     'view:chat',
     'view:queue',
     'view:history',
@@ -1967,13 +2008,13 @@ test('the panel opens on the Todos view, t brings it back, and the other views c
     'item:open',
     'item:pause',
   ])
-  expect(await pane.find({ type: 'Text', text: 't todos, n paste, o objectives (u adds an update there), i important, c chat, q queue, h history, l logs, s send queue, Esc closes' })).toBeDefined()
-  for (const at of ['view:objectives', 'view:important', 'view:chat', 'view:queue', 'view:logs']) {
+  expect(await pane.find({ type: 'Text', text: 't todos, n paste, o objectives (u adds an update there), c chat, q notes and kept texts, h history, l logs, s send queue, Esc closes' })).toBeDefined()
+  for (const at of ['view:objectives', 'view:chat', 'view:queue', 'view:logs']) {
     await pane.press({ key: at })
     expect(await pane.find({ key: 'todo:ship it' })).toBeUndefined()
     expect(await pane.find({ type: 'Text', text: 'Todo' })).toBeUndefined()
   }
-  await pane.press({ key: 'view:important' })
+  await pane.press({ key: 'view:queue' })
   expect(await pane.find({ type: 'Text', text: '[AI_AGENT] a fact' })).toBeDefined()
   expect(await pane.find({ type: 'Text', text: '[USER] hello' })).toBeUndefined()
   await pane.press({ key: 'view:chat' })
@@ -2001,7 +2042,7 @@ test('the queue view lists every queued reply in its own editable field, removes
   await hint.press({ key: 'edit-queue' })
   expect(ui.opened.at(-1)).toEqual({ id: 'notes-keeping', focus: true })
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'view:queue' }))?.props).toMatchObject({ hotkey: 'q', label: 'Queue (2)' })
+  expect((await pane.find({ key: 'view:queue' }))?.props).toMatchObject({ hotkey: 'q', label: 'Notes (2)' })
   expect((await pane.find({ key: 'reply:0' }))?.props).toMatchObject({ value: 'one' })
   expect((await pane.find({ key: 'reply:1' }))?.props).toMatchObject({ value: 'two' })
   await pane.input({ key: 'reply:1', text: 'two, reworded' })
@@ -2017,7 +2058,7 @@ test('the queue view lists every queued reply in its own editable field, removes
   ui.isFillable = true
   await pane.press({ key: 'send' })
   expect(ui.fills.at(-1)).toEqual({ text: '[AI_AGENT] Second question\n[USER] two, reworded', mode: 'insert' })
-  expect(fs[BOUND]).toContain(`[AI_AGENT] Second question${anchor('row-1', 'Second question', 'two')}\n[USER] two, reworded`)
+  expect(fs[BOUND]).toContain(`[AI_AGENT] Second question${anchor('row-1', 2)}\n[USER] two, reworded`)
   expect(await pane.find({ type: 'Text', text: 'No replies queued.' })).toBeDefined()
   expect(await hint.find({ key: 'send-queue' })).toBeUndefined()
   await hint.unmount()
@@ -2062,7 +2103,7 @@ test('the replies command opens the panel at the queue view', async ($, on) => {
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
   expect(await pane.find({ key: 'reply:0' })).toBeDefined()
   expect((await run($, '')).text).toContain('open the panel at the queue: every reply editable')
-  expect((await run($, '')).text).toContain('t todos, o objectives (u update, e editor), i important, c chat, q queue, h history, l logs, s send queue')
+  expect((await run($, '')).text).toContain('t todos, o objectives (u update, e editor), c chat, q notes and kept texts, h history, l logs, s send queue')
   await pane.unmount()
 })
 
@@ -2119,7 +2160,7 @@ test('a selection pane the terminal cannot seat says why once and names the bar 
   selection = 'first pick'
   await clock.advance(1200)
   const told = () => ui.toasts.filter(text => text.startsWith('The selection panel'))
-  expect(told()).toEqual(['The selection panel waits for a wider terminal (narrow); use the bar above the prompt: 1 Reply, 2 Important, 3 Dismiss.'])
+  expect(told()).toEqual(['The selection panel waits for a wider terminal (narrow); use the bar above the prompt: 1 Note, 2 Keep, 3 Dismiss.'])
   selection = undefined
   await clock.advance(1200)
   selection = 'second pick'
@@ -3990,7 +4031,7 @@ test('a reply moved into the prompt with s keeps its anchor in # Chat', async ($
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
   await pane.press({ key: 'send' })
   await pane.unmount()
-  expect(sections(fs[BOUND] ?? '').chat).toBe(`[AI_AGENT] brown fox${anchor('row-1', 'brown fox', 'Too slow')}\n[USER] Too slow`)
+  expect(sections(fs[BOUND] ?? '').chat).toBe(`[AI_AGENT] brown fox${anchor('row-1', 1)}\n[USER] Too slow`)
 })
 
 // A fleet row as `bridge fleet` prints it.
@@ -4480,7 +4521,7 @@ test('a command missing what it needs says so and writes nothing: reply with no 
   expect(commits(git)).toEqual([])
   expect((await run($, 'replies')).text).toBeUndefined()
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  expect((await pane.find({ key: 'view:queue' }))?.props).toMatchObject({ label: 'Queue (0)' })
+  expect((await pane.find({ key: 'view:queue' }))?.props).toMatchObject({ label: 'Notes (0)' })
   await pane.unmount()
 })
 
@@ -4542,7 +4583,7 @@ test('send with a prompt box that refuses the fill keeps every reply queued and 
   await pane.press({ key: 'send' })
   expect(ui.toasts).toContain('The prompt box cannot take the replies now; they stay queued.')
   expect((await pane.find({ key: 'reply:0' }))?.props).toMatchObject({ value: 'one' })
-  expect((await pane.find({ key: 'view:queue' }))?.props).toMatchObject({ label: 'Queue (1)' })
+  expect((await pane.find({ key: 'view:queue' }))?.props).toMatchObject({ label: 'Notes (1)' })
   expect(sections(fs[BOUND] ?? '').chat).not.toContain('Question one')
   await pane.unmount()
 })
@@ -4656,15 +4697,14 @@ const LISTS = { [`${DIR}/.lists/lists.sqlite`]: 'a database' }
 
 test('each message carries what others changed in the todo list, once', async ($, on) => {
   const sent = submitting(on)
-  const { previous } = engine(on, { ...LISTS })
-  previous.changes = 'abc1234  done  Write the guide\n'
+  const { previous, held } = engine(on, { ...LISTS })
+  held.todos.push({ id: 'abc1234', title: 'Write the guide', detail: null, state: 'done', reason: null })
   await submit($, 'one')
-  previous.changes = ''
   await submit($, 'nothing changed')
   await $.prompt.submit({ text: 'meta', wait: false, isMeta: true, origin: { kind: 'composer' } })
   // A turn Claude Code starts by itself must not take the notes that wait for the user's next message.
   await $.prompt.submit({ text: 'a task ended', wait: false, origin: { kind: 'task-notification' } })
-  expect(previous.calls).toEqual(Array(2).fill(['context', '--changes', '--session', SESSION]))
+  expect(previous.calls).toEqual(Array(2).fill(['context', '--changes', '--json', '--session', SESSION]))
   const [one, quiet, meta] = sent.map(row => row.context?.join('\n') ?? '')
   expect(one).toContain('abc1234  done  Write the guide')
   expect([quiet, meta]).toEqual(['', ''])
@@ -4698,4 +4738,102 @@ test('an agent may not act as the human in a notes-keeping command, nor open the
     'notes-keeping todo add --title "Ask a human"',
     'grep -rn "as human" docs',
   ]) expect([command, await denied(command)]).toEqual([command, false])
+})
+
+test('the Notes view lists the waiting notes and the kept texts of the store; remove takes one out, u puts it back', async ($, on) => {
+  const { held, ui, clock } = engine(on, { ...LISTS, [BOUND]: NOTES }, { [`session:${SESSION}`]: BOUND })
+  engineDraws(on)
+  held.open = 12
+  held.notes.push({ id: 1, quote: 'CSV', text: 'or JSON?', row: null, at: null, session: SESSION, isGone: false })
+  held.kept.push({ id: 1, text: 'Deploys run from main only.', isGone: false })
+  await $.session.start(START)
+  expect(ui.status.at(-1)).toBe('notes: 12 open · 1 reply queued, sent with your next message. Ctrl+q: edit, remove, send')
+  await run($, 'replies')
+  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
+  expect((await pane.find({ key: 'reply:0' }))?.props).toMatchObject({ value: 'or JSON?' })
+  expect(await pane.find({ type: 'Text', text: 'Deploys run from main only.' })).toBeDefined()
+  // What the notes file already holds stays readable.
+  expect(await pane.find({ type: 'Text', text: '[USER] agreed X' })).toBeDefined()
+  expect(await pane.find({ key: 'undo' })).toBeUndefined()
+
+  await pane.press({ key: 'drop:1' })
+  expect(await pane.find({ type: 'Text', text: 'Deploys run from main only.' })).toBeUndefined()
+  expect((await pane.find({ key: 'undo' }))?.props.hotkey).toBe('u')
+  await pane.press({ key: 'undo' })
+  expect(await pane.find({ type: 'Text', text: 'Deploys run from main only.' })).toBeDefined()
+
+  await pane.press({ key: 'remove:0' })
+  expect(ui.status.at(-1)).toBe('notes: 12 open')
+  await pane.press({ key: 'undo' })
+  await pane.input({ key: 'reply:0', text: 'JSON please' })
+  expect(held.notes[0]).toMatchObject({ text: 'JSON please', isGone: false })
+
+  // One added from elsewhere shows while the view is open.
+  held.notes.push({ id: 2, quote: 'from tmux', text: 'why?', row: null, at: null, session: SESSION, isGone: false })
+  await clock.advance(5_000)
+  expect((await pane.find({ key: 'reply:1' }))?.props).toMatchObject({ value: 'why?' })
+  await pane.unmount()
+})
+
+test('a waiting note of the store goes out in the text of the next message, from the terminal or the phone', async ($, on) => {
+  const sent = submitting(on)
+  const { held } = engine(on, { ...LISTS })
+  const note = (id: number) => ({ id, quote: 'CSV', text: 'or JSON?', row: null, at: null, session: SESSION, isGone: false })
+  held.notes.push(note(1))
+  await $.prompt.submit({ text: 'a task ended', wait: false, origin: { kind: 'task-notification' } })
+  await submit($, 'one')
+  held.notes.push(note(2))
+  await $.prompt.submit({ text: 'two', wait: false, origin: { kind: 'bridge' } })
+  await submit($, 'three')
+  const quoted = '[AI_AGENT] CSV\n[USER] or JSON?\n\n'
+  expect(sent.map(row => row.text)).toEqual(['a task ended', `${quoted}one`, `${quoted}two`, 'three'])
+})
+
+test('a bullet of a reply can be noted and kept', async ($, on) => {
+  const { held, ui } = engine(on, {}, {}, () => '- use CSV')
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
+  await run($, 'reply -1 from me')
+  await run($, 'important')
+  expect(held.notes).toMatchObject([{ quote: '- use CSV', text: '-1 from me' }])
+  expect(held.kept).toMatchObject([{ text: '- use CSV' }])
+  expect(ui.toasts).toEqual([])
+})
+
+test('replies the prompt box refuses still go out with the next message when the store cannot take them back', async ($, on) => {
+  const sent = submitting(on)
+  const { previous, ui } = engine(on, { [BOUND]: NOTES }, { [`session:${SESSION}`]: BOUND }, () => 'Question one')
+  engineDraws(on)
+  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
+  await run($, 'reply one')
+  ui.isFillable = false
+  previous.error = 'notes-keeping: database is locked'
+  previous.refused = 'restore'
+  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
+  await pane.press({ key: 'view:queue' })
+  await pane.press({ key: 'send' })
+  await pane.unmount()
+  await submit($, 'go')
+  expect(sent.at(-1)?.text).toBe('[AI_AGENT] Question one\n[USER] one\n\ngo')
+})
+
+test('when the store refuses, a reply still goes out with the next message and a text to keep stays selected', async ($, on) => {
+  let selection = 'Question one'
+  const sent = submitting(on)
+  const { previous, ui, clock } = engine(on, {}, {}, () => selection)
+  engineDraws(on)
+  await $.session.start(START)
+  previous.error = 'notes-keeping: database is locked'
+  await run($, 'reply my words')
+  expect(ui.toasts.at(-1)).toBe('The reply is queued, but only until this session ends: database is locked')
+  await submit($, 'go')
+  expect(sent.at(-1)?.text).toBe('[AI_AGENT] Question one\n[USER] my words\n\ngo')
+
+  await clock.advance(1200)
+  selection = 'Keep this'
+  await clock.advance(1200)
+  const menu = await $.ui.mount({ ...SELECT_PANE, surface: 'terminal' })
+  await menu.press({ key: 'keep' })
+  expect(ui.toasts.at(-1)).toBe('Not kept: database is locked')
+  expect(await menu.find({ key: 'keep' })).toBeDefined()
+  await menu.unmount()
 })

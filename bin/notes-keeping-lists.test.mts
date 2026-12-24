@@ -402,6 +402,57 @@ test('a conversation that holds only a waiting note is offered, under the text o
   expect(listed(f, { cwd, session: 'now' })).toMatchObject([{ title: 'or JSON?', open: 0, kept: 0, waiting: 1 }])
 })
 
+test('notes show lists what waits and what is kept; the human edits, removes and restores it, an agent may not', () => {
+  const f = fixture()
+  const here = { cwd: f.dir('app'), session: 's1' }
+  f.json(here, 'todo', 'add', '--title', 'Write the guide')
+  const note = f.json(here, 'note', 'add', '--quote', 'CSV', '--text', 'or JSON?', '--row', 'row-1', '--at', '2')
+  const kept = f.json(here, 'keep', '--text', 'Deploys run from main only.')
+  const held = () => f.json(here, 'notes', 'show')
+  expect(held()).toEqual({ open: 1, notes: [{ id: note.id, quote: 'CSV', text: 'or JSON?', row: 'row-1', at: 2 }], kept: [{ id: kept.id, text: 'Deploys run from main only.' }] })
+  expect(f.run(here, 'notes', 'show').out).toBe(`Open todos: 1\nNotes waiting: 1\n${note.id}  "CSV" -> or JSON?\nKept texts: 1\n${kept.id}  Deploys run from main only.\n`)
+
+  const change = [['note', 'edit', `${note.id}`, '--text', 'x'], ['note', 'remove', `${note.id}`], ['note', 'restore', `${note.id}`], ['keep', 'remove', `${kept.id}`], ['keep', 'restore', `${kept.id}`]]
+  for (const args of change) {
+    const refused = f.run(here, ...args, '--as', 'agent:pi')
+    expect([refused.code, refused.err]).toEqual([1, 'notes-keeping: only the user changes or removes a note or a kept text\n'])
+  }
+  f.json(here, 'note', 'edit', `${note.id}`, '--text', 'JSON please')
+  expect(held().notes[0].text).toBe('JSON please')
+  f.json(here, 'note', 'remove', `${note.id}`)
+  f.json(here, 'keep', 'remove', `${kept.id}`)
+  expect(held()).toEqual({ open: 1, notes: [], kept: [] })
+  expect(f.run(here, 'context', '--full').out).not.toContain('Deploys run')
+  expect(f.run(here, 'context', '--changes').out).toBe('')
+  f.json(here, 'note', 'restore', `${note.id}`)
+  f.json(here, 'keep', 'restore', `${kept.id}`)
+  expect([held().notes.length, held().kept.length]).toEqual([1, 1])
+  expect(f.run(here, 'note', 'remove', '99').err).toContain('no note has the id 99')
+})
+
+test('note send hands the waiting notes over once; restore puts one back; a sent note is not edited', () => {
+  const f = fixture()
+  const here = { cwd: f.dir('app'), session: 's1' }
+  const { id } = f.json(here, 'note', 'add', '--quote', 'CSV', '--text', 'or JSON?')
+  expect(f.json(here, 'note', 'send')).toMatchObject([{ id, quote: 'CSV', text: 'or JSON?', row: null, at: null }])
+  expect(f.json(here, 'note', 'send')).toEqual([])
+  expect(f.run(here, 'note', 'edit', `${id}`, '--text', 'x').err).toContain(`note ${id} is already sent`)
+  f.json(here, 'note', 'restore', `${id}`)
+  expect(f.json(here, 'context', '--changes')).toMatchObject({ todos: [], notes: [{ id }] })
+  expect(f.json(here, 'note', 'send')).toEqual([])
+})
+
+test('a note on a very long text goes out with the start of that text', () => {
+  const f = fixture()
+  const here = { cwd: f.dir('app'), session: 's1' }
+  f.json(here, 'note', 'add', '--quote', 'q'.repeat(20_000), '--text', 'too long')
+  const { out } = f.run(here, 'context', '--changes')
+  expect(out.length).toBeLessThan(10_000)
+  expect(out).toContain(`${'q'.repeat(3998)}...\ntoo long`)
+  f.json(here, 'note', 'add', '--quote', 'q\n'.repeat(4000), '--text', 'x'.repeat(4000))
+  expect(f.run(here, 'context', '--changes').out).toContain('x'.repeat(4000))
+})
+
 test('an empty or oversized note or kept text is refused', () => {
   const f = fixture()
   const here = { cwd: f.dir('app'), session: 's1' }

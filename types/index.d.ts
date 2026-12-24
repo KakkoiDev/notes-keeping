@@ -22,14 +22,17 @@ export type Note = { id: string; row: string; at: number }
 
 // pasted: agent holds text the captain pasted (from source, when named) and user the notes taken on it; whole, when agent
 // is a part of it, holds the whole pasted text.
-export type Pair = { agent: string; user: string; note?: Note; pasted?: { source?: string; whole?: string } }
+// saved: its id in the store of notes; without one it lives only as long as this process.
+export type Pair = { agent: string; user: string; saved?: number; note?: Note; pasted?: { source?: string; whole?: string } }
 
 export type ChatNote = Note & { agent: string; user: string }
 
 // item: one todo item whole, opened from the Todos view; note: one reply, opened from its mark in the transcript; work:
 // the firstmate fleet, work-item one row of it whole, and work-report that row's report read in the pane; paste: text the
 // captain pasted, to select parts of and note.
-export type View = 'paste' | 'todos' | 'objectives' | 'important' | 'chat' | 'queue' | 'history' | 'logs' | 'item' | 'note' | 'work' | 'work-item' | 'work-report'
+export type Kept = { id: number; text: string }
+
+export type View = 'paste' | 'todos' | 'objectives' | 'chat' | 'queue' | 'history' | 'logs' | 'item' | 'note' | 'work' | 'work-item' | 'work-report'
 
 // The note the History view shows whole (preview) or is about to attach (confirm).
 export type Opened = { name: string; step: 'preview' | 'confirm' }
@@ -81,6 +84,8 @@ declare module 'claude-code' {
       select: Select | null
       handled: string
       queue: Pair[]
+      kept: Kept[]
+      removed: { noun: 'note' | 'keep'; id: number } | null
       editing: boolean
       draft: string
       pasteText: string
