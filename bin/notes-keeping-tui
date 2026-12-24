@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -14,16 +15,16 @@ import stat
 import subprocess
 import sys
 import termios
-import textwrap
 import time
 import tty
 import unicodedata
 import uuid
 from pathlib import Path
-from typing import Any, Callable, NoReturn
+from typing import Any, Callable, Iterator, NoReturn
 
 MAX_BODY = 256 * 1024
 STAMP_SECONDS = 30
+GOES_OUT = "goes out with your next message"
 
 
 def die(message: str, code: int = 2) -> NoReturn:
@@ -259,14 +260,21 @@ def stamped_selection(target: dict[str, str], stamp_path: Path) -> bytes | None:
     return None
 
 
+def popup_size(columns: int | None, rows: int | None) -> tuple[str, str]:
+    """The width and height of a popup, border included, on a screen of that size."""
+    width = "90%" if columns is not None and columns < 100 else "70%"
+    return width, "50%" if rows is None else str(min(rows, max(16, rows // 2)))
+
+
 def open_popup(server: str, pane: str, args: Callable[[str], list[str]]) -> None:
     """Runs this script in a popup over the pane, with the arguments made from the name of the pane's conversation."""
-    shown = tmux(server, "display-message", "-p", "-t", pane, "#{pane_current_path}\t#{@notes-keeping-session}")
+    shown = tmux(server, "display-message", "-p", "-t", pane, "#{pane_current_path}\t#{@notes-keeping-session}\t#{client_width}\t#{client_height}")
     if shown.returncode != 0:
         raise ValueError("source tmux pane no longer exists")
-    cwd, session = shown.stdout.decode().rstrip("\n").split("\t")
+    cwd, session, columns, rows = shown.stdout.decode().rstrip("\n").split("\t")
+    width, height = popup_size(int(columns), int(rows)) if columns and rows else popup_size(None, None)
     command = shlex.join([sys.executable, str(Path(__file__).resolve()), *args(session)])
-    opened = tmux(server, "display-popup", "-EE", "-t", pane, "-d", cwd, "-w", "70%", "-h", "50%", "-T", "notes-keeping", command)
+    opened = tmux(server, "display-popup", "-EE", "-t", pane, "-d", cwd, "-w", width, "-h", height, "-T", "notes-keeping", command)
     if opened.returncode != 0:
         raise ValueError(opened.stderr.decode(errors="replace").strip() or "popup could not open")
 
@@ -313,66 +321,124 @@ def store_command(session: str, *args: str) -> tuple[bool, str]:
     return done.returncode == 0, said.removeprefix("notes-keeping: ")
 
 
+TAB = " " * 4
+
+
 def conversation(session: str) -> str:
     return "this pane's conversation" if session else sanitized(f"the newest conversation of {Path.cwd().name}")
 
 
+def width_of(char: str) -> int:
+    """The columns a character takes: a wide one two, a mark on another one none."""
+    if char == "\t":
+        return len(TAB)
+    if unicodedata.category(char) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in "WF" else 1
+
+
 def fit(text: str, width: int) -> str:
-    """One line of the text, cut to the width; a wide character takes two columns."""
+    """One line of the text, cut to the width."""
     line = " ".join(sanitized(text).split())
     used = 0
     for index, char in enumerate(line):
-        used += 2 if unicodedata.east_asian_width(char) in "WF" else 0 if unicodedata.combining(char) else 1
+        used += width_of(char)
         if used > width:
             return line[:max(0, index - 3)] + "..."
     return line
 
 
-def list_popup(session: str) -> None:
-    """The waiting notes and the kept texts of a conversation, to remove and restore."""
-    cursor = 0
-    removed: list[tuple[str, str]] = []
-    message = ""
-    entries: list[tuple[str, dict[str, Any]]] | None = None
-    held: dict[str, Any] = {}
-    restored: tuple[str, str] | None = None
+def bold(text: str) -> str:
+    return f"\x1b[1m{text}\x1b[0m"
+
+
+def dim(text: str) -> str:
+    return f"\x1b[2m{text}\x1b[0m"
+
+
+def inverse(text: str) -> str:
+    return f"\x1b[7m{text}\x1b[0m"
+
+
+def key_line(*keys: tuple[str, str]) -> str:
+    return "   ".join(f"{bold(key)} {does}" for key, does in keys)
+
+
+def draw(lines: list[str]) -> None:
+    print("\x1b[2J\x1b[H" + "\r\n".join(lines), end="", flush=True)
+
+
+@contextlib.contextmanager
+def raw_screen() -> Iterator[None]:
+    """Keys arrive one by one, a pasted text between two marks, and the terminal's own cursor is hidden."""
     old = termios.tcgetattr(sys.stdin.fileno())
     try:
         tty.setraw(sys.stdin.fileno())
+        print("\x1b[?2004h\x1b[?25l", end="", flush=True)
+        yield
+    finally:
+        print("\x1b[?2004l\x1b[?25h", end="", flush=True)
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old)
+
+
+def read_held(session: str) -> dict[str, Any]:
+    shown = run_store(session, "notes", "show", "--json")
+    if shown.returncode != 0:
+        raise ValueError(shown.stderr.strip().split("\n")[0].removeprefix("notes-keeping: "))
+    return json.loads(shown.stdout)
+
+
+def note_target(session: str, held: dict[str, Any]) -> str:
+    """The conversation a note is for: by its title, and as a guess where the pane names none."""
+    if not held["title"]:
+        return conversation(session)
+    return held["title"] if session else f"{held['title']} ({conversation(session)})"
+
+
+def list_popup(session: str) -> None:
+    """The waiting notes and the kept texts of a conversation, to edit, remove and restore."""
+    cursor = 0
+    removed: list[tuple[str, str]] = []
+    message = problem = ""
+    entries: list[tuple[str, dict[str, Any]]] | None = None
+    held: dict[str, Any] = {}
+    restored: tuple[str, str] | None = None
+    with raw_screen():
         while True:
             # Read again only after a change, so that a key acts on the entry that was drawn.
             if entries is None:
-                shown = run_store(session, "notes", "show", "--json")
-                if shown.returncode != 0:
-                    raise ValueError(shown.stderr.strip().split("\n")[0].removeprefix("notes-keeping: "))
-                held = json.loads(shown.stdout)
+                held = read_held(session)
                 entries = [("note", note) for note in held["notes"]] + [("keep", kept) for kept in held["kept"]]
                 cursor = next((index for index, (kind, entry) in enumerate(entries) if (kind, str(entry["id"])) == restored), cursor)
                 restored = None
             cursor = max(0, min(cursor, len(entries) - 1))
-            draw_list(session, held, entries, cursor, message)
-            message = ""
+            draw_list(session, held, entries, cursor, message, bool(removed), problem)
+            message = problem = ""
             key = read_key()
             if key in ("\x1b", "q", "\x03"):
                 return
-            if key in ("j", "\x1b[B", "\x1bOB"):
+            if key in ("j", DOWN, "\x1bOB"):
                 cursor += 1
-            elif key in ("k", "\x1b[A", "\x1bOA"):
+            elif key in ("k", UP, "\x1bOA"):
                 cursor -= 1
+            elif key == "e" and entries and entries[cursor][0] == "note":
+                note = entries[cursor][1]
+                message = edit_note(note_target(session, held), note["quote"], note["text"],
+                                    lambda text: store_command(session, "note", "edit", str(note["id"]), f"--text={text}")) or ""
+                entries = None
             elif key == "x" and entries:
                 kind, entry = entries[cursor]
-                done, message = store_command(session, kind, "remove", str(entry["id"]))
+                done, said = store_command(session, kind, "remove", str(entry["id"]))
                 if done:
                     removed.append((kind, str(entry["id"])))
-                    message = "Removed."
+                message, problem = ("Removed.", "") if done else ("", said)
                 entries = None
             elif key == "u" and removed:
-                done, message = store_command(session, removed[-1][0], "restore", removed[-1][1])
+                done, said = store_command(session, removed[-1][0], "restore", removed[-1][1])
                 if done:
                     restored = removed.pop()
+                message, problem = (said, "") if done else ("", said)
                 entries = None
-    finally:
-        termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old)
 
 
 def visible(blocks: list[tuple[str, list[str]]], selected: int, height: int) -> list[str]:
@@ -397,61 +463,70 @@ def visible(blocks: list[tuple[str, list[str]]], selected: int, height: int) -> 
         counts = [f"{kinds.count(kind)} {name}{'' if kinds.count(kind) == 1 else 's'}" for kind, name in (("note", "note"), ("keep", "kept text")) if kind in kinds]
         if counts:
             left_out.append(f"{', '.join(counts)} {side}")
-    return [*lines, f"  ... {', '.join(left_out)}"] if left_out else lines
+    return [*lines, "  " + dim(f"... {', '.join(left_out)}")] if left_out else lines
 
 
-def draw_list(session: str, held: dict[str, Any], entries: list[tuple[str, dict[str, Any]]], cursor: int, message: str) -> None:
+def draw_list(session: str, held: dict[str, Any], entries: list[tuple[str, dict[str, Any]]], cursor: int, message: str, can_undo: bool, problem: str) -> None:
     size = shutil.get_terminal_size()
     waiting, todos = len(held["notes"]), held["open"]
+    goes_out = "" if waiting == 0 else "  " + dim(GOES_OUT if waiting == 1 else GOES_OUT.replace("goes", "go", 1))
     # A title is in one block with the first entry under it, so that neither shows without the other.
     blocks: list[tuple[str, list[str]]] = []
     selected = 0
-    for kind, title, empty in (("note", "NOTES WAITING", "No note waits."), ("keep", "KEPT", "Nothing kept.")):
+    for kind, title, empty in (("note", bold(f"Notes waiting ({waiting})") + goes_out, "No note waits."), ("keep", bold(f"Kept ({len(held['kept'])})"), "Nothing kept.")):
         head = ["", title] if blocks else [title]
         own = [(index, entry) for index, (found, entry) in enumerate(entries) if found == kind]
-        for index, entry in own or [(-1, {"text": empty})]:
-            start, end = ("\x1b[7m", "\x1b[0m") if index == cursor else ("", "")
+        for index, entry in own:
+            text = fit(entry["text"], size.columns - 3)
+            rows = [inverse(f"> {text}") if index == cursor else f"  {text}"]
             if index == cursor:
                 selected = len(blocks)
-            texts = [f'"{entry["quote"]}"', f'  -> {entry["text"].strip()}'] if kind == "note" and index >= 0 else [entry["text"]]
-            rows = [f"  {start}{'  ' if text.startswith('  ') else ''}{fit(text, size.columns - 6)}{end}" for text in texts]
-            blocks.append((kind if own else "", [*head, *rows]))
+                if kind == "note":
+                    rows.append("    " + dim(f'on "{fit(entry["quote"], size.columns - 10)}"'))
+            blocks.append((kind, [*head, *rows]))
             head = []
-    height = max(2, size.lines - 6)
-    lines = [*visible(blocks, selected, height), ""][:height]
-    count = f"{todos} open todo{'' if todos == 1 else 's'}, {waiting} note{'' if waiting == 1 else 's'} waiting"
-    shown = [fit(f"For {conversation(session)}", size.columns - 1), count, "", *lines, fit(message, size.columns - 1)]
-    print("\x1b[2J\x1b[H" + "\r\n".join([*shown, "x Remove   u Undo   Up/Down Move   Esc Close"]), end="", flush=True)
+        if not own:
+            blocks.append(("", [*head, "  " + dim(empty)]))
+    height = max(2, size.lines - 3)
+    lines = visible(blocks, selected, height)
+    count = f"{todos} open todo{'' if todos == 1 else 's'}" if todos else ""
+    about = ", ".join(part for part in (count, "" if session else conversation(session)) if part)
+    below = fit(problem, size.columns - 1) or (dim(fit(about, size.columns - 1)) if about else "")
+    keys = [
+        *([("u", "Undo")] if can_undo else []),
+        *([("e", "Edit")] if entries and entries[cursor][0] == "note" else []),
+        *([("x", "Remove")] if entries else []),
+        *([("Up/Down", "Move")] if entries and not can_undo else []),
+        ("Esc", "Close"),
+    ]
+    draw([*lines, *[""] * (height - len(lines)), "", below, (f"{message}  " if message else "") + key_line(*keys)])
 
 
 def pick_popup(server: str, pane: str, session: str, path: str) -> None:
     text = Path(path).read_text(encoding="utf-8")
     Path(path).unlink()
-    note = message = ""
-    old = termios.tcgetattr(sys.stdin.fileno())
-    try:
-        tty.setraw(sys.stdin.fileno())
+    problem = ""
+    with raw_screen():
         while True:
-            print(f"\x1b[2J\x1b[HFor {conversation(session)}\r\n\r")
-            print_quote(text)
-            print(f"\r\n{sanitized(message)}\r\nn Note   i Keep   Esc Cancel", end="", flush=True)
+            draw([f"For {conversation(session)}", "", *quote_lines(text), "", sanitized(problem),
+                  key_line(("n", "Note"), ("i", "Keep"), ("Esc", "Cancel"))])
             key = read_key()
-            if key in ("\x1b", "\x03", "q"):
+            if key in ("\x1b", "\x03"):
                 return
             if key == "n":
-                note = edit_draft(note, "Note", quote=text, label="Your note")
-                if not note:
+                message = edit_note(note_target(session, read_held(session)), text, "",
+                                    lambda note: store_command(session, "note", "add", f"--quote={text}", f"--text={note}"))
+                if message is None:
                     continue
-                saved, message = store_command(session, "note", "add", f"--quote={text}", f"--text={note}")
             elif key == "i":
                 saved, message = store_command(session, "keep", f"--text={text}")
+                if not saved:
+                    problem = message
+                    continue
             else:
                 continue
-            if saved:
-                pane_message(server, pane, message)
-                return
-    finally:
-        termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old)
+            pane_message(server, pane, message)
+            return
 
 
 def capture(server: str, pane: str) -> None:
@@ -504,45 +579,138 @@ def read_key() -> str:
     return first.decode("utf-8", errors="ignore")
 
 
-def print_quote(quote: str) -> None:
-    size = shutil.get_terminal_size()
-    wrapper = textwrap.TextWrapper(width=max(1, size.columns - 2))
-    lines = []
-    for line in sanitized(quote).split("\n"):
-        lines.extend(wrapper.wrap(line) or [""])
-    limit = max(1, min(8, size.lines // 3))
-    print("Selected text\r")
-    print("\r\n".join(lines[:limit]), end="\r\n")
-    if len(lines) > limit:
-        print("(Preview only. The full selection will be used.)\r")
+def has_input() -> bool:
+    return bool(select.select([sys.stdin], [], [], 0)[0])
 
 
-def edit_draft(text: str, title: str, *, quote: str, label: str) -> str:
-    edited = list(text)
-    print(f"\x1b[2J\x1b[H{title} (in memory only). Ctrl+S keeps edits; Esc asks before abandoning them.\r\n\r")
-    print_quote(quote)
-    print(f"\r\n{label}\r")
-    print(sanitized(text), end="", flush=True)
-    while True:
-        char = read_key()
-        if char == "\x13":
-            return "".join(edited).strip()
-        if char == "\x1b":
-            print("\r\nAbandon these draft edits? [y/N]: ", end="", flush=True)
-            if read_key().lower() == "y":
-                return text
-            print("\r\nContinuing edit.\r\n", end="", flush=True)
+def rows_of(text: list[str], width: int) -> list[tuple[int, int]]:
+    """Where each row of the text starts and ends, broken at line ends and at the width."""
+    rows = []
+    start = used = 0
+    for index, char in enumerate(text):
+        if char == "\n":
+            rows.append((start, index))
+            start, used = index + 1, 0
             continue
-        if char in ("\x7f", "\b"):
-            if edited:
-                edited.pop()
-                print("\b \b", end="", flush=True)
-        elif char in ("\r", "\n"):
-            edited.append("\n")
-            print("\r\n", end="", flush=True)
-        elif char.isprintable() or char == "\t":
-            edited.append(char)
-            print(char, end="", flush=True)
+        if used + width_of(char) > width:
+            rows.append((start, index))
+            start, used = index, 0
+        used += width_of(char)
+    return [*rows, (start, len(text))]
+
+
+def quote_lines(quote: str) -> list[str]:
+    size = shutil.get_terminal_size()
+    text = list(f'"{sanitized(quote)}"')
+    rows = rows_of(text, max(2, size.columns - 1))
+    limit = max(1, min(8, size.lines // 3))
+    lines = [dim("".join(text[start:end]).replace("\t", TAB)) for start, end in rows[:limit]]
+    return lines if len(rows) <= limit else [*lines, "(Preview only. The full selection will be used.)"]
+
+
+UP, DOWN, RIGHT, LEFT = "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D"
+HOME, END = ("\x1b[H", "\x1bOH", "\x1b[1~"), ("\x1b[F", "\x1bOF", "\x1b[4~")
+PASTE, PASTE_END = "\x1b[200~", "\x1b[201~"
+
+
+def moved(text: list[str], cursor: int, key: str, width: int) -> int:
+    """Where a key of the arrows, Home or End takes the cursor."""
+    if key in (LEFT, "\x1bOD"):
+        cursor = max(0, cursor - 1)
+        while cursor > 0 and width_of(text[cursor]) == 0:
+            cursor -= 1
+        return cursor
+    if key in (RIGHT, "\x1bOC"):
+        cursor = min(len(text), cursor + 1)
+        while cursor < len(text) and width_of(text[cursor]) == 0:
+            cursor += 1
+        return cursor
+    rows = rows_of(text, width)
+    row = max(index for index, (start, _) in enumerate(rows) if start <= cursor)
+    start, end = rows[row]
+    # The end of a row that goes on in the next one is the place before its last character.
+    if key in HOME:
+        return start
+    if key in END:
+        return end if row + 1 == len(rows) or rows[row + 1][0] > end else end - 1
+    if key not in (UP, "\x1bOA", DOWN, "\x1bOB"):
+        return cursor
+    to = row - 1 if key in (UP, "\x1bOA") else row + 1
+    if not 0 <= to < len(rows):
+        return cursor
+    column = sum(width_of(char) for char in text[start:cursor])
+    at, end = rows[to]
+    last = end if to + 1 == len(rows) or rows[to + 1][0] > end else end - 1
+    while at < last and column >= width_of(text[at]):
+        column -= width_of(text[at])
+        at += 1
+    return at
+
+
+def draw_note(title: str, quote: str, text: list[str], cursor: int, top: int, below: str, keys: str) -> int:
+    """Draws the note as it would be saved. Answers the first row of the text on the screen, from the one before."""
+    size = shutil.get_terminal_size()
+    width, height = max(2, size.columns - 1), max(1, size.lines - 6)
+    rows = rows_of(text, width)
+    current = max(index for index, (start, _) in enumerate(rows) if start <= cursor)
+    top = max(current - height + 1, min(top, current))
+    lines = []
+    for index, (start, end) in enumerate(rows[top:top + height], top):
+        row = "".join(text[start:end])
+        if index == current:
+            after = cursor + 1
+            while after < end and width_of(text[after]) == 0:
+                after += 1
+            under = "".join(text[cursor:after]) if cursor < end else " "
+            row = f"{''.join(text[start:cursor])}{inverse(under)}{''.join(text[after:end])}"
+        lines.append(row.replace("\t", TAB))
+    draw([f"{bold('Note for:')} {fit(title, width - 10)}", dim(f'"{fit(quote, width - 2)}"'), "",
+          *lines, *[""] * (height - len(lines)), "", below, keys])
+    return top
+
+
+def edit_note(title: str, quote: str, note: str, save: Callable[[str], tuple[bool, str]]) -> str | None:
+    """Edits the note until it is saved, and answers what the store said; None when it is left."""
+    text = list(note)
+    cursor, top = len(text), 0
+    problem = ""
+    is_leaving = is_pasting = False
+    question = f"{bold('Drop this change?' if note else 'Drop this note?')}   {key_line(('y', 'Drop'), ('any other key', 'Keep writing'))}"
+    while True:
+        # A long paste is drawn once, at its end.
+        if not has_input():
+            below = fit(problem, shutil.get_terminal_size().columns - 1) if problem else dim(GOES_OUT.capitalize() + ".")
+            top = draw_note(title, quote, text, cursor, top, below, question if is_leaving else key_line(("Enter", "Save"), ("Ctrl+J", "New line"), ("Esc", "Cancel")))
+        key = read_key()
+        if is_leaving:
+            if key in ("y", "Y"):
+                return None
+            is_leaving = False
+            continue
+        problem = ""
+        if key in (PASTE, PASTE_END):
+            is_pasting = key == PASTE
+        elif key == "\x1b":
+            if "".join(text).strip() in ("", note.strip()):
+                return None
+            is_leaving = True
+        # Where the terminal does not mark a paste, an Enter with more behind it is a line end of one.
+        elif key == "\x13" or key == "\r" and not is_pasting and not has_input():
+            written = "".join(text).strip()
+            if written:
+                saved, said = save(written)
+                if saved:
+                    return said
+                problem = said
+        elif key in ("\x7f", "\b"):
+            before = moved(text, cursor, LEFT, 1)
+            del text[before:cursor]
+            cursor = before
+        elif key in ("\r", "\n", "\t") or key and key.isprintable():
+            text.insert(cursor, "\n" if key == "\r" else key)
+            cursor += 1
+        else:
+            cursor = moved(text, cursor, key, max(2, shutil.get_terminal_size().columns - 1))
 
 
 def stop() -> None:

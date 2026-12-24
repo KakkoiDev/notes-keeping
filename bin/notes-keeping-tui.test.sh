@@ -96,44 +96,188 @@ assert len(picked) == 1 and 'clipboard changed while reading' in messages[-1]
 
 PY
 
-# The list at every height, size and selected entry: what does not fit is counted, and a title has an entry under it.
-TUI="$ROOT/bin/notes-keeping-tui" python3 - <<'PY'
+# What the popups draw, on a screen of the given size.
+cat > "$H/screen.py" <<'PY'
 import contextlib
 import io
 import os
 import re
 from load_script import load_script
-module = load_script('notes_keeping_tui_list', os.environ['TUI'])
+module = load_script('notes_keeping_tui_screen', os.environ['TUI'])
 
-def drawn(notes, kept, cursor, rows):
-    module.shutil.get_terminal_size = lambda: os.terminal_size((75, rows))
-    entries = [('note', {'id': n, 'quote': f'quote {n}', 'text': f'note {n}'}) for n in range(notes)]
-    entries += [('keep', {'id': n, 'text': f'kept {n}'}) for n in range(kept)]
-    held = {'notes': entries[:notes], 'kept': entries[notes:], 'open': 0}
+def screen(columns, rows):
+    module.shutil.get_terminal_size = lambda: os.terminal_size((columns, rows))
+
+def lines_of(draw, *args):
+    """The lines drawn last, with bold as *, dim as ~ and inverse as [ ]."""
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        module.draw_list('session', held, entries, cursor, '')
-    return out.getvalue().replace('\x1b[2J\x1b[H', '').split('\r\n')
+        draw(*args)
+    last = out.getvalue().split('\x1b[2J\x1b[H')[-1]
+    last = re.sub('\x1b\\[1m(.*?)\x1b\\[0m', r'*\1*', last)
+    last = re.sub('\x1b\\[2m(.*?)\x1b\\[0m', r'~\1~', last)
+    last = re.sub('\x1b\\[7m(.*?)\x1b\\[0m', r'[\1]', last)
+    assert '\x1b' not in last, repr(last)
+    return last.split('\r\n')
+PY
+export PYTHONPATH="$PYTHONPATH:$H" TUI="$ROOT/bin/notes-keeping-tui"
 
-# A terminal of 110 x 30 gives the popup 13 rows.
-assert '  ... 1 note, 1 kept text below' in drawn(3, 1, 0, 13), drawn(3, 1, 0, 13)
-assert '  ... 2 kept texts below' in drawn(2, 2, 0, 13), drawn(2, 2, 0, 13)
-assert '  ... 2 notes above, 1 kept text below' in drawn(3, 2, 3, 12), drawn(3, 2, 3, 12)
-assert not [line for line in drawn(1, 1, 0, 13) if '...' in line]
-for rows in range(7, 40):
+# The list: the layout, then every height, size and selected entry: what does not fit is counted, a title has an entry under
+# it, and the keys stay on the last line.
+python3 - <<'PY'
+import re
+from screen import lines_of, module, screen
+
+def drawn(notes, kept, cursor, rows, message='', undo=False, problem='', session='session', todos=0):
+    screen(75, rows)
+    entries = [('note', {'id': n, 'quote': f'quote {n}', 'text': f'note {n}'}) for n in range(notes)]
+    entries += [('keep', {'id': n, 'text': f'kept {n}'}) for n in range(kept)]
+    held = {'notes': entries[:notes], 'kept': entries[notes:], 'open': todos}
+    return lines_of(module.draw_list, session, held, entries, cursor, message, undo, problem)
+
+assert drawn(2, 1, 0, 11) == [
+    '*Notes waiting (2)*  ~go out with your next message~',
+    '[> note 0]',
+    '    ~on "quote 0"~',
+    '  note 1',
+    '',
+    '*Kept (1)*',
+    '  kept 0',
+    '', '', '',
+    '*e* Edit   *x* Remove   *Up/Down* Move   *Esc* Close',
+], drawn(2, 1, 0, 11)
+# The quote is under the selected note only, a kept text is not edited, and undo is there once something was removed.
+assert drawn(1, 1, 1, 12, 'Removed.', True) == [
+    '*Notes waiting (1)*  ~goes out with your next message~',
+    '  note 0',
+    '',
+    '*Kept (1)*',
+    '[> kept 0]',
+    '', '', '', '', '', '',
+    'Removed.  *u* Undo   *x* Remove   *Esc* Close',
+], drawn(1, 1, 1, 12, 'Removed.', True)
+empty = drawn(0, 0, 0, 12, todos=3, session='')
+assert empty[:5] == ['*Notes waiting (0)*', '  ~No note waits.~', '', '*Kept (0)*', '  ~Nothing kept.~'], empty
+assert re.fullmatch(r'~3 open todos, the newest conversation of .*~', empty[-2]) and empty[-1] == '*Esc* Close', empty
+assert drawn(1, 0, 0, 12, todos=1)[-2] == '~1 open todo~'
+assert drawn(1, 0, 0, 12, problem='note 1 is already sent')[-2:] == ['note 1 is already sent', '*e* Edit   *x* Remove   *Up/Down* Move   *Esc* Close']
+
+assert '  ~... 2 notes, 1 kept text below~' in drawn(5, 1, 0, 9), drawn(5, 1, 0, 9)
+assert '  ~... 1 note above, 1 kept text below~' in drawn(3, 2, 3, 9), drawn(3, 2, 3, 9)
+assert not [line for line in drawn(5, 1, 0, 14) if '...' in line]
+for rows in range(6, 40):
     for notes in range(5):
         for kept in range(5):
             for cursor in range(max(1, notes + kept)):
                 lines = drawn(notes, kept, cursor, rows)
                 case = (rows, notes, kept, cursor, lines)
-                assert len(lines) <= rows, case
-                assert not (notes + kept) or any('\x1b[7m' in line for line in lines), case
-                for title in ('NOTES WAITING', 'KEPT'):
-                    assert title not in lines or lines[lines.index(title) + 1].startswith('  ') and '...' not in lines[lines.index(title) + 1], case
+                assert len(lines) == rows and lines[-1].endswith('*Esc* Close'), case
+                assert not (notes + kept) or any(line.startswith('[> ') for line in lines), case
+                for at, line in enumerate(lines):
+                    assert not line.startswith(('*Notes waiting', '*Kept')) or re.match(r'(\[>|  )', lines[at + 1]) and '...' not in lines[at + 1], case
                 sign = ' '.join(line for line in lines if '...' in line)
-                for total, shown, word in ((notes, r'-> note \d', 'note'), (kept, r'kept \d', 'kept text')):
+                for total, shown, word in ((notes, r'\bnote \d', 'note'), (kept, r'\bkept \d', 'kept text')):
                     seen = sum(bool(re.search(shown, line)) for line in lines)
                     assert seen + sum(int(n) for n in re.findall(rf'(\d+) {word}', sign)) == total, case
+PY
+
+# The editor: what is drawn is what is saved, with the keys on the last line and the text between.
+python3 - <<'PY'
+from screen import lines_of, module, screen
+
+KEYS = '*Enter* Save   *Ctrl+J* New line   *Esc* Cancel'
+UP, DOWN, RIGHT, LEFT, HOME, END = ('\x1b[A', '\x1b[B', '\x1b[C', '\x1b[D', '\x1b[H', '\x1b[F')
+
+def edit(keys, text='', refuse=None, size=(40, 10)):
+    """Presses the keys, then stops where the editor waits for the next one. Answers the last screen and what was saved."""
+    screen(*size)
+    pressed = iter(keys)
+    saved = []
+    class Waits(Exception):
+        pass
+    def read_key():
+        try:
+            return next(pressed)
+        except StopIteration:
+            raise Waits from None
+    def save(note):
+        saved.append(note)
+        return (False, refuse) if refuse else (True, 'ok')
+    result = ['waits']
+    def draw():
+        try:
+            result[0] = module.edit_note('export work', 'The limit is\n100 a minute.', text, save)
+        except Waits:
+            pass
+    module.read_key, module.has_input = read_key, lambda: False
+    return lines_of(draw), saved, result[0]
+
+lines, saved, result = edit('Is that per user?')
+assert lines == ['*Note for:* export work', '~"The limit is 100 a minute."~', '', 'Is that per user?[ ]', '', '', '', '',
+                 '~Goes out with your next message.~', KEYS], lines
+assert saved == [] and result == 'waits'
+for key in ('\r', '\x13'):
+    _, saved, result = edit([*' two', '\n', *'lines ', key])
+    assert saved == ['two\nlines'] and result == 'ok', (key, saved, result)
+    # Nothing written is nothing to save.
+    _, saved, result = edit(['\n', ' ', key])
+    assert saved == [] and result == 'waits'
+
+def shown(keys, text='', size=(40, 10)):
+    return edit(keys, text, size=size)[0][3:-2]
+
+# The cursor moves by characters and by the rows on the screen; what is typed goes in there.
+assert shown([*'abc', LEFT, LEFT, 'X'])[0] == 'aX[b]c'
+assert shown([*'abc', HOME, 'X', END, 'Y', RIGHT])[0] == 'XabcY[ ]'
+assert shown([*'abc', HOME, LEFT, '\x7f'])[0] == '[a]bc'
+assert shown([*'abc', LEFT, '\x7f'])[0] == 'a[c]'
+assert shown([*'abc', '\n', 'd', UP, 'X'])[:2] == ['aX[b]c', 'd']
+assert shown([*'a', '\n', *'bcd', UP, DOWN, 'X'])[:2] == ['a', 'bX[c]d']
+assert shown([*'abcdefghijkl', UP, 'X'], size=(10, 10))[:2] == ['abcX[d]efgh', 'ijkl']
+assert shown([*'ab', '\n', HOME, LEFT])[:2] == ['ab[ ]', '']
+# Japanese characters take two columns, a mark on a letter none.
+assert shown([*'日本語の注', UP, 'X'], size=(9, 10))[:2] == ['日X[本]語', 'の注']
+assert shown([*'日本', LEFT, '\x7f'])[0] == '[本]'
+assert shown([*'e\u0301a', LEFT, LEFT])[0] == '[e\u0301]a'
+assert shown(['\t', 'a'])[0] == '    a[ ]'
+# A byte that is no character types nothing.
+assert shown([*'ab', ''])[0] == 'ab[ ]'
+# A long text scrolls between the head and the keys, with the cursor in view.
+long = [key for n in range(9) for key in (str(n), '\n')]
+assert edit(long)[0] == ['*Note for:* export work', '~"The limit is 100 a minute."~', '', '6', '7', '8', '[ ]', '', '~Goes out with your next message.~', KEYS], edit(long)[0]
+assert shown([*long, *[UP] * 8])[0] == '[1]'
+
+# Esc asks only when text would be lost, in place of the keys. Another key keeps writing and types nothing.
+_, saved, result = edit(['\x1b'])
+assert (saved, result) == ([], None)
+lines, _, result = edit([*'abc', '\x1b'])
+assert lines[-1] == '*Drop this note?*   *y* Drop   *any other key* Keep writing' and lines[3] == 'abc[ ]' and result == 'waits', lines
+lines, _, result = edit([*'abc', '\x1b', 'n'])
+assert lines[-1] == KEYS and lines[3] == 'abc[ ]' and result == 'waits', lines
+assert edit([*'abc', '\x1b', 'y'])[1:] == ([], None)
+# A note that is changed: leaving it as it was loses nothing.
+assert edit(['\x1b'], 'as it was')[1:] == ([], None)
+lines, _, _ = edit(['!', '\x1b'], 'as it was')
+assert lines[-1] == '*Drop this change?*   *y* Drop   *any other key* Keep writing', lines
+
+# A text the store refuses stays, with the reason above the keys.
+lines, saved, result = edit([*'abc', '\r'], refuse='too long')
+assert lines[-2:] == ['too long', KEYS] and lines[3] == 'abc[ ]' and result == 'waits', lines
+assert edit([*'abc', '\r', 'd'], refuse='too long')[0][-2] == '~Goes out with your next message.~'
+
+# A pasted text keeps its lines: only a typed Enter saves.
+lines, saved, _ = edit(['\x1b[200~', 'a', '\r', 'b', '\x1b[201~'])
+assert saved == [] and lines[3:5] == ['a', 'b[ ]'], lines
+_, saved, _ = edit(['\x1b[200~', 'a', '\r', 'b', '\x1b[201~', '\r'])
+assert saved == ['a\nb'], saved
+PY
+
+# The popup takes 90% of a narrow terminal and at least 16 rows.
+python3 - <<'PY'
+from screen import module
+size = module.popup_size
+assert size(80, 24) == ('90%', '16') and size(99, 40) == ('90%', '20') and size(200, 50) == ('70%', '25')
+assert size(80, 12) == ('90%', '12') and size(None, None) == ('70%', '50%')
 PY
 
 [ "$NOTE_ONE" != "$NOTE_TWO" ]
@@ -165,5 +309,6 @@ printf 'ok   two panes map to distinct notes\n'
 printf 'ok   event replay writes once\n'
 printf 'ok   no-selection opens the list of notes and kept texts\n'
 printf 'ok   the list counts the notes and kept texts that do not fit\n'
+printf 'ok   the note editor draws what it saves, keeps its keys on the last line and asks before it drops a text\n'
 printf 'ok   clipboard preview requires a fresh one-shot arm and rejects a race\n'
 printf 'ok   a service left by an older version can be stopped, no other process is\n'
