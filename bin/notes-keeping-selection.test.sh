@@ -215,8 +215,7 @@ try:
     # A pane without Codex.
     pane = tmux('new-window', '-P', '-F', '#{pane_id}', '-c', str(fixture), source_command)
     expect(line.encode())
-    keys(b'\x01N')
-    shown = expect(b'Close')
+    shown = open_popup(b'Close')
     assert b'newest conversation' in shown, shown
     keys(b'q')
     until_closed('list-popup')
