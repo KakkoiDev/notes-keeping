@@ -149,6 +149,10 @@ notes-keeping notes title 'export half done, waiting on test data'
   todo does not come back.
 - The printed text stays under 10,000 characters: the oldest todos become a count.
 
+In Claude Code, a new conversation (also after `/clear`) shows the three newest above the prompt until your first
+message, and tells the agent what "load 1" means. A resumed conversation and a `claude -p` run show nothing.
+`NOTES_KEEPING_OFFER=off` hides it: set it for agents a program starts.
+
 Session notes files written by the panel are listed too, matched by the project's folder name, because that is all
 their file name holds. Loading one reads it once into the store; the file is not changed, and later edits to it are not
 read. A `[!]` item has no reason in the file, so it loads as `stuck (blocked in the old notes)`.

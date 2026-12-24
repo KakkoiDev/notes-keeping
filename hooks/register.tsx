@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ChatNote, Fleet, FleetRow, Notes, Opened, Pair, Select, SubLine, Todo, View, WorkShown } from '../types'
+import type { ChatNote, Fleet, FleetRow, Notes, Offer, Opened, Pair, Select, SubLine, Todo, View, WorkShown } from '../types'
 import { inline, markedParts } from './anchor'
 import type { MarkedPart } from './anchor'
 import type { ActorId } from './actors'
@@ -48,6 +48,7 @@ import { TodoSlot, blockedFirst, hiddenFor, isShown, nextFilter, nextShown, rowI
 import type { Landing } from './todos'
 import { WorkSlot, ageOf, answerText, copyText, details, unlinkedRows, nameOf, reportHead, selectedRow, todoLines, unlinkedText, workerBlock, reportRowOf } from './work'
 import type { Task } from './worklist'
+import { countsOf, dayOf, offerContext } from './offer'
 
 const NAME = 'notes-keeping'
 const PANE = 'notes-keeping'
@@ -147,6 +148,7 @@ const USAGE = [
 const notes = atom({ plugin: 'notes-keeping', key: 'notes' } as const, null as Notes | null)
 const select = atom({ plugin: 'notes-keeping', key: 'select' } as const, null as Select | null)
 const handled = atom({ plugin: 'notes-keeping', key: 'handled' } as const, '')
+const offer = atom({ plugin: 'notes-keeping', key: 'offer' } as const, null as Offer | null)
 const queue = atom({ plugin: 'notes-keeping', key: 'queue' } as const, [] as Pair[])
 const editing = atom({ plugin: 'notes-keeping', key: 'editing' } as const, false)
 const draft = atom({ plugin: 'notes-keeping', key: 'draft' } as const, '')
@@ -238,6 +240,8 @@ const revisions = new Map<string, string>()
 let saveSequence = 0
 let standaloneCliReady = false
 const pendingWorklist = new Set<string>()
+// A new conversation whose previous notes have not been looked up. Its first message ends the wait.
+let offerDue = false
 
 async function readText($: EngineInterface, path: string): Promise<string> {
   const text = await $.fs.read(path)
@@ -947,6 +951,22 @@ async function worklistCommand($: EngineInterface, args: string): Promise<string
   return list.length === 0 ? 'No shared tasks yet.' : list.map(sharedRow).join('\n')
 }
 
+// Looks up the previous notes of this directory for the band above the prompt. A failure is told, not retried.
+async function findOffer($: EngineInterface): Promise<void> {
+  try {
+    const found = await $.process.run([`${$.plugin.root}/bin/notes-keeping-lists`, 'notes', 'list', '--json', '--session', await $.session.id()], {
+      timeoutMs: GIT_MS,
+      env: { NOTES_KEEPING_DIR: await notesDir($) },
+    })
+    if (found.exitCode !== 0) throw new Error(found.stderr.trim() || 'the lookup failed')
+    const previous = JSON.parse(found.stdout) as Offer
+    if (offerDue && previous.notes.length > 0) await update($, offer, () => previous)
+  } catch (error) {
+    $.ui.toast(`notes-keeping previous notes: ${message(error)}`)
+  }
+  offerDue = false
+}
+
 async function worklistContext($: EngineInterface): Promise<string[]> {
   try {
     const result = await sharedTasks($, { kind: 'list', openOnly: true })
@@ -1465,7 +1485,9 @@ export const register: Register = on => {
     await refresh($)
     void syncTodo($, '')
     if (e.isInteractive) {
+      offerDue = !resumed && (await $.env.get('NOTES_KEEPING_OFFER')) !== 'off'
       $.clock.every(POLL_MS, async () => {
+        if (offerDue) await findOffer($)
         ticks += 1
         lastTick = await $.clock.now()
         try {
@@ -1504,6 +1526,8 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     pendingWorklist.delete(e.sessionId)
     if (e.reason === 'clear' || e.reason === 'resume') carried = await boundPath($)
+    offerDue = e.reason === 'clear' && (await $.env.get('NOTES_KEEPING_OFFER')) !== 'off'
+    await update($, offer, () => null)
     if (e.reason === 'clear') showQueue($, await update($, queue, () => []))
     return next(e)
   })
@@ -1666,6 +1690,14 @@ export const register: Register = on => {
     resumed = false
     const id = await $.session.id()
     const shared = e.isMeta !== true && pendingWorklist.delete(id) ? await worklistContext($) : []
+    if (e.isMeta !== true) {
+      offerDue = false
+      const offered = await read($, offer)
+      if (offered !== null) {
+        shared.push(offerContext(offered, `'${$.plugin.root}/bin/notes-keeping'`, id))
+        await update($, offer, () => null)
+      }
+    }
     if (path === undefined) return next(shared.length === 0 ? { ...e, text } : { ...e, text, context: [...(e.context ?? []), ...shared] })
     const key = headKey(id)
     const seen = await $.store.get(key)
@@ -1782,8 +1814,32 @@ export const register: Register = on => {
   // The band carries the menu only when the selection pane could not be drawn (a narrow terminal).
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const current = await read($, select)
-    if (e.props.hasSurvey || current === null || current.mode !== 'menu' || current.isPlaced || !isDrawn(e.surface)) return next(e)
+    if (e.props.hasSurvey || !isDrawn(e.surface)) return next(e)
     const { Box, Button, Text } = $.ui.resolve(e)
+    if (current === null || current.mode !== 'menu' || current.isPlaced) {
+      const offered = await read($, offer)
+      if (offered === null) return next(e)
+      return (
+        <Box flexDirection="column">
+          <Text bold>Previous notes in {projectName(await $.session.root())}</Text>
+          {offered.notes.map((note, index) => (
+            <Box key={`offer:${note.id}`} flexDirection="row" gap={2}>
+              <Box flexShrink={0}>
+                <Text>{`  ${index + 1}  `}</Text>
+                <Text dimColor>{dayOf(note.at).padEnd(10)}</Text>
+              </Box>
+              <Box flexGrow={1} flexShrink={1}>
+                <Text wrap="truncate-end">{note.title}</Text>
+              </Box>
+              <Box flexShrink={0}>
+                <Text dimColor>{countsOf(note)}</Text>
+              </Box>
+            </Box>
+          ))}
+          <Text dimColor>{`Say "load 1", or just start.${offered.more ? ' Say "show older notes" for the rest.' : ''}`}</Text>
+        </Box>
+      )
+    }
     const width = Math.max(10, (e.viewport?.columns ?? 80) - 40)
     return (
       <Box flexDirection="row" gap={1}>
