@@ -586,7 +586,7 @@ def request(header: dict[str, Any], body: bytes = b"", *, timeout: float = 15) -
 
 
 def pane_message(server: str, pane: str, message: str) -> None:
-    tmux(server, "display-message", "-t", pane, message.replace("\n", " ")[:200])
+    tmux(server, "display-message", "-d", "3000", "-t", pane, message.replace("\n", " ")[:200])
 
 
 def mapping_header(server: str, pane: str, session: str) -> dict[str, str]:
@@ -623,9 +623,9 @@ def stamp_copy(server: str, pane: str) -> None:
         return
     session = shown.stdout.decode().strip()
     try:
-        mapping = validate_mapping(mapping_header(server, pane, session))
+        generation = validate_mapping(mapping_header(server, pane, session))["generation"]
     except (OSError, ValueError):
-        return
+        generation = None
     prefix = f"notes-keeping-{pane}-"
     listed = tmux(server, "list-buffers", "-F", "#{buffer_created}\t#{buffer_name}")
     if listed.returncode != 0:
@@ -643,7 +643,8 @@ def stamp_copy(server: str, pane: str) -> None:
         pane_message(server, pane, "notes-keeping: copied, but exact selection buffer was not found")
         return
     _, _, name = max(candidates)
-    atomic_json(key_path("stamps", server, pane), {"version": 1, **mapping_header(server, pane, session), "generation": mapping["generation"], "bufferName": name, "copiedAt": time.time()})
+    runtime_dir()
+    atomic_json(key_path("stamps", server, pane), {"version": 1, **mapping_header(server, pane, session), "generation": generation, "bufferName": name, "copiedAt": time.time()})
 
 
 def open_capture(
@@ -771,14 +772,109 @@ def stamped_selection(target: dict[str, str], stamp_path: Path) -> tuple[float, 
     return None
 
 
+def is_codex(target: dict[str, str], command: str) -> bool:
+    if command == "codex":
+        return True
+    try:
+        validate_mapping(target)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def open_pick(server: str, pane: str, body: bytes) -> None:
+    """Asks what to do with text selected in a pane without Codex: a note on it, or keep it."""
+    try:
+        text = body.decode("utf-8").strip()
+    except UnicodeDecodeError as error:
+        raise ValueError("selection is not valid UTF-8") from error
+    if not text:
+        raise ValueError("the selection is empty")
+    shown = tmux(server, "display-message", "-p", "-t", pane, "#{pane_current_path}\t#{@notes-keeping-session}")
+    if shown.returncode != 0:
+        raise ValueError("source tmux pane no longer exists")
+    cwd, session = shown.stdout.decode().rstrip("\n").split("\t")
+    path = runtime_dir() / f"selection-{uuid.uuid4().hex}"
+    try:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as handle:
+            handle.write(text)
+        command = shlex.join([sys.executable, str(Path(__file__).resolve()), "pick-popup", server, pane, session, str(path)])
+        opened = tmux(server, "display-popup", "-EE", "-t", pane, "-d", cwd, "-w", "70%", "-h", "50%", "-T", "notes-keeping", command)
+        if opened.returncode != 0:
+            raise ValueError(opened.stderr.decode(errors="replace").strip() or "popup could not open")
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def pick_selection(server: str, pane: str) -> None:
+    try:
+        open_pick(server, pane, sys.stdin.buffer.read(MAX_BODY + 1))
+    except (OSError, ValueError) as error:
+        pane_message(server, pane, f"notes-keeping: {error}")
+
+
+def store_command(session: str, *args: str) -> tuple[bool, str]:
+    """One command of the user on the store. Without a session it goes to the newest conversation of the directory."""
+    # The tmux server may have been started by an agent, whose session id it then hands to every popup.
+    env = {key: value for key, value in os.environ.items() if key not in ("NOTES_KEEPING_SESSION", "PI_SESSION_ID", "CLAUDE_CODE_SESSION_ID")}
+    command = [str(Path(__file__).resolve().parent / "notes-keeping-lists"), *args, *(["--session", session] if session else [])]
+    done = subprocess.run(command, capture_output=True, text=True, check=False, env=env)
+    said = (done.stdout if done.returncode == 0 else done.stderr).strip().split("\n")[0]
+    return done.returncode == 0, said.removeprefix("notes-keeping: ")
+
+
+def pick_popup(server: str, pane: str, session: str, path: str) -> None:
+    text = Path(path).read_text(encoding="utf-8")
+    Path(path).unlink()
+    target = "this pane's conversation" if session else f"the newest conversation of {Path.cwd().name}"
+    note = message = ""
+    old = termios.tcgetattr(sys.stdin.fileno())
+    try:
+        tty.setraw(sys.stdin.fileno())
+        while True:
+            print(f"\x1b[2J\x1b[HFor {sanitized(target)}\r\n\r")
+            print_quote(text)
+            print(f"\r\n{sanitized(message)}\r\nn Note   i Keep   Esc Cancel", end="", flush=True)
+            key = read_key()
+            if key in ("\x1b", "\x03", "q"):
+                return
+            if key == "n":
+                note, _ = edit_draft(note, "Note", quote=text, label="Your note")
+                if not note:
+                    continue
+                saved, message = store_command(session, "note", "add", f"--quote={text}", f"--text={note}")
+            elif key == "i":
+                saved, message = store_command(session, "keep", f"--text={text}")
+            else:
+                continue
+            if saved:
+                pane_message(server, pane, message)
+                return
+    finally:
+        termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, old)
+
+
 def capture(server: str, pane: str) -> None:
     try:
-        start(quiet=True)
-        shown = tmux(server, "display-message", "-p", "-t", pane, "#{session_id}\t#{pane_current_path}\t#{selection_present}")
+        shown = tmux(server, "display-message", "-p", "-t", pane, "#{session_id}\t#{pane_current_path}\t#{selection_present}\t#{pane_current_command}")
         if shown.returncode != 0:
             raise ValueError("source tmux pane no longer exists")
-        session, cwd, selection = shown.stdout.decode().rstrip("\n").split("\t")
+        session, cwd, selection, running = shown.stdout.decode().rstrip("\n").split("\t")
         target = mapping_header(server, pane, session)
+        if not is_codex(target, running):
+            if selection == "1":
+                command = shlex.join([sys.executable, str(Path(__file__).resolve()), "pick-selection", server, pane])
+                if tmux(server, "send-keys", "-t", pane, "-X", "pipe-and-cancel", command).returncode != 0:
+                    raise ValueError("could not capture the tmux selection")
+                return
+            stamp_path = key_path("stamps", server, pane)
+            copied = stamped_selection(target, stamp_path)
+            if copied is None:
+                raise ValueError("mark or copy text first")
+            stamp_path.unlink(missing_ok=True)
+            open_pick(server, pane, copied[1])
+            return
+        start(quiet=True)
         arm = take_clipboard_arm(server, pane)
         if selection == "1":
             mapping = validate_mapping(target)
@@ -873,22 +969,26 @@ def workspace(target: dict[str, str]) -> tuple[dict[str, Any], dict[str, Any]]:
     return response, value
 
 
-def edit_draft(text: str, title: str = "Notes draft", *, quote: str = "") -> tuple[str, bool]:
+def print_quote(quote: str) -> None:
+    size = shutil.get_terminal_size()
+    wrapper = textwrap.TextWrapper(width=max(1, size.columns - 2))
+    lines = []
+    for line in sanitized(quote).split("\n"):
+        lines.extend(wrapper.wrap(line) or [""])
+    limit = max(1, min(8, size.lines // 3))
+    print("Selected text\r")
+    print("\r\n".join(lines[:limit]), end="\r\n")
+    if len(lines) > limit:
+        print("(Preview only. The full selection will be used.)\r")
+
+
+def edit_draft(text: str, title: str = "Notes draft", *, quote: str = "", label: str = "Your reply") -> tuple[str, bool]:
     original = text
     edited = list(text)
     print(f"\x1b[2J\x1b[H{title} (in memory only). Ctrl+S keeps edits; Esc asks before abandoning them.\r\n\r")
     if quote:
-        size = shutil.get_terminal_size()
-        wrapper = textwrap.TextWrapper(width=max(1, size.columns - 2))
-        lines = []
-        for line in sanitized(quote).split("\n"):
-            lines.extend(wrapper.wrap(line) or [""])
-        limit = max(1, min(8, size.lines // 3))
-        print("Selected text\r")
-        print("\r\n".join(lines[:limit]), end="\r\n")
-        if len(lines) > limit:
-            print("(Preview only. The full selection will be queued.)\r")
-        print("\r\nYour reply\r")
+        print_quote(quote)
+        print(f"\r\n{label}\r")
     print(sanitized(text), end="", flush=True)
     while True:
         char = read_key()
@@ -1551,6 +1651,10 @@ def main() -> None:
         capture(*sys.argv[2:4])
     elif command == "capture-selection" and len(sys.argv) == 7:
         capture_selection(*sys.argv[2:])
+    elif command == "pick-selection" and len(sys.argv) == 4:
+        pick_selection(*sys.argv[2:])
+    elif command == "pick-popup" and len(sys.argv) == 6:
+        pick_popup(*sys.argv[2:])
     elif command == "popup" and len(sys.argv) == 3:
         popup(sys.argv[2])
     elif command == "workspace-popup" and len(sys.argv) in (5, 6):

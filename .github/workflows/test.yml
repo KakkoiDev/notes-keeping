@@ -62,7 +62,12 @@ jobs:
       - name: Install pi
         run: npm install -g @earendil-works/pi-coding-agent@0.87.1
       - name: pi extension tests
-        run: bun test bin/notes-keeping-pi.test.mts
+        run: |
+          if ! command -v tmux; then
+            sudo apt-get update
+            sudo apt-get install -y tmux
+          fi
+          bun test bin/notes-keeping-pi.test.mts
 
   tmux:
     runs-on: ubuntu-latest

@@ -36,12 +36,16 @@ function fixture() {
   return { root, app, env, notes, requests }
 }
 
-async function start(f: ReturnType<typeof fixture>, session: string, extra: Record<string, string> = {}) {
-  const pi = Bun.spawn([
-    'pi', '--mode', 'rpc', '--offline', '-ne', '-ns', '-np', '-nc', '--no-themes', '--provider', 'fake', '--model', 'fake-1',
+function command(f: ReturnType<typeof fixture>, session: string, ...more: string[]): string[] {
+  return [
+    'pi', ...more, '--offline', '-ne', '-ns', '-np', '-nc', '--no-themes', '--provider', 'fake', '--model', 'fake-1',
     '-e', join(ROOT, 'tests/fixtures/pi-model.ts'), '-e', join(ROOT, 'hooks/pi.ts'),
     '--session-dir', join(f.root, 'sessions'), '--session-id', session,
-  ], { cwd: f.app, env: { ...f.env, ...extra }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
+  ]
+}
+
+async function start(f: ReturnType<typeof fixture>, session: string, extra: Record<string, string> = {}) {
+  const pi = Bun.spawn(command(f, session, '--mode', 'rpc'), { cwd: f.app, env: { ...f.env, ...extra }, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' })
   running.push(pi)
   const events: Event[] = []
   void (async () => {
@@ -210,6 +214,21 @@ test('an agent that changes todos after its reminder still finishes', async () =
   // The command and its result, then the same again for the one reminder.
   expect(f.requests()).toHaveLength(4)
   expect(f.notes('s1', 'todo', 'list')).toHaveLength(2)
+})
+
+test('in tmux, pi names its conversation on its pane; a pi that an agent starts there does not', async () => {
+  const f = fixture()
+  const { TMUX: _, TMUX_PANE: __, ...env } = f.env
+  const socket = join(f.root, 'tmux.sock')
+  const tmux = (...args: string[]) => Bun.spawnSync(['tmux', '-S', socket, '-f', '/dev/null', ...args], { cwd: f.app, env }).stdout.toString().trim()
+  const pane = tmux('new-session', '-d', '-P', '-F', '#{pane_id}', '-x', '100', '-y', '30', ...command(f, 'shown'))
+  running.push({ kill: () => tmux('kill-server') })
+  const named = () => tmux('show-options', '-pqv', '-t', pane, '@notes-keeping-session')
+  for (let waited = 0; named() === '' && waited < 10_000; waited += 100) await Bun.sleep(100)
+  expect(named()).toBe('shown')
+  const nested = await start(f, 'nested', { TMUX: `${socket},1,0`, TMUX_PANE: pane })
+  await nested.say('hello')
+  expect(named()).toBe('shown')
 })
 
 test('the agent cannot act as the user or write in the notes folder', async () => {

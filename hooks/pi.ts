@@ -41,6 +41,9 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on('session_start', async (e, ctx) => {
+    // Names the conversation on its tmux pane, for the notes-keeping key on selected text there.
+    const pane = process.env.TMUX_PANE
+    if (ctx.mode === 'tui' && pane) await pi.exec('tmux', ['set-option', '-p', '-t', pane, '@notes-keeping-session', ctx.sessionManager.getSessionId()])
     // A fork copies the messages into a conversation that has no notes yet.
     const isNew = e.reason === 'fork' || !ctx.sessionManager.getEntries().some(entry => entry.type === 'message')
     isResumed = !isNew && e.reason !== 'reload'

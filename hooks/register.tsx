@@ -1430,6 +1430,7 @@ async function openEditor($: EngineInterface, isUpdate = false): Promise<void> {
 
 async function showNotes($: EngineInterface, at: View = 'todos'): Promise<void> {
   await refresh($)
+  if (at === 'queue') await showHeld($)
   await update($, view, () => at)
   await $.ui.open({ id: PANE, title: TITLE, focus: true, closeOnEscape: true })
   await update($, isNotesOpen, () => true)
@@ -1558,6 +1559,18 @@ async function openNote($: EngineInterface, id: string): Promise<void> {
   await showNotes($, 'note')
 }
 
+// The conversation last named on the tmux pane.
+let named: string | undefined
+
+// Names the conversation on its tmux pane, for the notes-keeping key on selected text there.
+async function namePane($: EngineInterface): Promise<void> {
+  const session = await $.session.id()
+  if (session === named) return
+  named = session
+  const pane = await $.env.get('TMUX_PANE')
+  if (pane) await $.process.run(['tmux', 'set-option', '-p', '-t', pane, '@notes-keeping-session', session], { timeoutMs: GIT_MS })
+}
+
 function isDrawn(surface: string): boolean {
   return surface === 'terminal' || surface === 'desktop'
 }
@@ -1580,9 +1593,11 @@ export const register: Register = on => {
     await refresh($)
     void syncTodo($, '')
     if (e.isInteractive) {
+      named = undefined
       await showHeld($)
       offerDue = !resumed && (await $.env.get('NOTES_KEEPING_OFFER')) !== 'off'
       $.clock.every(POLL_MS, async () => {
+        await namePane($)
         if (offerDue) await findOffer($)
         ticks += 1
         lastTick = await $.clock.now()
@@ -2034,6 +2049,7 @@ export const register: Register = on => {
     const go = (to: View) => async () => {
       await update($, editing, () => false)
       await update($, picked, () => null)
+      if (to === 'queue') await showHeld($)
       await update($, view, () => to)
     }
     const tab = (key: string, hotkey: string, label: string, to: View) => (
