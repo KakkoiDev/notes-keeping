@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { ChatNote, Fleet, FleetRow, Notes, Offer, Opened, Pair, Select, SubLine, Todo, View, WorkShown } from '../types'
+import type { ChatNote, Fleet, FleetRow, Kept, Notes, Offer, Opened, Pair, Select, SubLine, Todo, View, WorkShown } from '../types'
 import { inline, markedParts } from './anchor'
 import type { MarkedPart } from './anchor'
 import type { ActorId } from './actors'
@@ -13,7 +13,6 @@ import {
   AGENT_TAG,
   USER_TAG,
   addQueued,
-  addImportant,
   addLogs,
   addSession,
   addTurn,
@@ -48,7 +47,7 @@ import { TodoSlot, blockedFirst, hiddenFor, isShown, nextFilter, nextShown, rowI
 import type { Landing } from './todos'
 import { WorkSlot, ageOf, answerText, copyText, details, unlinkedRows, nameOf, reportHead, selectedRow, todoLines, unlinkedText, workerBlock, reportRowOf } from './work'
 import type { Task } from './worklist'
-import { countsOf, dayOf, offerContext } from './offer'
+import { changedText, countsOf, dayOf, offerContext, type Line } from './offer'
 
 const NAME = 'notes-keeping'
 const PANE = 'notes-keeping'
@@ -130,7 +129,7 @@ const USAGE = [
   '  init [--new] [objectives]  start this session\'s notes; text sets the objectives',
   '  objectives <text>          set the objectives; once set, add an [UPDATE] under ## Updates',
   '  update <text>              same as objectives',
-  '  important [text]           add text, or the selected text, to # Important',
+  '  important [text]           keep text, or the selected text',
   '  reply <text>               queue the selected text and your reply; they go out with your next message',
   '  paste [--from <source>] [text]  queue pasted text (the clipboard when no text) to go out with your next message',
   '  note <text>                add a note to the last pasted text; the queue view edits it',
@@ -138,7 +137,7 @@ const USAGE = [
   '  todo [sync]                show the todo list; sync runs Laya over the objectives and the last reply now',
   '  tasks list|create|edit     work with the shared local task list',
   '  history [n|file|path]      list or continue earlier notes. An absolute or ~/ path imports an external note',
-  `  show | hide                open or close the notes panel (also ${CHORD}) at the todo list; t todos, o objectives (u update, e editor), i important, c chat, q queue, h history, l logs, s send queue`,
+  `  show | hide                open or close the notes panel (also ${CHORD}) at the todo list; t todos, o objectives (u update, e editor), c chat, q notes and kept texts, h history, l logs, s send queue`,
   '  debug                      the selection poll: how often it ran, when last, the live selection, and why recent ones opened no pane',
   `${CHORD} works once ~/.claude/keybindings.json binds it: { "bindings": [{ "context": "Global", "bindings": { "${CHORD}": "${ACTION}" } }] }`,
   `${EDITOR_CHORD} in the update box opens the editor on the new update once it binds { "context": "PaneField", "bindings": { "${EDITOR_CHORD}": "${EDITOR_ACTION}" } }`,
@@ -149,7 +148,11 @@ const notes = atom({ plugin: 'notes-keeping', key: 'notes' } as const, null as N
 const select = atom({ plugin: 'notes-keeping', key: 'select' } as const, null as Select | null)
 const handled = atom({ plugin: 'notes-keeping', key: 'handled' } as const, '')
 const offer = atom({ plugin: 'notes-keeping', key: 'offer' } as const, null as Offer | null)
+// The replies and notes on pasted text that go out with the next message. The replies are the waiting notes of the store.
 const queue = atom({ plugin: 'notes-keeping', key: 'queue' } as const, [] as Pair[])
+const kept = atom({ plugin: 'notes-keeping', key: 'kept' } as const, [] as Kept[])
+// What u in the panel puts back: the note or kept text removed last.
+const removed = atom({ plugin: 'notes-keeping', key: 'removed' } as const, null as { noun: 'note' | 'keep'; id: number } | null)
 const editing = atom({ plugin: 'notes-keeping', key: 'editing' } as const, false)
 const draft = atom({ plugin: 'notes-keeping', key: 'draft' } as const, '')
 // The text the Paste view holds; sending its notes leaves it there.
@@ -956,34 +959,58 @@ async function worklistCommand($: EngineInterface, args: string): Promise<string
   return list.length === 0 ? 'No shared tasks yet.' : list.map(sharedRow).join('\n')
 }
 
-// The todos of this conversation that others changed since its last message, and the notes that wait for one. The command hooks in hooks.json give a resumed
-// or compacted one the whole list, and remind an agent about to finish.
-async function listsContext($: EngineInterface, session: string): Promise<string[]> {
-  const dir = await notesDir($)
-  if (!(await $.fs.exists(`${dir}/.lists/lists.sqlite`))) return []
+type StoredNote = { id: number; quote: string; text: string; row: string | null; at: number | null }
+
+// One command on the store of todos, notes and kept texts, for this conversation.
+async function lists<T>($: EngineInterface, args: readonly string[]): Promise<T> {
+  const found = await $.process.run([`${$.plugin.root}/bin/notes-keeping-lists`, ...args, '--json', '--session', await $.session.id()], {
+    timeoutMs: GIT_MS,
+    env: { NOTES_KEEPING_DIR: await notesDir($) },
+  })
+  if (found.exitCode !== 0) throw new Error(found.stderr.trim().replace(/^notes-keeping: /, '').split('\n')[0] || 'the command failed')
+  return JSON.parse(found.stdout) as T
+}
+
+const AS_USER = ['--as', 'human']
+
+async function hasLists($: EngineInterface): Promise<boolean> {
+  return $.fs.exists(`${await notesDir($)}/.lists/lists.sqlite`)
+}
+
+function pairOf({ id, quote, text, row, at }: StoredNote): Pair {
+  return { agent: quote, user: text, saved: id, ...(row === null || at === null ? {} : { note: { id: `s${id}`, row, at } }) }
+}
+
+// Reads the conversation's waiting notes, kept texts and count of open todos into the state the UI draws.
+async function showHeld($: EngineInterface): Promise<void> {
+  if (!(await hasLists($))) return
   try {
-    const found = await $.process.run([`${$.plugin.root}/bin/notes-keeping-lists`, 'context', '--changes', '--session', session], {
-      timeoutMs: GIT_MS,
-      env: { NOTES_KEEPING_DIR: dir },
-    })
-    if (found.exitCode !== 0) throw new Error(found.stderr.trim() || 'the read failed')
-    const text = found.stdout.trim()
-    return text === '' ? [] : [text]
+    const held = await lists<{ open: number; notes: StoredNote[]; kept: Kept[] }>($, ['notes', 'show'])
+    openTodos = held.open
+    await update($, kept, () => held.kept)
+    showQueue($, await update($, queue, list => [...held.notes.map(pairOf), ...list.filter(pair => pair.saved === undefined)]))
+  } catch (error) {
+    $.ui.toast(`notes-keeping: ${message(error)}`)
+  }
+}
+
+// What goes with a message of the user: the waiting notes, and the todos of this conversation that others changed since
+// the last one. The command hooks in hooks.json give a resumed or compacted conversation the whole list, and remind an
+// agent about to finish.
+async function listsChanges($: EngineInterface): Promise<{ todos: Line[]; notes: StoredNote[] }> {
+  if (!(await hasLists($))) return { todos: [], notes: [] }
+  try {
+    return await lists($, ['context', '--changes'])
   } catch (error) {
     $.ui.toast(`notes-keeping todo list: ${message(error)}`)
-    return []
+    return { todos: [], notes: [] }
   }
 }
 
 // Looks up the previous notes of this directory for the band above the prompt. A failure is told, not retried.
 async function findOffer($: EngineInterface): Promise<void> {
   try {
-    const found = await $.process.run([`${$.plugin.root}/bin/notes-keeping-lists`, 'notes', 'list', '--json', '--session', await $.session.id()], {
-      timeoutMs: GIT_MS,
-      env: { NOTES_KEEPING_DIR: await notesDir($) },
-    })
-    if (found.exitCode !== 0) throw new Error(found.stderr.trim() || 'the lookup failed')
-    const previous = JSON.parse(found.stdout) as Offer
+    const previous = await lists<Offer>($, ['notes', 'list'])
     if (offerDue && previous.notes.length > 0) await update($, offer, () => previous)
   } catch (error) {
     $.ui.toast(`notes-keeping previous notes: ${message(error)}`)
@@ -1165,10 +1192,49 @@ async function selected($: EngineInterface): Promise<string> {
   return ((await $.ui.selection())?.text ?? '').trim()
 }
 
-async function important($: EngineInterface, text: string, tag: string): Promise<string> {
-  return told('Added to # Important.', await edit($, 'important', md => addImportant(md, tag, text)))
+async function keep($: EngineInterface, text: string): Promise<void> {
+  const saved = await lists<Kept>($, ['keep', `--text=${text}`, ...AS_USER])
+  await update($, kept, list => [...list, saved])
 }
 
+// Keeps the selection. A refusal is told and leaves the menu open.
+async function keepSelected($: EngineInterface, selection: string): Promise<void> {
+  try {
+    await keep($, selection)
+  } catch (error) {
+    $.ui.toast(`Not kept: ${message(error)}`)
+    return
+  }
+  await finish($, selection)
+}
+
+// Removes what the store holds, or puts it back.
+async function changeHeld($: EngineInterface, noun: 'note' | 'keep', id: number, verb: 'remove' | 'restore'): Promise<void> {
+  try {
+    await lists($, [noun, verb, String(id), ...AS_USER])
+    await update($, removed, () => (verb === 'remove' ? { noun, id } : null))
+  } catch (error) {
+    $.ui.toast(`notes-keeping: ${message(error)}`)
+  }
+  await showHeld($)
+  $.ui.invalidate('ui.render')
+}
+
+// Changes the user's own words of the pair at one place in the queue.
+async function rewordQueued($: EngineInterface, at: number, user: string): Promise<void> {
+  const pair = (await read($, queue))[at]
+  if (pair?.saved !== undefined) {
+    try {
+      await lists($, ['note', 'edit', String(pair.saved), `--text=${user}`, ...AS_USER])
+    } catch (error) {
+      $.ui.toast(`notes-keeping: ${message(error)}`)
+      return
+    }
+  }
+  await update($, queue, list => list.map((one, i) => (i === at ? { ...one, user } : one)))
+}
+
+let openTodos = 0
 let queued: readonly Pair[] = []
 
 // The queue counted by kind: replies to Claude's text and notes on pasted text.
@@ -1179,7 +1245,9 @@ function queuedText(list: readonly Pair[]): string | undefined {
     replies === 0 ? '' : `${replies} repl${replies === 1 ? 'y' : 'ies'}`,
     pasted === 0 ? '' : `${pasted} note${pasted === 1 ? '' : 's'} on pasted text`,
   ].filter(part => part !== '')
-  return parts.length === 0 ? undefined : `notes: ${parts.join(', ')} queued, sent with your next message. Ctrl+q: edit, remove, send`
+  const open = openTodos === 0 ? [] : [`${openTodos} open`]
+  const waiting = parts.length === 0 ? [] : [`${parts.join(', ')} queued, sent with your next message. Ctrl+q: edit, remove, send`]
+  return open.length + waiting.length === 0 ? undefined : `notes: ${[...open, ...waiting].join(' · ')}`
 }
 
 // The text cut where each part first occurs, in order of place; a part not found, or overlapping one before it, is not marked.
@@ -1241,8 +1309,15 @@ async function finish($: EngineInterface, selection: string): Promise<void> {
 // A reply to text selected in one transcript row is a note anchored there, at the first occurrence no other note holds.
 async function queueReply($: EngineInterface, agent: string, user: string, row?: string): Promise<void> {
   const held = [...chatNotes((await read($, notes))?.sections.chat ?? ''), ...(await read($, queue)).flatMap(pair => (pair.note === undefined ? [] : [{ ...pair.note, agent: pair.agent }]))]
-  const note = row === undefined ? undefined : { id: idFor(`${row}\n${agent}\n${user}`, new Set(held.map(one => one.id))), row, at: held.filter(one => one.row === row && one.agent === agent).length }
-  const next = await update($, queue, list => [...list, note === undefined ? { agent, user } : { agent, user, note }])
+  const at = held.filter(one => one.row === row && one.agent === agent).length
+  let pair: Pair
+  try {
+    pair = pairOf(await lists<StoredNote>($, ['note', 'add', `--quote=${agent}`, `--text=${user}`, ...(row === undefined ? [] : ['--row', row, '--at', String(at)]), ...AS_USER]))
+  } catch (error) {
+    $.ui.toast(`The reply is queued, but only until this session ends: ${message(error)}`)
+    pair = { agent, user, ...(row === undefined ? {} : { note: { id: idFor(`${row}\n${agent}\n${user}`, new Set(held.map(one => one.id))), row, at } }) }
+  }
+  const next = await update($, queue, list => [...list, pair])
   showQueue($, next)
   $.ui.invalidate('ui.render')
   await finish($, agent)
@@ -1261,7 +1336,7 @@ async function queuePasted($: EngineInterface, part: string, user: string): Prom
 // queue before the fill, so a second press or an Enter during the move finds nothing left to add.
 async function sendQueue($: EngineInterface): Promise<void> {
   let pending: Pair[] = []
-  const kept = await update($, queue, list => {
+  const rest = await update($, queue, list => {
     pending = list
     return []
   })
@@ -1269,10 +1344,28 @@ async function sendQueue($: EngineInterface): Promise<void> {
     $.ui.toast('No replies queued.')
     return
   }
-  showQueue($, kept)
+  showQueue($, rest)
+  // The store hands each note over once: one that a message took in the meantime is not in it.
+  if (pending.some(pair => pair.saved !== undefined)) {
+    try {
+      const notes = await lists<StoredNote[]>($, ['note', 'send'])
+      pending = [...notes.map(pairOf), ...pending.filter(pair => pair.saved === undefined)]
+    } catch (error) {
+      $.ui.toast(`notes-keeping: ${message(error)}`)
+      showQueue($, await update($, queue, list => [...pending, ...list]))
+      return
+    }
+    if (pending.length === 0) return
+  }
   const filled = await $.prompt.fill({ text: queuedBlocks(pending, false).join('\n\n'), mode: 'insert' })
   if (!filled.isFilled) {
-    showQueue($, await update($, queue, list => [...pending, ...list]))
+    const back: Pair[] = []
+    for (const { saved, ...pair } of pending) {
+      // One the store does not take back stays queued here.
+      const isBack = saved !== undefined && (await lists($, ['note', 'restore', String(saved), ...AS_USER]).then(() => true, () => false))
+      back.push(isBack ? { ...pair, saved } : pair)
+    }
+    showQueue($, await update($, queue, list => [...back, ...list]))
     $.ui.toast('The prompt box cannot take the replies now; they stay queued.')
     return
   }
@@ -1289,7 +1382,7 @@ async function openSelect($: EngineInterface, selection: string, row: string | u
   isReflowed = true
   if (!opened.isPlaced && !isTold) {
     isTold = true
-    $.ui.toast(`The selection panel waits for a wider terminal (${opened.reason}); use the bar above the prompt: 1 Reply, 2 Important, 3 Dismiss.`)
+    $.ui.toast(`The selection panel waits for a wider terminal (${opened.reason}); use the bar above the prompt: 1 Note, 2 Keep, 3 Dismiss.`)
   }
 }
 
@@ -1509,6 +1602,7 @@ export const register: Register = on => {
     await refresh($)
     void syncTodo($, '')
     if (e.isInteractive) {
+      await showHeld($)
       offerDue = !resumed && (await $.env.get('NOTES_KEEPING_OFFER')) !== 'off'
       $.clock.every(POLL_MS, async () => {
         if (offerDue) await findOffer($)
@@ -1523,7 +1617,10 @@ export const register: Register = on => {
       })
       $.clock.every(REFRESH_MS, async () => {
         const panes = await $.ui.panes()
-        if (panes.some(pane => pane.id === PANE)) await refresh($)
+        if (panes.some(pane => pane.id === PANE)) {
+          await refresh($)
+          if ((await read($, view)) === 'queue') await showHeld($)
+        }
         await watchTodo($)
         await drainQueue($)
         await watchPickups($)
@@ -1538,6 +1635,7 @@ export const register: Register = on => {
   on('turn.complete', async ($, e, next) => {
     const done = await next(e)
     if (e.agentId === undefined && e.reason === 'answer') void syncTodo($, e.answer)
+    if (e.agentId === undefined) void showHeld($)
     return done
   })
 
@@ -1552,7 +1650,11 @@ export const register: Register = on => {
     if (e.reason === 'clear' || e.reason === 'resume') carried = await boundPath($)
     offerDue = e.reason === 'clear' && (await $.env.get('NOTES_KEEPING_OFFER')) !== 'off'
     await update($, offer, () => null)
-    if (e.reason === 'clear') showQueue($, await update($, queue, () => []))
+    // The saved notes stay with the conversation that ends; the next one can load them.
+    openTodos = 0
+    await update($, kept, () => [])
+    await update($, removed, () => null)
+    showQueue($, await update($, queue, list => (e.reason === 'clear' ? [] : list.filter(pair => pair.saved === undefined))))
     return next(e)
   })
 
@@ -1627,7 +1729,8 @@ export const register: Register = on => {
         case 'important': {
           const text = rest || (await selected($))
           if (text === '') return { text: 'Nothing to keep: give text or select some first.' }
-          return { text: await important($, text, rest === '' ? AGENT_TAG : USER_TAG) }
+          await keep($, text)
+          return { text: 'Kept.' }
         }
         case 'reply': {
           const picked = await $.ui.selection()
@@ -1704,12 +1807,14 @@ export const register: Register = on => {
     const isOwn = e.origin.kind === 'composer' && e.isMeta !== true
     // Typed at the terminal or sent from the user's phone; Claude Code starts other turns by itself.
     const isUser = isOwn || e.origin.kind === 'bridge'
-    const pending = isOwn ? await read($, queue) : []
+    const changes = isUser && e.isMeta !== true ? await listsChanges($) : { todos: [], notes: [] }
+    const sent = new Set(changes.notes.map(note => note.id))
+    const pending = [...changes.notes.map(pairOf), ...(isOwn ? (await read($, queue)).filter(pair => pair.saved === undefined) : [])]
     let text = e.text
     if (pending.length > 0) {
       text = [...queuedBlocks(pending, false), e.text].join('\n\n')
       warn($, told('', await edit($, 'reply', md => addTurn(md, pending, e.text))))
-      showQueue($, await update($, queue, () => []))
+      showQueue($, await update($, queue, list => list.filter(pair => (pair.saved === undefined ? !isOwn : !sent.has(pair.saved)))))
     }
     const path = await boundPath($)
     const isResumed = resumed
@@ -1717,7 +1822,7 @@ export const register: Register = on => {
     const id = await $.session.id()
     const shared = e.isMeta !== true && pendingWorklist.delete(id) ? await worklistContext($) : []
     if (e.isMeta !== true) {
-      if (isUser) shared.push(...(await listsContext($, id)))
+      if (changes.todos.length > 0) shared.push(changedText(changes.todos))
       offerDue = false
       const offered = await read($, offer)
       if (offered !== null) {
@@ -1873,17 +1978,8 @@ export const register: Register = on => {
         <Text dimColor wrap="truncate-end">
           Selected: {current.selection.replace(/\s+/g, ' ').slice(0, width)}
         </Text>
-        <Button key="reply-open" plain hotkey="1" action={ACTION} label="Reply" onPress={() => openReply($, current)} />
-        <Button
-          key="important"
-          plain
-          hotkey="2"
-          label="Important"
-          onPress={async () => {
-            warn($, await important($, current.selection, AGENT_TAG))
-            await finish($, current.selection)
-          }}
-        />
+        <Button key="reply-open" plain hotkey="1" action={ACTION} label="Note" onPress={() => openReply($, current)} />
+        <Button key="keep" plain hotkey="2" label="Keep" onPress={() => keepSelected($, current.selection)} />
         <Button key="dismiss" plain hotkey="3" label="Dismiss" onPress={() => finish($, current.selection)} />
       </Box>
     )
@@ -1924,17 +2020,8 @@ export const register: Register = on => {
           {AGENT_TAG} {preview}
         </Text>
         <Box flexDirection="row" gap={2}>
-          <Button key="reply-open" plain hotkey="r" action={ACTION} label="Reply" onPress={() => openReply($, current)} />
-          <Button
-            key="important"
-            plain
-            hotkey="i"
-            label="Important"
-            onPress={async () => {
-              warn($, await important($, current.selection, AGENT_TAG))
-              await finish($, current.selection)
-            }}
-          />
+          <Button key="reply-open" plain hotkey="n" action={ACTION} label="Note" onPress={() => openReply($, current)} />
+          <Button key="keep" plain hotkey="i" label="Keep" onPress={() => keepSelected($, current.selection)} />
           <Button key="dismiss" plain hotkey="x" label="Dismiss" onPress={() => finish($, current.selection)} />
         </Box>
       </Box>
@@ -1952,6 +2039,8 @@ export const register: Register = on => {
     const isEditing = await read($, editing)
     const at = await read($, view)
     const list = await read($, queue)
+    const keptTexts = await read($, kept)
+    const undo = await read($, removed)
     const s = current?.sections
     const late = overdue(unpicked(s?.logs ?? ''), await $.clock.now())
     const unordered: Todo[] = s === undefined ? [] : items(s.todo).map(item => ({ id: keyOf(item.text), status: item.status, text: `${shown(item)}${why(item)}` }))
@@ -1984,9 +2073,8 @@ export const register: Register = on => {
         {tab('todos', 't', 'Todos', 'todos')}
         {tab('paste', 'n', 'Paste', 'paste')}
         {tab('objectives', 'o', 'Objectives', 'objectives')}
-        {tab('important', 'i', 'Important', 'important')}
         {tab('chat', 'c', 'Chat', 'chat')}
-        {tab('queue', 'q', `Queue (${list.length})`, 'queue')}
+        {tab('queue', 'q', `Notes (${list.length})`, 'queue')}
         {late.length === 0 ? null : <Button key="unread" plain label={`${late.length} unread by firstmate`} onPress={go('queue')} />}
         {tab('history', 'h', 'History', 'history')}
         {tab('logs', 'l', 'Logs', 'logs')}
@@ -2384,7 +2472,7 @@ export const register: Register = on => {
                   submitLabel="keep"
                   onSubmit={async (value: string) => {
                     if (value.trim() === '') return
-                    await update($, queue, rows => rows.map((row, j) => (j === i ? { ...row, user: value.trim() } : row)))
+                    await rewordQueued($, i, value.trim())
                   }}
                 />
               )}
@@ -2394,12 +2482,24 @@ export const register: Register = on => {
                 dimColor
                 label="[remove]"
                 onPress={async () => {
-                  const next = await update($, queue, rows => rows.filter((_, j) => j !== i))
-                  showQueue($, next)
+                  if (pair.saved !== undefined) return changeHeld($, 'note', pair.saved, 'remove')
+                  showQueue($, await update($, queue, rows => rows.filter((_, j) => j !== i)))
                 }}
               />
             </Box>
           ))}
+          <Text bold>Kept ({keptTexts.length})</Text>
+          {keptTexts.length === 0 ? <Text dimColor>Nothing kept.</Text> : null}
+          {keptTexts.map(({ id, text }) => (
+            <Box key={`kept:${id}`} flexDirection="row" columnGap={2}>
+              <Box flexGrow={1} flexShrink={1}>
+                <Text wrap="wrap">{text}</Text>
+              </Box>
+              <Button key={`drop:${id}`} plain dimColor label="[remove]" onPress={() => changeHeld($, 'keep', id, 'remove')} />
+            </Box>
+          ))}
+          {undo === null ? null : <Button key="undo" plain hotkey="u" label="Undo remove" onPress={() => changeHeld($, undo.noun, undo.id, 'restore')} />}
+          {s === undefined || s.important === '' ? null : body('Important, from the notes file', s.important)}
           {hint('Tab to a reply, edit it, Enter keeps it. [remove] drops it. s moves the replies into the prompt, b goes back.')}
         </Box>
       )
@@ -2555,7 +2655,8 @@ export const register: Register = on => {
       const one = (await allNotes($)).find(note => note.id === openId)
       const isQueued = list.some(pair => pair.note?.id === openId)
       const editQueued = async (value: string) => {
-        await update($, queue, pairs => pairs.map(pair => pair.note?.id === openId ? { ...pair, user: value } : pair))
+        if (value.trim() === '') return
+        await rewordQueued($, list.findIndex(one => one.note?.id === openId), value.trim())
         $.ui.toast('Queued note updated.')
         $.ui.invalidate('ui.render')
       }
@@ -2569,8 +2670,6 @@ export const register: Register = on => {
           {hint(isQueued ? 'Enter updates it. b goes back' : 'Read-only. b goes back')}
         </Box>
       )
-    } else if (at === 'important') {
-      content = body('Important', s?.important ?? '')
     } else if (at === 'chat') {
       content = body('Chat', s?.chat ?? '')
     } else {
@@ -2584,7 +2683,7 @@ export const register: Register = on => {
             </Box>
           )}
           {current === null ? <Text dimColor>No notes for this session yet; the first write starts them.</Text> : <Text dimColor wrap="truncate-start">{current.path}</Text>}
-          {hint('t todos, n paste, o objectives (u adds an update there), i important, c chat, q queue, h history, l logs, s send queue, Esc closes')}
+          {hint('t todos, n paste, o objectives (u adds an update there), c chat, q notes and kept texts, h history, l logs, s send queue, Esc closes')}
         </Box>
       )
     }

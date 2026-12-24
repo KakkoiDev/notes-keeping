@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { nameParts, newestFirst, sections } from './notes'
+import { todoLine } from './offer'
 import { idFor, items, type Status } from './todo'
 
 // new: nobody started it. stuck always has a reason. done and dropped are closed.
@@ -14,14 +15,17 @@ export type Todo = { id: string; title: string; detail: string | null; state: St
 export type Caller = { cwd: string; session: string | undefined; actor: string; request: string | undefined }
 // One earlier conversation of the project. at: its last change, in epoch milliseconds.
 export type Previous = { id: string; at: number; title: string; open: number; kept: number; waiting: number }
-// The user's note on a part (quote) of the agent's text.
-export type Note = { id: number; quote: string; text: string }
+// The user's note on a part (quote) of the agent's text. row and at: the transcript row the part is in, and which
+// occurrence of it there; null when the note came from elsewhere.
+export type Note = { id: number; quote: string; text: string; row: string | null; at: number | null }
+export type Kept = { id: number; text: string }
 // What a conversation holds. waiting: notes not sent yet. elsewhere: open todos left out of a loaded old file, since another list already holds them.
 export type View = { title: string | null; todos: Todo[]; kept: string[]; waiting: number; done: number; dropped: number; elsewhere: number }
 
 export class ListError extends Error {}
 
 const TODO = 'id, title, detail, state, reason'
+const NOTE = 'id, quote, text, row, at'
 const OFFERED = 3
 
 // Each entry upgrades the store by one version.
@@ -61,6 +65,11 @@ const SCHEMA = [
      id INTEGER PRIMARY KEY, list INTEGER NOT NULL REFERENCES lists (id), quote TEXT NOT NULL, text TEXT NOT NULL, sent INTEGER
    );
    CREATE INDEX notes_by_list ON notes (list, id);`,
+  // removed: when the user removed it; NULL while it counts.
+  `ALTER TABLE notes ADD COLUMN row TEXT;
+   ALTER TABLE notes ADD COLUMN at INTEGER;
+   ALTER TABLE notes ADD COLUMN removed INTEGER;
+   ALTER TABLE kept ADD COLUMN removed INTEGER;`,
 ]
 
 // One database, so that a change, its log row and its request id are saved together or not at all.
@@ -179,22 +188,52 @@ export function setTodo(db: Database, caller: Caller, id: string, state: Move, r
   })
 }
 
-export function addNote(db: Database, caller: Caller, quote: string, text: string): Note {
-  return change(db, caller, ['note.add', quote, text], () => {
+export function addNote(db: Database, caller: Caller, note: Omit<Note, 'id'>): Note {
+  const { quote, text, row, at } = note
+  return change(db, caller, ['note.add', quote, text, row, at], () => {
     const list = ensureList(db, caller)
-    const id = Number(db.run('INSERT INTO notes (list, quote, text) VALUES (?, ?, ?)', [list, quote, text]).lastInsertRowid)
+    const id = Number(db.run('INSERT INTO notes (list, quote, text, row, at) VALUES (?, ?, ?, ?, ?)', [list, quote, text, row, at]).lastInsertRowid)
     record(db, caller, { action: 'note.add', list, now: text })
-    return { id, quote, text }
+    return { id, ...note }
   })
 }
 
-export function keepText(db: Database, caller: Caller, text: string): { text: string } {
+export function keepText(db: Database, caller: Caller, text: string): Kept {
   return change(db, caller, ['keep', text], () => {
     const list = ensureList(db, caller)
-    db.run('INSERT INTO kept (list, text) VALUES (?, ?)', [list, text])
+    const id = Number(db.run('INSERT INTO kept (list, text) VALUES (?, ?)', [list, text]).lastInsertRowid)
     record(db, caller, { action: 'keep', list, now: text })
-    return { text }
+    return { id, text }
   })
+}
+
+// The notes and kept texts are the user's words: an agent adds one when asked, and changes none.
+function changeOwn(db: Database, caller: Caller, noun: 'note' | 'keep', verb: string, id: number, text: string | null, write: (list: number) => void): { id: number } {
+  if (caller.actor !== 'human') throw new ListError('only the user changes or removes a note or a kept text')
+  return change(db, caller, [`${noun}.${verb}`, id, text], () => {
+    const found = db.query<{ list: number }, [number]>(noun === 'note' ? 'SELECT list FROM notes WHERE id = ?' : 'SELECT list FROM kept WHERE position = ?').get(id)
+    if (found === null) throw new ListError(`no ${noun === 'note' ? 'note' : 'kept text'} has the id ${id}`)
+    write(found.list)
+    record(db, caller, { action: `${noun}.${verb}`, list: found.list, was: `${id}`, now: text })
+    return { id }
+  })
+}
+
+export function editNote(db: Database, caller: Caller, id: number, text: string): { id: number } {
+  return changeOwn(db, caller, 'note', 'edit', id, text, () => {
+    if (db.run('UPDATE notes SET text = ? WHERE id = ? AND sent IS NULL', [text, id]).changes === 0) throw new ListError(`note ${id} is already sent`)
+  })
+}
+
+export function removeOwn(db: Database, caller: Caller, noun: 'note' | 'keep', id: number): { id: number } {
+  return changeOwn(db, caller, noun, 'remove', id, null, () =>
+    db.run(noun === 'note' ? 'UPDATE notes SET removed = ? WHERE id = ?' : 'UPDATE kept SET removed = ? WHERE position = ?', [Date.now(), id]))
+}
+
+// A removed or sent note waits again; a removed kept text is kept again.
+export function restoreOwn(db: Database, caller: Caller, noun: 'note' | 'keep', id: number): { id: number } {
+  return changeOwn(db, caller, noun, 'restore', id, null, () =>
+    db.run(noun === 'note' ? 'UPDATE notes SET removed = NULL, sent = NULL WHERE id = ?' : 'UPDATE kept SET removed = NULL WHERE position = ?', [id]))
 }
 
 function isOpen(todo: Todo): boolean {
@@ -206,12 +245,12 @@ function todosOf(db: Database, chain: readonly number[]): Todo[] {
   return chain.toReversed().flatMap(list => db.query<Todo, [number]>(`SELECT ${TODO} FROM todos WHERE list = ? ORDER BY position`).all(list))
 }
 
-function keptOf(db: Database, chain: readonly number[]): string[] {
-  return chain.toReversed().flatMap(list => db.query<{ text: string }, [number]>('SELECT text FROM kept WHERE list = ? ORDER BY position').all(list).map(row => row.text))
+function keptOf(db: Database, chain: readonly number[]): Kept[] {
+  return chain.toReversed().flatMap(list => db.query<Kept, [number]>('SELECT position AS id, text FROM kept WHERE list = ? AND removed IS NULL ORDER BY position').all(list))
 }
 
 function waitingOf(db: Database, chain: readonly number[]): Note[] {
-  return chain.toReversed().flatMap(list => db.query<Note, [number]>('SELECT id, quote, text FROM notes WHERE list = ? AND sent IS NULL ORDER BY id').all(list))
+  return chain.toReversed().flatMap(list => db.query<Note, [number]>(`SELECT ${NOTE} FROM notes WHERE list = ? AND sent IS NULL AND removed IS NULL ORDER BY id`).all(list))
 }
 
 function titleOf(db: Database, chain: readonly number[]): string | null {
@@ -232,7 +271,7 @@ function viewOf(db: Database, list: number, elsewhere = 0): View {
   const chain = chainOf(db, list)
   const todos = todosOf(db, chain)
   const count = (state: State) => todos.filter(todo => todo.state === state).length
-  return { title: titleOf(db, chain), todos: todos.filter(isOpen), kept: keptOf(db, chain), waiting: waitingOf(db, chain).length, done: count('done'), dropped: count('dropped'), elsewhere }
+  return { title: titleOf(db, chain), todos: todos.filter(isOpen), kept: keptOf(db, chain).map(kept => kept.text), waiting: waitingOf(db, chain).length, done: count('done'), dropped: count('dropped'), elsewhere }
 }
 
 // The agent of this conversation knows about every change so far.
@@ -271,6 +310,24 @@ export function markSent(db: Database, notes: readonly Note[]): void {
   db.transaction(() => {
     for (const { id } of notes) db.run('UPDATE notes SET sent = ? WHERE id = ?', [Date.now(), id])
   }).immediate()
+}
+
+// Hands the waiting notes over: whoever asks first gets them.
+export function sendNotes(db: Database, caller: Caller): Note[] {
+  return change(db, caller, ['note.send'], () => {
+    const list = currentList(db, caller)
+    const notes = list === undefined ? [] : waitingOf(db, chainOf(db, list))
+    markSent(db, notes)
+    return notes
+  })
+}
+
+// What the user sees of a conversation: the count of open todos, the notes that wait and the kept texts.
+export function heldOf(db: Database, caller: Caller): { open: number; notes: Note[]; kept: Kept[] } {
+  const list = currentList(db, caller)
+  if (list === undefined) return { open: 0, notes: [], kept: [] }
+  const chain = chainOf(db, list)
+  return { open: todosOf(db, chain).filter(isOpen).length, notes: waitingOf(db, chain), kept: keptOf(db, chain) }
 }
 
 // What the conversation's agent left open at the end of a turn. Each change is reminded of once.
@@ -443,10 +500,6 @@ export function titleNotes(db: Database, caller: Caller, title: string): { title
     record(db, caller, { action: 'notes.title', list, now: title })
     return { title }
   })
-}
-
-export function todoLine(todo: Todo): string {
-  return `${todo.id}  ${todo.state}  ${todo.title}${todo.reason === null ? '' : ` (${todo.reason})`}`
 }
 
 // What an agent reads after a load. Over `limit` characters the oldest todos become a count, then the oldest kept texts.

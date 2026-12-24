@@ -91,11 +91,11 @@ Session notes in `~/.notes-keeping/<date>-<time>-<project>-<session>.md`, commit
 | --- | --- |
 | `init [--new] [objectives]` | start this session's notes; text sets the objectives |
 | `objectives <text>`, `update <text>` | set the objectives; once set, add an `[UPDATE]` under `## Updates` |
-| `important [text]` | add text, or the selected text, to `# Important` |
+| `important [text]` | keep text, or the selected text (see [Notes and kept texts](#notes-and-kept-texts-for-any-agent)) |
 | `reply <text>` | queue the selected text and your reply |
 | `paste [--from <source>] [text]` | queue pasted text (a Slack message, an email) as its own entry; no text takes the clipboard. `--from` takes one word |
 | `note <text>` | add a note to the last pasted text; each note is one more line |
-| `replies` | open the panel at the queue view |
+| `replies` | open the panel at the Notes view |
 | `todo [sync]` | show the todo list; `sync` runs Laya over the objectives and the last reply now |
 | `tasks list`, `tasks create <JSON>`, `tasks edit <id> <JSON>` | read and edit the shared local worklist |
 | `history [n\|file\|path]` | list earlier notes or continue one by number, filename, or external path. Copies its objectives, updates, and open todo items with their statuses under a `Continuation of:` line. Objectives with only done or declined items stay behind |
@@ -171,6 +171,10 @@ read. A `[!]` item has no reason in the file, so it loads as `stuck (blocked in 
 ```sh
 notes-keeping note add --quote 'The limit is 100 a minute.' --text 'Is that per user?'
 notes-keeping keep --text 'Deploys run from main only.'
+notes-keeping notes show                # the waiting notes, the kept texts and their ids
+notes-keeping note edit ID --text 'Per user or per team?'
+notes-keeping note remove ID            # or: keep remove ID; restore puts it back
+notes-keeping note send                 # print the waiting notes and mark them sent
 ```
 
 - A note is your remark on a part of the agent's reply. It waits, then goes out once with your next message.
@@ -178,9 +182,11 @@ notes-keeping keep --text 'Deploys run from main only.'
   after.
 - A kept text comes back after a resume, a compaction and a load.
 - Loading earlier notes takes their waiting notes along.
-- Each text is at most 4,000 characters. An agent adds one only when you ask.
+- A note or kept text is at most 4,000 characters, a quote 20,000. An agent adds one only when you ask.
+- Only you change or remove one: these commands refuse an agent. A sent note cannot be edited.
 
-The panel does not show these yet: Reply and Important on selected text still write to the session notes file.
+In Claude Code, `n` and `i` on selected text write here, and the panel's Notes view lists both. Text that older versions
+put under `# Important` stays in the session notes file and is shown there too.
 
 ## The panel
 
@@ -194,22 +200,21 @@ Toggle with ctrl+q (see below), `/notes-keeping show` / `hide`, or the `Notes` b
 | `t` | Todos view: the todo list, each to-do with the firstmate work linked to it (see [Todo list](#todo-list)), and the notes file path |
 | `n` | Paste view: paste outside text (a Slack message) and note parts of it (see [Pasted text](#pasted-text)) |
 | `o` | Objectives view: objectives and updates |
-| `i` | Important view |
 | `c` | Chat view |
-| `q` | Queue view: under a `Not picked up by firstmate` group (see [Picked up by firstmate](#picked-up-by-firstmate)), every queued reply in its own editable field. The queue holds only what you send by hand: replies and notes on pasted text |
+| `q` | Notes view: the kept texts, each with `[remove]`, what the notes file holds under `# Important`, and the queue: under a `Not picked up by firstmate` group (see [Picked up by firstmate](#picked-up-by-firstmate)), every queued reply in its own editable field. The queue holds only what you send by hand: replies and notes on pasted text |
 | `h` | History view: earlier notes, newest first; Up and Down pick one, Enter opens a read-only preview of what it holds, `a` attaches the picked note after a `y` / `n` confirmation (same copy as `/notes-keeping history <n\|file>`, so done and declined items stay behind); the original is never written. `b` in a preview or the confirmation steps back |
 | `l` | Logs view: the `# Logs` section of the notes file, newest first, read-only: time (UTC), who, item, `from -> to` (or the text of an objective or update) |
 | `s` | Send queue: put every queued reply into the prompt box, clear the queue, record them in `# Chat`; the keyboard moves to the prompt with them, so Enter sends them (ctrl+x tab returns to the panel) |
 | `w` | in the Todos view, beside the line under the list: the Work view, the work no open to-do links (see [Work view](#work-view)); drawn only while there is some |
 | `b` | Back to the Todos view (shown in every view but Todos); from a Work row's details, back to the Work view; from a report, back to where `v` was pressed |
-| `u` | in the Objectives view: opens an input; Enter appends the text as a new `[UPDATE]` under `## Updates` (while the objectives are still empty it sets them instead) |
+| `u` | in the Notes view, after a `[remove]`: puts back the note or kept text removed last. In the Objectives view: opens an input; Enter appends the text as a new `[UPDATE]` under `## Updates` (while the objectives are still empty it sets them instead) |
 | `e` | in the Objectives view: opens the notes file in `$VISUAL`, else `$EDITOR`, in a tmux popup (`tmux display-popup -E`; the session must run inside tmux), then shows and commits what the editor saved and runs the todo list over it, so an `[UPDATE]` written there becomes an item as one from `u` does; an `[UPDATE]` header the editor left with no text under it makes no item, and a toast names it. Todo runs keep writing the file while the editor is open. From the update box (after `u`, once the objectives are set), where `e` is typed into the field, ctrl+e does it instead (bind `{ "context": "PaneField", "bindings": { "ctrl+e": "app:toggleDiffNoiseFilter" } }` in `~/.claude/keybindings.json`), or a click on Open in editor: it first appends `[UPDATE] <time>` under `## Updates` holding the box's text, opens the editor on the line after it (`file:line` for hx, `+line` for vi, vim, nvim, nano, emacs and kak, the top of the file otherwise), and drops that header again if the editor leaves it empty |
 
-Every row is also clickable. A click in the panel leaves the keyboard there, even when the prompt held it before, so its keys work next; a click on a todo row's marker also selects that row for `f`, `p` and `d`. In the Queue view, Tab to a reply, edit its text, Enter keeps it; `[remove]` beside a reply drops it.
+Every row is also clickable. A click in the panel leaves the keyboard there, even when the prompt held it before, so its keys work next; a click on a todo row's marker also selects that row for `f`, `p` and `d`. In the Notes view, Tab to a reply, edit its text, Enter keeps it; `[remove]` beside a reply drops it. Notes added from a terminal appear there within 5 seconds.
 
 Any text the panel puts into the prompt box (`s`, and Enter in a Work view answer) moves the keyboard to the prompt: Claude Code takes the keyboard from a panel whenever the prompt's text changes, and gives no panel the keyboard while the prompt holds a draft. ctrl+x tab moves it back to the panel (pressed again when a bar above the prompt takes it first).
 
-Under the prompt, once a reply is queued: click `[send queue: n]` (same as `s`) or `[edit queue]` (opens the panel at the queue view).
+Under the prompt, once a reply is queued: click `[send queue: n]` (same as `s`) or `[edit queue]` (opens the panel at the Notes view). The status line counts the open todos of the conversation and what is queued.
 
 ## Selection pane
 
@@ -217,15 +222,15 @@ Select text in the transcript and hold still. The Selection pane opens (text sel
 
 | Key | Does |
 | --- | --- |
-| `r` | Reply: the box shows the whole selected text, wrapped (the pane grows to 12 rows, then scrolls); type the reply, Enter queues it with the selected text |
-| `i` | Important: add the selected text to `# Important` |
+| `n` | Note: the box shows the whole selected text, wrapped (the pane grows to 12 rows, then scrolls); type the reply, Enter queues it with the selected text |
+| `i` | Keep: the selected text comes back after a resume, a compaction and a load |
 | `x` | Dismiss |
 
-Any other key hands the keyboard back to the prompt and closes the pane. The pane is opened by a timer, not by a key press, so the terminal seats it only from 144 columns (110 once you have opened it yourself and not closed it by hand). Below that the same actions are a bar above the prompt on keys `1` Reply, `2` Important, `3` Dismiss, and a toast says so once per session with the width it needs.
+Any other key hands the keyboard back to the prompt and closes the pane. The pane is opened by a timer, not by a key press, so the terminal seats it only from 144 columns (110 once you have opened it yourself and not closed it by hand). Below that the same actions are a bar above the prompt on keys `1` Note, `2` Keep, `3` Dismiss, and a toast says so once per session with the width it needs.
 
 Leaving the pane never blocks the next selection: Esc, the close mark, `x`, `i`, a sent reply, the Ctrl+q chord, switching tabs, and a click in the transcript (which also closes an open reply box) each leave the next selection free to open the menu. Selecting the same text again after Esc opens the menu once the poll (every 600 ms) has read any other text in between, as it does during a drag; a re-selection quicker than that (a double click on the same word) does nothing while the terminal still holds the old selection, because the plugin cannot tell it from a retained one. An empty reply keeps the box open.
 
-Queued replies go out ahead of your next message when you press Enter, unless you moved them into the prompt first with `s`.
+Queued replies go out ahead of your next message, typed here or sent from your phone, unless you moved them into the prompt first with `s`. They are saved: a conversation that ends before your next message still has them when it is resumed or loaded. After `/clear` they stay with the old conversation. When a reply cannot be saved (over 4,000 characters, or the store is locked), a toast says so and it is queued until the session ends. Notes on pasted text are not saved.
 
 ## Pasted text
 
@@ -260,7 +265,7 @@ Sending leaves the text in the view and clears its highlights, so the next notes
 The commands below do the same from the prompt, sending the whole text with its notes as one block:
 
 1. `/notes-keeping paste --from Slack <the message>` (or copy it and run `/notes-keeping paste`).
-2. `/notes-keeping note <text>` once per note, or edit the notes in the Queue view (`q`), where the entry is the line `[PASTED from Slack] ...` with its notes in the field under it.
+2. `/notes-keeping note <text>` once per note, or edit the notes in the Notes view (`q`), where the entry is the line `[PASTED from Slack] ...` with its notes in the field under it.
 3. Press Enter on your next message (or `s` in the panel): Claude gets the text and its notes as one block ahead of what you typed, and `# Chat` records the same block:
 
 ```
@@ -276,7 +281,7 @@ what should I answer?
 
 A reply to text selected inside one block of Claude's reply is a note anchored there. From the moment it is queued, that text in the transcript is drawn in magenta; a plain click on its line opens the panel at the note: the quoted text, your reply, and whether it is still queued (`b` goes back). A line holding several notes opens the first; each other one has an `also: <quoted text>` button under the line. The mark comes back after scrolling, a resize and `--continue`.
 
-In `# Chat` the anchor follows the quoted text: `[AI_AGENT] brown fox <!-- note:13y3ouz row:<message id> at:0 -->`. `row` is the transcript row the text was selected in and `at` which occurrence of the text in that row; leave the comment in place when you edit the file. The prompt Claude receives carries the pair without it.
+In `# Chat` the anchor follows the quoted text: `[AI_AGENT] brown fox <!-- note:s12 row:<message id> at:0 -->`. `note` is the note's id, `row` is the transcript row the text was selected in and `at` which occurrence of the text in that row; leave the comment in place when you edit the file. The prompt Claude receives carries the pair without it.
 
 A reply on text that already holds a pair (a note on a note) keeps the quoted tags apart from the pair's own: a line of quoted or pasted text that opens with `[AI_AGENT] ` or `[USER] ` gets a backslash, `\[USER] show me`, as a heading line does. The note reads back with the text as selected.
 
@@ -686,7 +691,7 @@ The time in `picked up by firstmate HH:MM` is when firstmate acknowledged the no
 plugin saw it. Status changes alone (a click, a Laya or firstmate move) are still sent to firstmate but not recorded.
 
 An item recorded 5 minutes ago or more with no `picked-up` row is not picked up: firstmate may have crashed. The panel
-header shows `N unread by firstmate` beside `Queue (n)` (a click opens the Queue view), and the Queue view opens on a
+header shows `N unread by firstmate` beside `Notes (n)` (a click opens the Notes view), and the Notes view opens on a
 `Not picked up by firstmate (N)` group, one line per item: what it holds, then `recorded <age> ago`. An item leaves both
 once its `picked-up` row lands.
 
