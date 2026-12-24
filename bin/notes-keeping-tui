@@ -353,14 +353,12 @@ def list_popup(session: str) -> None:
             draw_list(session, held, entries, cursor, message)
             message = ""
             key = read_key()
-            if key == "\x1b":
-                if not select.select([sys.stdin], [], [], 0.03)[0]:
-                    return
-                key = {b"[A": "k", b"OA": "k", b"[B": "j", b"OB": "j"}.get(os.read(sys.stdin.fileno(), 2), "")
-            if key in ("q", "\x03"):
+            if key in ("\x1b", "q", "\x03"):
                 return
-            if key in ("j", "k"):
-                cursor += 1 if key == "j" else -1
+            if key in ("j", "\x1b[B", "\x1bOB"):
+                cursor += 1
+            elif key in ("k", "\x1b[A", "\x1bOA"):
+                cursor -= 1
             elif key == "x" and entries:
                 kind, entry = entries[cursor]
                 done, message = store_command(session, kind, "remove", str(entry["id"]))
@@ -461,9 +459,17 @@ def sanitized(text: str) -> str:
 
 
 def read_key() -> str:
+    """One key: a character, or the whole sequence of an arrow or another special key. Esc alone is "\\x1b"."""
     first = os.read(sys.stdin.fileno(), 1)
     if not first:
         raise ValueError("popup input closed")
+    if first == b"\x1b":
+        while select.select([sys.stdin], [], [], 0.03)[0]:
+            char = os.read(sys.stdin.fileno(), 1)
+            first += char
+            if not char or first not in (b"\x1b[", b"\x1bO") and (first[1:2] != b"[" or 0x40 <= char[0] <= 0x7E):
+                break
+        return first.decode("utf-8", errors="ignore")
     lead = first[0]
     extra = 3 if 0xF0 <= lead <= 0xF4 else 2 if 0xE0 <= lead <= 0xEF else 1 if 0xC2 <= lead <= 0xDF else 0
     for _ in range(extra):

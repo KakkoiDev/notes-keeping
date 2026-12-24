@@ -131,9 +131,18 @@ try:
     tmux('set-option', '-p', '-t', pane, '@notes-keeping-session', 'selected01-fixture')
     shown = pick()
     assert b'selected fixture URI' in shown and b"this pane's conversation" in shown, shown
+    # An arrow key is not Esc: it neither closes the popup nor asks to abandon the note, and leaves nothing in it.
+    keys(b'\x1b[C')
+    time.sleep(0.2)
     keys(b'n')
     expect(b'Ctrl+S')
-    keys(b'Synthetic note\x13')
+    keys(b'Synthetic\x1b[D\x1b[1;5C\x1b[3~ not')
+    expect(b'not')
+    keys(b'\x1b')
+    expect(b'Abandon these draft edits?')
+    keys(b'n')
+    expect(b'Continuing edit.')
+    keys(b'e\x13')
     until_closed()
     assert not copy_log.exists(), 'direct capture ran the normal copy command'
     assert not tmux('list-buffers', '-F', '#{buffer_name}'), 'direct capture added a paste buffer'
