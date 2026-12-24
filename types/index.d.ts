@@ -64,7 +64,7 @@ export type FleetRow = {
 export type SubLine = { text: string }
 
 // Earlier notes of this directory, newest first, as `notes list` prints them; more when older ones were left out.
-export type Offer = { notes: { id: string; at: number; title: string; open: number; kept: number }[]; more: boolean }
+export type Offer = { notes: { id: string; at: number; title: string; open: number; kept: number; waiting: number }[]; more: boolean }
 
 // at: when the plugin read it, in clock milliseconds.
 export type Fleet = { rows: FleetRow[]; at: number }

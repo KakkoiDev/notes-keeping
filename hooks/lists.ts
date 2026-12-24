@@ -13,9 +13,11 @@ export type Todo = { id: string; title: string; detail: string | null; state: St
 // Who calls and from where. session: the harness's conversation id; undefined in a plain terminal.
 export type Caller = { cwd: string; session: string | undefined; actor: string; request: string | undefined }
 // One earlier conversation of the project. at: its last change, in epoch milliseconds.
-export type Previous = { id: string; at: number; title: string; open: number; kept: number }
-// What a conversation holds. elsewhere: open todos left out of a loaded old file, since another list already holds them.
-export type View = { title: string | null; todos: Todo[]; kept: string[]; done: number; dropped: number; elsewhere: number }
+export type Previous = { id: string; at: number; title: string; open: number; kept: number; waiting: number }
+// The user's note on a part (quote) of the agent's text.
+export type Note = { id: number; quote: string; text: string }
+// What a conversation holds. waiting: notes not sent yet. elsewhere: open todos left out of a loaded old file, since another list already holds them.
+export type View = { title: string | null; todos: Todo[]; kept: string[]; waiting: number; done: number; dropped: number; elsewhere: number }
 
 export class ListError extends Error {}
 
@@ -54,6 +56,11 @@ const SCHEMA = [
    ALTER TABLE sessions ADD COLUMN told INTEGER NOT NULL DEFAULT 0;`,
   // reminded: the last log row when its agent was last reminded at the end of a turn.
   `ALTER TABLE sessions ADD COLUMN reminded INTEGER NOT NULL DEFAULT 0;`,
+  // sent: when the note went to an agent; NULL while it waits.
+  `CREATE TABLE notes (
+     id INTEGER PRIMARY KEY, list INTEGER NOT NULL REFERENCES lists (id), quote TEXT NOT NULL, text TEXT NOT NULL, sent INTEGER
+   );
+   CREATE INDEX notes_by_list ON notes (list, id);`,
 ]
 
 // One database, so that a change, its log row and its request id are saved together or not at all.
@@ -172,6 +179,24 @@ export function setTodo(db: Database, caller: Caller, id: string, state: Move, r
   })
 }
 
+export function addNote(db: Database, caller: Caller, quote: string, text: string): Note {
+  return change(db, caller, ['note.add', quote, text], () => {
+    const list = ensureList(db, caller)
+    const id = Number(db.run('INSERT INTO notes (list, quote, text) VALUES (?, ?, ?)', [list, quote, text]).lastInsertRowid)
+    record(db, caller, { action: 'note.add', list, now: text })
+    return { id, quote, text }
+  })
+}
+
+export function keepText(db: Database, caller: Caller, text: string): { text: string } {
+  return change(db, caller, ['keep', text], () => {
+    const list = ensureList(db, caller)
+    db.run('INSERT INTO kept (list, text) VALUES (?, ?)', [list, text])
+    record(db, caller, { action: 'keep', list, now: text })
+    return { text }
+  })
+}
+
 function isOpen(todo: Todo): boolean {
   return todo.state !== 'done' && todo.state !== 'dropped'
 }
@@ -183,6 +208,10 @@ function todosOf(db: Database, chain: readonly number[]): Todo[] {
 
 function keptOf(db: Database, chain: readonly number[]): string[] {
   return chain.toReversed().flatMap(list => db.query<{ text: string }, [number]>('SELECT text FROM kept WHERE list = ? ORDER BY position').all(list).map(row => row.text))
+}
+
+function waitingOf(db: Database, chain: readonly number[]): Note[] {
+  return chain.toReversed().flatMap(list => db.query<Note, [number]>('SELECT id, quote, text FROM notes WHERE list = ? AND sent IS NULL ORDER BY id').all(list))
 }
 
 function titleOf(db: Database, chain: readonly number[]): string | null {
@@ -203,7 +232,7 @@ function viewOf(db: Database, list: number, elsewhere = 0): View {
   const chain = chainOf(db, list)
   const todos = todosOf(db, chain)
   const count = (state: State) => todos.filter(todo => todo.state === state).length
-  return { title: titleOf(db, chain), todos: todos.filter(isOpen), kept: keptOf(db, chain), done: count('done'), dropped: count('dropped'), elsewhere }
+  return { title: titleOf(db, chain), todos: todos.filter(isOpen), kept: keptOf(db, chain), waiting: waitingOf(db, chain).length, done: count('done'), dropped: count('dropped'), elsewhere }
 }
 
 // The agent of this conversation knows about every change so far.
@@ -221,18 +250,27 @@ export function fullContext(db: Database, caller: Caller): View | null {
   })
 }
 
-// The todos of the conversation's list that someone else changed since its agent was last told.
-export function changedContext(db: Database, caller: Caller): Todo[] {
+// The todos of the conversation's list that someone else changed since its agent was last told, and the notes that wait.
+// The notes wait until markSent, so that an answer nobody read does not lose them.
+export function changedContext(db: Database, caller: Caller): { todos: Todo[]; notes: Note[] } {
   return change(db, caller, ['context.changes'], () => {
     const list = currentList(db, caller)
-    if (list === undefined) return []
-    const changed = new Set(chainOf(db, list).flatMap(id => db.query<{ todo: string }, [number, string]>(`
+    if (list === undefined) return { todos: [], notes: [] }
+    const chain = chainOf(db, list)
+    const notes = waitingOf(db, chain)
+    const changed = new Set(chain.flatMap(id => db.query<{ todo: string }, [number, string]>(`
       SELECT todo FROM log WHERE list = ?1 AND session IS NOT ?2 AND todo IS NOT NULL
         AND seq > (SELECT told FROM sessions WHERE session = ?2)`).all(id, caller.session!).map(row => row.todo)))
-    if (changed.size === 0) return []
+    if (changed.size === 0) return { todos: [], notes }
     tell(db, caller)
-    return todosOf(db, chainOf(db, list)).filter(todo => changed.has(todo.id))
+    return { todos: todosOf(db, chain).filter(todo => changed.has(todo.id)), notes }
   })
+}
+
+export function markSent(db: Database, notes: readonly Note[]): void {
+  db.transaction(() => {
+    for (const { id } of notes) db.run('UPDATE notes SET sent = ? WHERE id = ?', [Date.now(), id])
+  }).immediate()
 }
 
 // What the conversation's agent left open at the end of a turn. Each change is reminded of once.
@@ -294,11 +332,11 @@ function writtenAt(file: string): number {
   return new Date(`${date}T${time}:00`).getTime()
 }
 
-function headline(title: string | null, todos: readonly { title: string }[], kept: readonly string[]): string {
-  return title ?? todos[0]?.title ?? kept[0]?.split('\n')[0] ?? ''
+function headline(title: string | null, todos: readonly { title: string }[], texts: readonly string[]): string {
+  return title ?? todos[0]?.title ?? texts[0]?.split('\n')[0] ?? ''
 }
 
-// The project's earlier conversations that hold an open todo or a kept text, newest first. One that another conversation
+// The project's earlier conversations that hold an open todo, a kept text or a waiting note, newest first. One that another conversation
 // loaded is left out: that conversation is offered in its place.
 function* previousNotes(db: Database, root: string, caller: Caller): Generator<Previous> {
   const place = placeOf(caller.cwd)
@@ -318,13 +356,16 @@ function* previousNotes(db: Database, root: string, caller: Caller): Generator<P
       const chain = chainOf(db, id)
       if (chain.some(list => mine.has(list))) continue
       const { title, todos, kept } = viewOf(db, id)
-      if (todos.length + kept.length > 0) yield { id: `n${id}`, at, title: headline(title, todos, kept), open: todos.length, kept: kept.length }
+      const waiting = waitingOf(db, chain)
+      if (todos.length + kept.length + waiting.length === 0) continue
+      const texts = [...kept, ...waiting.map(note => note.text)]
+      yield { id: `n${id}`, at, title: headline(title, todos, texts), open: todos.length, kept: kept.length, waiting: waiting.length }
     } else if (!hidden.has(file)) {
       const old = readOld(root, file)
       hidden.add(old.continues)
       const open = old.todos.filter(todo => todo.state !== 'done' && todo.state !== 'dropped')
       const isMine = caller.session !== undefined && old.sessions.includes(caller.session)
-      if (!isMine && open.length + old.kept.length > 0) yield { id: stem(file), at, title: headline(null, open, old.kept), open: open.length, kept: old.kept.length }
+      if (!isMine && open.length + old.kept.length > 0) yield { id: stem(file), at, title: headline(null, open, old.kept), open: open.length, kept: old.kept.length, waiting: 0 }
     }
   }
 }
@@ -419,6 +460,7 @@ export function viewText(view: View, limit: number): string {
     ...(view.kept.length === 0 ? [] : [`Kept texts: ${view.kept.length}`]),
     ...(skippedKept === 0 ? [] : [`${skippedKept} older kept texts are not shown.`]),
     ...view.kept.slice(skippedKept).map(text => `- ${text.replaceAll('\n', '\n  ')}`),
+    ...(view.waiting === 0 ? [] : [`Notes waiting: ${view.waiting}. They come with the user's next message.`]),
     ...(closed.length === 0 ? [] : [`Closed: ${closed.join(', ')}.`]),
     ...(view.elsewhere === 0 ? [] : [`${view.elsewhere} open todos of these notes are already in another conversation's list.`]),
   ].join('\n')
