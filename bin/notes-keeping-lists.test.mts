@@ -457,6 +457,8 @@ test('turn-end reminds once per change: a title older than the todos, and what i
 
   f.run(other, 'notes', 'load')
   f.json(other, 'todo', 'set', id, 'working')
+  f.json(now, 'todo', 'add', '--title', 'Print the guide')
+  f.json(now, 'notes', 'title', 'printing')
   expect(remind()).toBe('')
 })
 
