@@ -1,1 +1,28 @@
-{ "modules": ["./register.tsx"] }
+{
+  "modules": ["./register.tsx"],
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "resume|compact",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -e \"${NOTES_KEEPING_DIR:-$HOME/.notes-keeping}/.lists/lists.sqlite\" ] || exec \"${CLAUDE_PLUGIN_ROOT}/bin/notes-keeping-lists\" context --full --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ ! -e \"${NOTES_KEEPING_DIR:-$HOME/.notes-keeping}/.lists/lists.sqlite\" ] || exec \"${CLAUDE_PLUGIN_ROOT}/bin/notes-keeping-lists\" turn-end --hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

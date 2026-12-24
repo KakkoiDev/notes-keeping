@@ -1,6 +1,6 @@
 import { afterEach, expect, setDefaultTimeout, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -457,4 +457,33 @@ test('turn-end reminds once per change: a title older than the todos, and what i
   f.run(other, 'notes', 'load')
   f.json(other, 'todo', 'set', id, 'working')
   expect(remind()).toBe('')
+})
+
+test("the plugin's command hooks: the whole list after a resume or a compaction, the reminder at the end of a turn", () => {
+  const f = fixture()
+  const plugin = join(import.meta.dir, '..')
+  const { hooks } = JSON.parse(readFileSync(join(plugin, 'hooks', 'hooks.json'), 'utf8'))
+  const cwd = f.dir('app')
+  const env = { ...f.env(), CLAUDE_PLUGIN_ROOT: plugin }
+  const fire = (event: string, more: object = {}) => {
+    const stdin = Buffer.from(JSON.stringify({ hook_event_name: event, session_id: 'now', ...more }))
+    const done = Bun.spawnSync(['sh', '-c', hooks[event][0].hooks[0].command], { cwd, env, stdin })
+    expect([event, done.exitCode, done.stderr.toString()]).toEqual([event, 0, ''])
+    return done.stdout.toString()
+  }
+  expect(fire('Stop') + fire('SessionStart')).toBe('')
+  expect(existsSync(join(f.root, 'notes', '.lists'))).toBe(false)
+
+  const { id } = f.json({ cwd, session: 'now' }, 'todo', 'add', '--title', 'Write the guide')
+  expect(fire('Stop', { stop_hook_active: true })).toBe('')
+  const { hookSpecificOutput: end } = JSON.parse(fire('Stop'))
+  expect(end.hookEventName).toBe('Stop')
+  expect(end.additionalContext).toContain('notes title TEXT --session now')
+  expect(fire('Stop')).toBe('')
+
+  const { hookSpecificOutput: whole } = JSON.parse(fire('SessionStart', { source: 'compact' }))
+  expect(whole.hookEventName).toBe('SessionStart')
+  expect(whole.additionalContext).toContain(`${id}  new  Write the guide`)
+  expect(whole.additionalContext).toContain(`'${cli}' todo set ID working|stuck|done|dropped [--reason TEXT] --session now`)
+  expect(hooks.SessionStart[0].matcher).toBe('resume|compact')
 })
