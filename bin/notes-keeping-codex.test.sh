@@ -173,5 +173,29 @@ PY
 
 check 'bridge trim previews, checks revisions, and archives only old log rows with local history' 0 "$(trim_test; echo $?)"
 
+# Codex remembers the real folder of the version it was installed from, and refuses another one.
+mkdir -p "$H/fake" "$H/v1" "$H/v2"
+cp -R "$(dirname "$ADAPTER")" "$H/v1/bin"
+cp -R "$(dirname "$ADAPTER")" "$H/v2/bin"
+cat > "$H/fake/codex" <<'FAKE'
+#!/usr/bin/env bash
+source="$(dirname "$0")/source"
+case "$*" in
+  'plugin marketplace add '*)
+    root="$(cd "$4" && pwd -P)"
+    [ ! -f "$source" ] || [ "$(cat "$source")" = "$root" ] || exit 1
+    echo "$root" > "$source" ;;
+  'plugin marketplace remove notes-keeping') [ -f "$source" ] && rm "$source" ;;
+esac
+FAKE
+printf '#!/usr/bin/env bash\n' > "$H/fake/notes-keeping"
+chmod +x "$H/fake/codex" "$H/fake/notes-keeping"
+install_codex() { PATH="$H/fake:$PATH" "$H/current/bin/install-codex" >/dev/null 2>&1; echo $?; }
+ln -s "$H/v1" "$H/current"
+check 'the installer adds the plugin to a new Codex' 0 "$(install_codex)"
+ln -sfn "$H/v2" "$H/current"
+check 'the installer runs again after an update' 0 "$(install_codex)"
+check 'and Codex then uses the new version' "$(cd "$H/v2" && pwd -P)" "$(cat "$H/fake/source")"
+
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
