@@ -6,24 +6,17 @@ export type Status = 'todo' | 'in-progress' | 'done' | 'declined' | 'blocked' | 
 // reason: why a paused item is paused, written on its line as <!-- paused:reason --> before the id.
 export type Item = { status: Status; text: string; label?: string; reason?: string; id?: string }
 export type Line = { item: Item } | { raw: string }
-// A candidate with isSure is an item as written (an update, a numbered objective); the others wait for Laya.
+// A candidate with isSure is an item as written (an update, a numbered objective); the others make no item
+// and only match one already in the list.
 export type Candidate = { text: string; isSure: boolean; id?: string }
-// What Laya answered for one item and one reply: its top label and the probability of every option.
-export type Verdict = { label: string; p: number; probs: Record<string, number> }
-export type Decision = { status: Status; label: string; p: number }
-// What the todo list remembers between runs: candidate lines already judged, the status the AI last wrote
-// per item, the items whose status the captain set (by hand or by command), which the log flags when Laya changes them,
-// the items a label was asked for, each asked once, the status the bridge last reported per linked item, and the status
-// the captain clicked per item, which Laya leaves alone while the item keeps it. pauses: the pause reason the bridge last
-// reported per linked item.
+// What the todo list remembers between runs. seen: candidate lines already judged. ai: the status the plugin last wrote per
+// item. pins: the items whose status was set by hand or by command, which the log says when a bridge move replaces it.
+// labeled: the items a label was asked for, each asked once. bridge: the status the bridge last reported per linked item.
+// pauses: the pause reason it last reported per linked item.
 export type Memory = { seen: string[]; ai: Record<string, Status>; pins: string[]; labeled: string[]; bridge: Record<string, Status>; pauses?: Record<string, string> }
 
 export const STATUSES: readonly Status[] = ['todo', 'in-progress', 'done', 'declined', 'blocked', 'paused']
 export const EMPTY: Memory = { seen: [], ai: {}, pins: [], labeled: [], bridge: {} }
-// A line is dropped as background only when Laya is this sure it is not a task.
-export const BACKGROUND_FLOOR = 0.8
-// Laya moves an item to in-progress at this score for "started": no wrong start at 0.7 on eval/bench.py, tune or held-out.
-export const START_FLOOR = 0.7
 
 const MARKS: Record<Status, string> = { todo: ' ', 'in-progress': '~', done: 'x', declined: '-', blocked: '!', paused: '/' }
 
@@ -49,7 +42,6 @@ const UPDATE_INDENT = '    '
 const MAX_LABEL = 48
 const MAX_LABEL_WORDS = 6
 const RANK: Record<Status, number> = { todo: 0, 'in-progress': 1, done: 2, declined: 2, blocked: 1, paused: 1 }
-const STOP = new Set(['this', 'that', 'with', 'from', 'have', 'will', 'your', 'should', 'must', 'into', 'also', 'then', 'than', 'when', 'what', 'they', 'them', 'their', 'there', 'here', 'just', 'make', 'been', 'were', 'does', 'done'])
 
 export function keyOf(text: string): string {
   return text.toLowerCase().replace(/\s+/g, ' ').trim()
@@ -281,8 +273,8 @@ export function cleanLabel(reply: string): string | undefined {
   return bare.split(/\s+/).length > MAX_LABEL_WORDS ? undefined : bare
 }
 
-// Numbered objectives and updates are items as written; any other objective paragraph or bullet waits for Laya, unless it
-// introduces a list (ends in a colon), is a heading or is a single word.
+// Numbered objectives and updates are items as written; any other objective paragraph or bullet is not sure, and is left
+// out when it introduces a list (ends in a colon), is a heading or is a single word.
 function sources(s: Pick<Sections, 'objectives' | 'updates'>): Source[] {
   const goals = blocks(s.objectives).flatMap(block =>
     objectiveHeads(block).flatMap(({ text, id, at, whole }): Source[] => {
@@ -364,81 +356,12 @@ export function itemlessObjectives(objectives: string, list: readonly Item[]): s
     .map(({ block }) => block.lines.join('\n'))
 }
 
-const stem = (word: string): string => word.replace(/(ing|ed|es|s)$/, '').replace(/y$/, 'i')
-
-function tokens(text: string): Set<string> {
-  const lower = text.toLowerCase()
-  const words = (lower.match(/[a-z0-9]+/g) ?? []).filter(word => word.length >= 4 && !STOP.has(word)).map(stem)
-  const bigrams = (lower.match(/[぀-ヿ㐀-鿿]{2,}/g) ?? []).flatMap(run => Array.from({ length: run.length - 1 }, (_, i) => run.slice(i, i + 2)))
-  return new Set([...words, ...bigrams])
-}
-
-const same = (a: string, b: string): boolean => a === b || (Math.min(a.length, b.length) >= 3 && (a.startsWith(b) || b.startsWith(a)))
-const shares = (words: Iterable<string>, reply: ReadonlySet<string>): boolean => [...words].some(word => [...reply].some(other => same(word, other)))
-
-// Token sets and each item's own words, kept per siblings array: a todo run passes one array to every moved() call,
-// which otherwise rebuilds every sibling's tokens for every sentence and every item, seconds of CPU on a 50-item list.
-type Words = { tokens: Map<string, Set<string>>; own: Map<string, Iterable<string>> }
-const memo = new WeakMap<readonly string[], Words>()
-
-function wordsOf(siblings: readonly string[]): Words {
-  const found = memo.get(siblings)
-  if (found !== undefined) return found
-  const made: Words = { tokens: new Map(), own: new Map() }
-  memo.set(siblings, made)
-  return made
-}
-
-function tokensIn(words: Words, text: string): Set<string> {
-  const found = words.tokens.get(text)
-  if (found !== undefined) return found
-  const made = tokens(text)
-  words.tokens.set(text, made)
-  return made
-}
-
-const LINK_IN = /https?:\/\/[^\s<>()`"']*[^\s<>()`"'.,:;!?]/g
-// Links in the reply the item does not hold are removed: their owner and path words (KakkoiDev, pull) are not about it.
-function ownLinks(item: string, answer: string): string {
-  return answer.replace(LINK_IN, link => (item.includes(link) ? link : ''))
-}
-
-// Items of one list share domain words ("notes", "pane"); a reply must share a word only this item has to move it.
-// An item with no word of its own falls back to all its words. Words match by stem and by prefix.
-export function mentions(item: string, answer: string, siblings: readonly string[] = []): boolean {
-  const words = wordsOf(siblings)
-  let own = words.own.get(item)
-  if (own === undefined) {
-    const all = tokensIn(words, item)
-    const others = [...new Set(siblings.filter(text => text !== item).flatMap(text => [...tokensIn(words, text)]))]
-    const mine = [...all].filter(token => !others.some(other => same(token, other)))
-    own = mine.length === 0 ? all : mine
-    words.own.set(item, own)
-  }
-  return shares(own, tokensIn(words, ownLinks(item, answer)))
-}
-
-export function isBackground(pTask: number): boolean {
-  return 1 - pTask >= BACKGROUND_FLOOR
-}
-
-// The status a reply moves an item to, or undefined to leave it: todo to in-progress when Laya says started at START_FLOOR.
-// Laya never closes or declines an item: on eval/bench.py its best held-out score on those moves was 35 of 70. A status
-// the captain set is never moved.
-export function moved(item: Item, answer: string, verdict: Verdict | undefined, siblings: readonly string[] = [], isHandSet = false): Decision | undefined {
-  if (isHandSet || verdict === undefined || item.status !== 'todo' || !mentions(item.text, answer, siblings)) return undefined
-  const p = verdict.probs.started ?? 0
-  const label = Object.keys(verdict.probs).reduce((best, key) => ((verdict.probs[key] ?? 0) > (verdict.probs[best] ?? 0) ? key : best))
-  if (label !== 'started' || p < START_FLOOR) return undefined
-  return { status: 'in-progress', label, p }
-}
-
 // A record's value for an item: under its id, else under its text key (written before the item had an id).
 function pick<T>(record: Readonly<Record<string, T>>, item: Item): T | undefined {
   return record[idOf(item)] ?? record[keyOf(item.text)]
 }
 
-// Pins every item whose status is not the one the AI last wrote, and forgets items that left the list. Entries kept
+// Pins every item whose status is not the one the plugin last wrote, and forgets items that left the list. Entries kept
 // under an item's text key move to its id.
 export function settle(memory: Memory, list: readonly Item[]): Memory {
   const pins = new Set<string>()
@@ -487,7 +410,7 @@ export type Plan = {
 export type Applied = { key: string; text: string; from: Status; to: Status; isHandSet: boolean }
 
 // Applies new items and status moves to the todo section as it is now. A move lands only on an item still in the
-// status Laya read; one the captain changed meanwhile is left, and the bridge report behind the move is not remembered, so
+// status the move starts from; one the captain changed meanwhile is left, and the bridge report behind the move is not remembered, so
 // the next run judges it against the new status. A move on a hand-set item is reported so it can be logged.
 // A pause reason the bridge reports is written on its paused item when the item moves to paused or the reason changed
 // since the last report. A body that changes gives every item an id; every id written is seen.
