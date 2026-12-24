@@ -417,7 +417,8 @@ def draw_list(session: str, held: dict[str, Any], entries: list[tuple[str, dict[
             rows = [f"  {start}{'  ' if text.startswith('  ') else ''}{fit(text, size.columns - 6)}{end}" for text in texts]
             blocks.append((kind if own else "", [*head, *rows]))
             head = []
-    lines = visible(blocks, selected, max(2, size.lines - 6))
+    height = max(2, size.lines - 6)
+    lines = [*visible(blocks, selected, height), ""][:height]
     count = f"{todos} open todo{'' if todos == 1 else 's'}, {waiting} note{'' if waiting == 1 else 's'} waiting"
     shown = [fit(f"For {conversation(session)}", size.columns - 1), count, "", *lines, fit(message, size.columns - 1)]
     print("\x1b[2J\x1b[H" + "\r\n".join([*shown, "x Remove   u Undo   Up/Down Move   Esc Close"]), end="", flush=True)
