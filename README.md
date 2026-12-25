@@ -229,18 +229,19 @@ notes-keeping tmux install              # once; not needed after install-codex
 
 1. Mark text in tmux copy mode, or copy it there with the mouse or a copy key in the last 30 seconds.
 2. Press the tmux prefix, then Shift+N. A popup shows the text.
-3. `n` writes a note on it, `i` keeps the text, Esc cancels.
+3. `n` writes a note on it, `k` keeps the text, `s` sends the waiting notes and leaves the text there, Esc cancels.
 
 The note is drawn as it will be saved, with a cursor that the arrows, Home and End move. Enter saves it, Ctrl+J starts a
 new line, and Ctrl+S saves too. A pasted text of several lines stays one note. Esc asks before it drops a text.
 
 Without marked or copied text, the same key lists the waiting notes and the kept texts, with the number of open todos:
-Up and Down (or `k` and `j`) move, `n` writes a note on the text in the clipboard, `s` sends the waiting notes, `e` edits
-a note, `x` removes, `u` undoes the last removal, Esc or `q` closes. The text a note is on shows under the selected note.
+Up and Down move, `n` writes a note on the text in the clipboard, `k` keeps that text, `s` sends the waiting notes, `e`
+edits a note, `x` removes, `u` undoes the last removal, Esc or `q` closes. The text a note is on shows under the selected
+note.
 
-Claude Code takes the mouse itself, so tmux does not see a highlight there: copy the text, press the prefix, then Shift+N, then `n`.
+Claude Code takes the mouse itself, so tmux does not see a highlight there: copy the text, press the prefix, then Shift+N, then `n` or `k`.
 
-- `n` reads the clipboard with `pbpaste`, so it works on macOS only.
+- `n` and `k` read the clipboard with `pbpaste`, so they work on macOS only.
 - `s` pastes the waiting notes into the pane's prompt and presses Enter. A text you had begun there goes out with them.
 - Where no conversation is named on the pane, `s` pastes without Enter and says so.
 - When a shell runs in the pane, or the agent takes no text because it shows a dialog, the notes keep waiting.
@@ -259,7 +260,7 @@ Claude Code takes the mouse itself, so tmux does not see a highlight there: copy
 - A note goes out with your next message in pi, Codex and Claude Code. For another agent, `notes-keeping note send`
   prints it.
 
-In Claude Code, `n` and `i` on selected text write here too, and the panel lists both. Text that older versions
+In Claude Code, `n` and `k` on selected text write here too, and the panel lists both. Text that older versions
 put under `# Important` stays in the session notes file and is shown there too.
 
 ## The panel
@@ -276,7 +277,7 @@ Top to bottom:
 
 | Key | Does |
 | --- | --- |
-| `s` | Move to prompt: put every waiting note into the prompt box and record them in `# Chat`; the keyboard moves to the prompt with them, so Enter sends them (ctrl+x tab returns to the panel) |
+| `s` | Send: send every waiting note to Claude now, as a message of its own, and record them in `# Chat`; while Claude works, the message waits for the end of the turn. A draft in the prompt box stays there |
 | `u` | after a `[remove]`: puts back the note or kept text removed last |
 | `b` | from a note opened by its mark in the transcript: back to the list; from the help: back to where you were |
 | `h` | Help: how to send the notes, and every key of the panel |
@@ -284,8 +285,6 @@ Top to bottom:
 Every key is also clickable, and a click leaves the keyboard in the panel. Notes added from a terminal appear there within 5 seconds.
 
 The panel shows no todos: the status line counts the open ones, and `/notes-keeping todo` or the agent lists them.
-
-`s` moves the keyboard to the prompt because Claude Code takes the keyboard from a panel whenever the prompt's text changes, and gives no panel the keyboard while the prompt holds a draft. ctrl+x tab moves it back to the panel (pressed again when a bar above the prompt takes it first).
 
 The status line says what your next message takes along, then the open todos of the conversation: `2 notes go out with your next message · 3 open, 1 stuck`. The stuck ones are among the open ones. When the message goes out, a line says `2 notes sent.`
 
@@ -296,14 +295,14 @@ Select text in the transcript and hold still. The Selection pane opens (text sel
 | Key | Does |
 | --- | --- |
 | `n` | Note: the box shows the whole selected text, wrapped (the pane grows to 12 rows, then scrolls); type the note, Enter saves it |
-| `i` | Keep: the selected text comes back after a resume, a compaction and a load |
+| `k` | Keep: the selected text comes back after a resume, a compaction and a load |
 | Esc | leave it |
 
 Any other key hands the keyboard back to the prompt and closes the pane. The pane is opened by a timer, not by a key press, so the terminal seats it only from 144 columns (110 once you have opened it yourself and not closed it by hand). Below that the same actions are a bar above the prompt on keys `1` Note, `2` Keep, `3` Dismiss, and a toast says so once per session with the width it needs.
 
-Leaving the pane never blocks the next selection: Esc, the close mark, `i`, a saved note, the Ctrl+q chord, switching tabs, and a click in the transcript (which also closes an open note) each leave the next selection free to open the menu. Selecting the same text again after Esc opens the menu once the poll (every 600 ms) has read any other text in between, as it does during a drag; a re-selection quicker than that (a double click on the same word) does nothing while the terminal still holds the old selection, because the plugin cannot tell it from a retained one. An empty note keeps the box open.
+Leaving the pane never blocks the next selection: Esc, the close mark, `k`, a saved note, the Ctrl+q chord, switching tabs, and a click in the transcript (which also closes an open note) each leave the next selection free to open the menu. Selecting the same text again after Esc opens the menu once the poll (every 600 ms) has read any other text in between, as it does during a drag; a re-selection quicker than that (a double click on the same word) does nothing while the terminal still holds the old selection, because the plugin cannot tell it from a retained one. An empty note keeps the box open.
 
-Waiting notes go out ahead of your next message, typed here or sent from your phone, unless you moved them into the prompt first with `s`. They are saved: a conversation that ends before your next message still has them when it is resumed or loaded. After `/clear` they stay with the old conversation. When a note cannot be saved (over 4,000 characters, or the store is locked), a toast says so and it waits until the session ends. Notes on pasted text are not saved.
+Waiting notes go out ahead of your next message, typed here or sent from your phone, unless you sent them first with `s`. They are saved: a conversation that ends before your next message still has them when it is resumed or loaded. After `/clear` they stay with the old conversation. When a note cannot be saved (over 4,000 characters, or the store is locked), a toast says so and it waits until the session ends. Notes on pasted text are not saved.
 
 ## Pasted text
 
@@ -311,7 +310,7 @@ Text from outside the session, such as a Slack message, goes to Claude with your
 
 1. `/notes-keeping paste --from Slack <the message>` (or copy it and run `/notes-keeping paste`).
 2. `/notes-keeping note <text>` once per note, or edit the notes in the panel, where the entry is the line `Pasted from Slack: "..."` with its notes in the field under it.
-3. Press Enter on your next message (or `s` in the panel): Claude gets the text and its notes as one block ahead of what you typed, and `# Chat` records the same block:
+3. Press Enter on your next message: Claude gets the text and its notes as one block ahead of what you typed (`s` in the panel sends the block alone), and `# Chat` records the same block:
 
 ```
 [PASTED from Slack]

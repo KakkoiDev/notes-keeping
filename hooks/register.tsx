@@ -136,14 +136,14 @@ const USAGE = [
 // The keys of the panel's buttons and of the selection pane's; about is what the help says of one. Claude Code
 // 2.1.322 and 2.1.327 draw no panel when a key is a punctuation mark.
 const PANEL_KEYS = {
-  send: { hotkey: 's', label: 'Move to prompt', about: 'puts every waiting note in the prompt box, then Enter there sends them' },
+  send: { hotkey: 's', label: 'Send', about: 'sends every waiting note now, as a message of its own' },
   undo: { hotkey: 'u', label: 'Undo', about: 'puts back what was removed last' },
   back: { hotkey: 'b', label: 'Back', about: 'from a note or this help' },
   help: { hotkey: 'h', label: 'Help', about: 'this list' },
 }
 const SELECT_KEYS = {
   note: { hotkey: 'n', label: 'Note', about: 'write a note on the text' },
-  keep: { hotkey: 'i', label: 'Keep', about: 'bring the text back after a resume, a compaction and a load' },
+  keep: { hotkey: 'k', label: 'Keep', about: 'bring the text back after a resume, a compaction and a load' },
 }
 // Keys that Claude Code handles.
 const ENGINE_KEYS = [
@@ -1159,8 +1159,8 @@ async function queueReply($: EngineInterface, agent: string, user: string, row?:
   await finish($, agent)
 }
 
-// Moves every waiting note into the prompt box; the user presses Enter. Nothing is sent from here. The notes leave the
-// queue before the fill, so a second press or an Enter during the move finds nothing left to add.
+// Sends every waiting note as a message in the user's words; while a turn runs, Claude Code holds it until the end. The notes
+// leave the queue before that, so a second press or a typed message in the meantime finds nothing left to send.
 async function sendQueue($: EngineInterface): Promise<void> {
   let pending: Pair[] = []
   const rest = await update($, queue, list => {
@@ -1184,8 +1184,15 @@ async function sendQueue($: EngineInterface): Promise<void> {
     }
     if (pending.length === 0) return
   }
-  const filled = await $.prompt.fill({ text: pending.map(pair => queuedBlock(pair, false)).join('\n\n'), mode: 'insert' })
-  if (!filled.isFilled) {
+  $.ui.toast(`Sending ${pending.length} note${pending.length === 1 ? '' : 's'}.`)
+  // Not awaited: it settles when Claude Code takes the message, which may be long after the 10 seconds a press has.
+  void submitNotes($, pending)
+}
+
+async function submitNotes($: EngineInterface, pending: readonly Pair[]): Promise<void> {
+  const text = pending.map(pair => queuedBlock(pair, false)).join('\n\n')
+  const refusal = await $.prompt.submit({ text, asUser: true }).then(result => result.drop, message)
+  if (refusal !== undefined) {
     const back: Pair[] = []
     for (const { saved, ...pair } of pending) {
       // One the store does not take back stays queued here.
@@ -1193,7 +1200,7 @@ async function sendQueue($: EngineInterface): Promise<void> {
       back.push(isBack ? { ...pair, saved } : pair)
     }
     showQueue($, await update($, queue, list => [...back, ...list]))
-    $.ui.toast('The prompt box cannot take the notes now; they still wait.')
+    $.ui.toast(`Not sent, the notes still wait: ${refusal}`)
     return
   }
   warn($, told('', await edit($, 'reply', md => addQueued(md, pending))))
@@ -1829,12 +1836,12 @@ export const register: Register = on => {
           ))}
         </Box>
       )
-      const { send: toPrompt, ...others } = PANEL_KEYS
+      const { send: sendKey, ...others } = PANEL_KEYS
       return (
         <Box flexDirection="column">
           <Text bold>Send notes to Claude</Text>
           <Text wrap="wrap">Your next message takes every waiting note along.</Text>
-          {rows([toPrompt])}
+          {rows([sendKey])}
           <Text bold>Keys in this panel</Text>
           {rows([...Object.values(others), ...ENGINE_KEYS])}
           <Text bold>Keys on text selected in the chat</Text>

@@ -185,7 +185,7 @@ try:
         time.sleep(0.05)
     assert stamp.exists() and copy_log.read_text() == selected
     open_popup()
-    keys(b'i')
+    keys(b'k')
     until_closed()
     found = held('selected01-fixture')
     assert [(row['quote'], row['text']) for row in found['notes']] == [(selected, 'Synthetic note')], found
@@ -232,7 +232,7 @@ try:
     expect(b'Restored.')
     assert len(held('selected01-fixture')['notes']) == 1 and len(held('selected01-fixture')['kept']) == 1
     # Undo selects what it restored.
-    keys(b'jx')
+    keys(b'\x1b[Bx')
     expect(b'Nothing kept.')
     keys(b'u')
     expect(b'Restored.')
@@ -296,13 +296,13 @@ try:
     subprocess.run([cli, 'stamp', server, pane], check=True, env={**env, 'NOTES_KEEPING_CODEX_STATE': str(fresh)})
     assert (fresh / 'stamps').is_dir() and fresh.stat().st_mode & 0o777 == 0o700, oct(fresh.stat().st_mode)
     open_popup()
-    keys(b'i')
+    keys(b'k')
     until_closed()
     assert len(held('in-pane')['notes']) == 1 and [kept['text'] for kept in held('in-pane')['kept']] == [selected], held('in-pane')
 
     tmux('set-option', '-p', '-u', '-t', pane, '@notes-keeping-session')
     assert b'newest conversation' in pick()
-    keys(b'i')
+    keys(b'k')
     until_closed()
     assert len(held('in-pane')['kept']) == 2
 
@@ -327,6 +327,13 @@ try:
     expect(b'Notes waiting (2)')
     notes = held('sending')['notes']
     assert [(note['quote'], note['text']) for note in notes] == [('copied by\nthe agent', 'why?'), ('copied by\nthe agent', 'and this?')], notes
+    # k in the list keeps the clipboard text, and selects it.
+    keys(b'k')
+    expect(b'Kept (1)')
+    assert [kept['text'] for kept in held('sending')['kept']] == ['copied by\nthe agent'] and held('sending')['notes'] == notes, held('sending')
+    keys(b'x')
+    expect(b'Nothing kept.')
+    assert held('sending')['kept'] == [] and held('sending')['notes'] == notes, held('sending')
     # s in a pane where the agent has ended: a shell would run the notes as commands, so it gets nothing.
     keys(b'q')
     until_closed('list-popup')
@@ -397,6 +404,34 @@ try:
     expect(b'No note to send.')
     keys(b'q')
     until_closed('list-popup')
+
+    # From the popup of a selected text too: s sends the waiting notes, and the text is still there to keep.
+    subprocess.run([cli, 'note', 'add', '--quote', 'a part', '--text', 'with a selection', '--session', 'sending', '--as', 'human'], check=True, cwd=fixture, env=env, stdout=subprocess.DEVNULL)
+    log, command = stand_in('selected')
+    in_pane(command)
+    # The window before this one shows the same words, and copy mode freezes a pane that has not drawn them yet.
+    for _ in range(80):
+        if 'agent is ready' in tmux('capture-pane', '-p', '-t', pane):
+            break
+        time.sleep(0.05)
+    keys(b'\x01[')
+    until_format('#{pane_in_mode}', '1')
+    for action in ('start-of-line', 'begin-selection'):
+        tmux('send-keys', '-t', pane, '-X', action)
+    tmux('send-keys', '-t', pane, '-X', '-N', '4', 'cursor-right')
+    until_format('#{selection_present}', '1')
+    shown = open_popup()
+    assert b'Send' in shown, shown
+    keys(b's')
+    expect(b'Sent to the agent.')
+    for _ in range(80):
+        if log.exists():
+            break
+        time.sleep(0.05)
+    assert log.read_bytes().count(b'with a selection') == 1 and held('sending')['notes'] == [], log.read_bytes()
+    keys(b'k')
+    until_closed()
+    assert [kept['text'] for kept in held('sending')['kept']] == ['agent'], held('sending')
 
     # A program that named no conversation: the notes are pasted, and Enter stays with the user.
     log, command = stand_in('other')
