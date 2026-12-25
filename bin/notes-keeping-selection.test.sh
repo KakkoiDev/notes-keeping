@@ -409,7 +409,11 @@ try:
     subprocess.run([cli, 'note', 'add', '--quote', 'a part', '--text', 'with a selection', '--session', 'sending', '--as', 'human'], check=True, cwd=fixture, env=env, stdout=subprocess.DEVNULL)
     log, command = stand_in('selected')
     in_pane(command)
-    expect(b'agent is ready')
+    # The window before this one shows the same words, and copy mode freezes a pane that has not drawn them yet.
+    for _ in range(80):
+        if 'agent is ready' in tmux('capture-pane', '-p', '-t', pane):
+            break
+        time.sleep(0.05)
     keys(b'\x01[')
     until_format('#{pane_in_mode}', '1')
     for action in ('start-of-line', 'begin-selection'):
