@@ -129,7 +129,7 @@ import re
 from screen import lines_of, module, screen
 
 def drawn(notes, kept, cursor, rows, message='', undo=False, problem='', session='session', todos=0):
-    screen(75, rows)
+    screen(80, rows)
     entries = [('note', {'id': n, 'quote': f'quote {n}', 'text': f'note {n}'}) for n in range(notes)]
     entries += [('keep', {'id': n, 'text': f'kept {n}'}) for n in range(kept)]
     held = {'notes': entries[:notes], 'kept': entries[notes:], 'open': todos}
@@ -144,7 +144,7 @@ assert drawn(2, 1, 0, 11) == [
     '*Kept (1)*',
     '  kept 0',
     '', '', '',
-    '*n* Note   *s* Send   *e* Edit   *x* Remove   *Up/Down* Move   *?* Help   *Esc* Close',
+    '*n* Note   *k* Keep   *s* Send   *e* Edit   *x* Remove   *?* Help   *Esc* Close',
 ], drawn(2, 1, 0, 11)
 # The quote is under the selected note only, a kept text is not edited, and undo is there once something was removed.
 assert drawn(1, 1, 1, 12, 'Removed.', True) == [
@@ -154,13 +154,13 @@ assert drawn(1, 1, 1, 12, 'Removed.', True) == [
     '*Kept (1)*',
     '[> kept 0]',
     '', '', '', '', '', '',
-    'Removed.  *u* Undo   *n* Note   *s* Send   *x* Remove   *?* Help   *Esc* Close',
+    'Removed.  *u* Undo   *n* Note   *k* Keep   *s* Send   *x* Remove   *?* Help   *Esc* Close',
 ], drawn(1, 1, 1, 12, 'Removed.', True)
 empty = drawn(0, 0, 0, 12, todos=3, session='')
 assert empty[:5] == ['*Notes waiting (0)*', '  ~No note waits.~', '', '*Kept (0)*', '  ~Nothing kept.~'], empty
-assert re.fullmatch(r'~3 open todos, the newest conversation of .*~', empty[-2]) and empty[-1] == '*n* Note   *?* Help   *Esc* Close', empty
+assert re.fullmatch(r'~3 open todos, the newest conversation of .*~', empty[-2]) and empty[-1] == '*n* Note   *k* Keep   *?* Help   *Esc* Close', empty
 assert drawn(1, 0, 0, 12, todos=1)[-2] == '~1 open todo~'
-assert drawn(1, 0, 0, 12, problem='note 1 is already sent')[-2:] == ['note 1 is already sent', '*n* Note   *s* Send   *e* Edit   *x* Remove   *Up/Down* Move   *?* Help   *Esc* Close']
+assert drawn(1, 0, 0, 12, problem='note 1 is already sent')[-2:] == ['note 1 is already sent', '*n* Note   *k* Keep   *s* Send   *e* Edit   *x* Remove   *?* Help   *Esc* Close']
 
 assert '  ~... 2 notes, 1 kept text below~' in drawn(5, 1, 0, 9), drawn(5, 1, 0, 9)
 assert '  ~... 1 note above, 1 kept text below~' in drawn(3, 2, 3, 9), drawn(3, 2, 3, 9)
@@ -192,7 +192,6 @@ KEYS = [chr(code) for code in range(1, 127)] + [module.UP, module.DOWN, module.L
 SEND = [
     '*Send notes to the agent*',
     '  Your next message in the chat takes every waiting note along.',
-    "  In Claude Code's Notes panel, s moves them to the prompt box.",
 ]
 PICKED = os.path.join(os.environ['H'], 'picked')
 
@@ -234,13 +233,13 @@ def the_list():
 def pick():
     module.pick_popup('server', '%1', 'session', PICKED)
 
-for popup, first in ((the_list, ['j', 'x']), (pick, [])):
+for popup, first in ((the_list, [module.DOWN, 'x']), (pick, [])):
     # The smallest popup, on a screen of 100 columns, shows the help on one page.
     assert after(popup, [*first, '?'], (68, 14))[0][-1] == '*any key* Back'
     before = after(popup, first)
     assert '*?* Help' in before[0][-1], before[0]
     shown, asked, state = after(popup, [*first, '?'])
-    assert shown[:3] == SEND and shown[-1] == '*any key* Back' and len(shown) == 14, shown
+    assert shown[:2] == SEND and shown[-1] == '*any key* Back' and len(shown) == 14, shown
     assert (asked, state) == (before[1], 'open')
     listed = {name for line in shown[shown.index('*Keys*') + 1:-1] if line for name in line.split('*')[1].split(', ')}
     # A key with nothing bound to it only takes the message of the last change away.
@@ -248,7 +247,7 @@ for popup, first in ((the_list, ['j', 'x']), (pick, [])):
     bound = {NAMES.get(key, key) for key in KEYS if key != '?' and after(popup, [*first, key]) != idle}
     assert len(bound) > 2 and bound | {'?'} == listed, (bound, listed)
     # Any key goes back to the popup, Esc too, and does nothing else.
-    for key in ('\x1b', 'x', 'i'):
+    for key in ('\x1b', 'x', 'k'):
         assert after(popup, [*first, '?', key]) == idle, key
     # What does not fit comes on the next page.
     pages = [after(popup, [*first, '?'], (75, 8))[0]]
@@ -279,9 +278,34 @@ for read, said in ((lambda: b' \n', 'The clipboard is empty.'), (lambda: b'\xff'
     lines, asked, stored = with_clipboard(read)
     assert lines[-2].startswith(said) and asked == stored == [], (said, lines, asked, stored)
 
+# k keeps the clipboard text in the list, and the selected text in the other popup. Only the arrows move, and i keeps nothing.
+def keep_clipboard(read):
+    def popup():
+        module.read_clipboard = read
+        the_list()
+    return after(popup, ['k'])
+
+lines, stored, state = keep_clipboard(lambda: ' copied\ntext \n'.encode())
+assert stored == [('session', 'keep', '--text=copied\ntext')] and state == 'open', (stored, state)
+assert lines[-1].startswith('Done.') and any(line.startswith('[> kept') for line in lines), lines
+for read, said in ((lambda: b' \n', 'The clipboard is empty.'), (lambda: b'\xff', 'The clipboard holds no text.')):
+    lines, stored, state = keep_clipboard(read)
+    assert lines[-2].startswith(said) and stored == [] and state == 'open', (said, lines, stored)
+assert after(pick, ['k'])[1:] == ([('session', 'keep', '--text=picked text')], 'closed')
+for popup in (the_list, pick):
+    for key in ('i', 'j'):
+        assert after(popup, [key]) == after(popup, ['\x01']), key
+
+# s in the popup of a selected text sends the waiting notes and leaves the text there, to note or keep.
+before = after(pick, [])[0]
+assert before[-1] == '*n* Note   *k* Keep   *s* Send   *?* Help   *Esc* Cancel', before
+lines, stored, state = after(pick, ['s'])
+assert stored == ['send'] and state == 'open' and 'Sent.' in lines and any('picked text' in line for line in lines), (lines, stored, state)
+assert after(pick, ['s', 'k'])[1:] == (['send', ('session', 'keep', '--text=picked text')], 'closed')
+
 # In a narrow popup the last line leaves keys out, never the help or the way out.
 for columns in range(30, 75):
-    last = after(the_list, ['j', 'x'], (columns, 14))[0][-1]
+    last = after(the_list, [module.DOWN, 'x'], (columns, 14))[0][-1]
     assert last.endswith('*?* Help   *Esc* Close') and len(last.replace('*', '')) < columns, (columns, last)
 PY
 
@@ -415,6 +439,7 @@ printf 'ok   no-selection opens the list of notes and kept texts\n'
 printf 'ok   the list counts the notes and kept texts that do not fit\n'
 printf 'ok   ? lists every key of a popup and how a note reaches the agent\n'
 printf 'ok   n in the list writes a note on the clipboard, and nothing without a text there\n'
+printf 'ok   k keeps the clipboard text in the list and the selected text in the other popup, where s sends the waiting notes\n'
 printf 'ok   the note editor draws what it saves, keeps its keys on the last line and asks before it drops a text\n'
 printf 'ok   clipboard preview requires a fresh one-shot arm and rejects a race\n'
 printf 'ok   a service left by an older version can be stopped, no other process is\n'

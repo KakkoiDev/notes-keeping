@@ -40,11 +40,13 @@ class Bound(NamedTuple):
 
 # The popups act on these keys only, and the help lists them.
 HELP = Bound("help", ("?", "h"), "?, h", "this help")
+SEND_KEY = Bound("send", ("s",), "s", "send the waiting notes to this pane's agent")
 LIST_KEYS = (
-    Bound("up", ("k", UP, "\x1bOA"), "Up, k", "the entry above"),
-    Bound("down", ("j", DOWN, "\x1bOB"), "Down, j", "the entry below"),
+    Bound("up", (UP, "\x1bOA"), "Up", "the entry above"),
+    Bound("down", (DOWN, "\x1bOB"), "Down", "the entry below"),
     Bound("note", ("n",), "n", "write a note on the text in the clipboard"),
-    Bound("send", ("s",), "s", "send the waiting notes to this pane's agent"),
+    Bound("keep", ("k",), "k", "keep the text in the clipboard for this conversation"),
+    SEND_KEY,
     Bound("edit", ("e",), "e", "edit the selected note"),
     Bound("remove", ("x",), "x", "remove the selected note or kept text"),
     Bound("undo", ("u",), "u", "put back what was removed last"),
@@ -53,15 +55,13 @@ LIST_KEYS = (
 )
 PICK_KEYS = (
     Bound("note", ("n",), "n", "write a note on the text"),
-    Bound("keep", ("i",), "i", "keep the text for this conversation"),
+    Bound("keep", ("k",), "k", "keep the text for this conversation"),
+    SEND_KEY,
     HELP,
     Bound("close", ("\x1b", "\x03"), "Esc, Ctrl+C", "cancel"),
 )
 SEND_TITLE = "Send notes to the agent"
-SEND = (
-    "Your next message in the chat takes every waiting note along.",
-    "In Claude Code's Notes panel, s moves them to the prompt box.",
-)
+SEND = "Your next message in the chat takes every waiting note along."
 MAX_BODY = 256 * 1024
 STAMP_SECONDS = 30
 TAKE_SECONDS = 3
@@ -433,7 +433,7 @@ def show_help(bound: tuple[Bound, ...]) -> None:
     """How notes reach the agent and the keys of a popup, in pages where they do not fit. The last page leaves on any key."""
     size = shutil.get_terminal_size()
     wide = max(len(one.names) for one in bound)
-    lines = [bold(SEND_TITLE), *(f"  {row}" for text in SEND for row in textwrap.wrap(text, max(10, size.columns - 3))), "",
+    lines = [bold(SEND_TITLE), *(f"  {row}" for row in textwrap.wrap(SEND, max(10, size.columns - 3))), "",
              bold("Keys"), *(f"  {bold(one.names)}{' ' * (wide - len(one.names))}   {one.about}" for one in bound)]
     space = [""]
     if len(lines) > size.lines - 2:
@@ -460,7 +460,7 @@ def note_target(session: str, held: dict[str, Any]) -> str:
 
 
 def copied_text() -> str:
-    """The text in the clipboard, for a note."""
+    """The text in the clipboard, to note or keep."""
     try:
         text = read_clipboard().decode("utf-8").strip()
     except FileNotFoundError as error:
@@ -468,7 +468,7 @@ def copied_text() -> str:
     except UnicodeDecodeError as error:
         raise ValueError("The clipboard holds no text.") from error
     if not text:
-        raise ValueError("The clipboard is empty. Copy the text first, then press n.")
+        raise ValueError("The clipboard is empty. Copy the text first.")
     return text
 
 
@@ -567,16 +567,22 @@ def list_popup(server: str, pane: str, session: str) -> None:
                 cursor += 1
             elif does == "up":
                 cursor -= 1
-            elif does == "note":
+            elif does in ("note", "keep"):
                 try:
-                    quote = copied_text()
+                    copied = copied_text()
                 except (OSError, ValueError) as error:
                     problem = str(error)
                     continue
-                message = edit_note(note_target(session, held), quote, "",
-                                    lambda text: store_command(session, "note", "add", f"--quote={quote}", f"--text={text}")) or ""
-                if message:
-                    cursor = len(held["notes"])
+                if does == "keep":
+                    done, said = store_command(session, "keep", f"--text={copied}")
+                    message, problem = (said, "") if done else ("", said)
+                    if done:
+                        cursor = len(entries)
+                else:
+                    message = edit_note(note_target(session, held), copied, "",
+                                        lambda text: store_command(session, "note", "add", f"--quote={copied}", f"--text={text}")) or ""
+                    if message:
+                        cursor = len(held["notes"])
                 entries = None
             elif does == "send":
                 done, said = send_notes(server, pane, session)
@@ -656,6 +662,7 @@ def draw_list(session: str, held: dict[str, Any], entries: list[tuple[str, dict[
     keys = [
         *([("u", "Undo")] if can_undo else []),
         ("n", "Note"),
+        ("k", "Keep"),
         *([("s", "Send")] if waiting else []),
         *([("e", "Edit")] if entries and entries[cursor][0] == "note" else []),
         *([("x", "Remove")] if entries else []),
@@ -673,16 +680,19 @@ def draw_list(session: str, held: dict[str, Any], entries: list[tuple[str, dict[
 def pick_popup(server: str, pane: str, session: str, path: str) -> None:
     text = Path(path).read_text(encoding="utf-8")
     Path(path).unlink()
-    problem = ""
+    said = ""
     with raw_screen():
         while True:
-            draw([f"For {conversation(session)}", "", *quote_lines(text), "", sanitized(problem),
-                  key_line(("n", "Note"), ("i", "Keep"), ("?", "Help"), ("Esc", "Cancel"))])
+            draw([f"For {conversation(session)}", "", *quote_lines(text), "", sanitized(said),
+                  key_line(("n", "Note"), ("k", "Keep"), ("s", "Send"), ("?", "Help"), ("Esc", "Cancel"))])
             does = pressed(PICK_KEYS)
             if does == "close":
                 return
             if does == "help":
                 show_help(PICK_KEYS)
+                continue
+            if does == "send":
+                _, said = send_notes(server, pane, session)
                 continue
             if does == "note":
                 message = edit_note(note_target(session, read_held(session)), text, "",
@@ -692,7 +702,7 @@ def pick_popup(server: str, pane: str, session: str, path: str) -> None:
             elif does == "keep":
                 saved, message = store_command(session, "keep", f"--text={text}")
                 if not saved:
-                    problem = message
+                    said = message
                     continue
             else:
                 continue

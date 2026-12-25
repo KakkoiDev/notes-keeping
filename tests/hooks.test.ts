@@ -70,8 +70,6 @@ type Ui = {
   toasts: string[]
   isPlaced: boolean
   isFocusable: boolean
-  fills: { text: string; mode: string }[]
-  isFillable: boolean
   draft: string
   notices: { text: string; title: string | undefined }[]
   copied: string[]
@@ -112,7 +110,7 @@ function engine(
   const previous: { notes: Previous[]; more: boolean; calls: string[][]; error: string | undefined; refused: string | undefined } = { notes: [], more: false, calls: [], error: undefined, refused: undefined }
   // The conversation's todos, those others changed, its count of open todos, its notes and its kept texts, as the store holds them.
   const held: Held = { list: [], todos: [], open: 0, stuck: 0, loaded: null, notes: [], kept: [] }
-  const ui: Ui = { panes: new Map(), shown: undefined, opened: [], closed: [], status: [], toasts: [], isPlaced: true, isFocusable: true, fills: [], isFillable: true, draft: '', notices: [], copied: [], copyRefused: undefined, rows: {} }
+  const ui: Ui = { panes: new Map(), shown: undefined, opened: [], closed: [], status: [], toasts: [], isPlaced: true, isFocusable: true, draft: '', notices: [], copied: [], copyRefused: undefined, rows: {} }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
   on('command.register', (_$, e) => ({ value: { command: e.name } }))
@@ -236,10 +234,6 @@ function engine(
     return { value: undefined }
   })
   on('prompt.read', () => ({ value: { text: ui.draft, cursor: ui.draft.length } }))
-  on('prompt.fill', (_$, e) => {
-    ui.fills.push({ text: e.text, mode: e.mode })
-    return { isFilled: ui.isFillable }
-  })
   on('ui.notify', (_$, e) => {
     ui.notices.push({ text: e.text, title: e.title })
     return { value: { isSent: true as const, channel: 'terminal_bell' as const } }
@@ -311,10 +305,13 @@ function commits(git: Git): string[] {
   return git.calls.filter(argv => argv[3] === 'commit').map(argv => argv[6] ?? '')
 }
 
-function submitting(on: On) {
-  const sent: { text: string; context: readonly string[] | undefined }[] = []
+// refusal: when it answers a reason, the prompt does not enter.
+function submitting(on: On, refusal: () => string | undefined = () => undefined) {
+  const sent: { text: string; context: readonly string[] | undefined; origin: unknown }[] = []
   on('prompt.submit', (_$, e) => {
-    sent.push({ text: e.text, context: e.context })
+    const drop = refusal()
+    if (drop !== undefined) return { drop }
+    sent.push({ text: e.text, context: e.context, origin: e.origin })
     return { text: e.text }
   })
   return sent
@@ -578,9 +575,10 @@ test('pasted text and the notes taken on it go out as one message with the next 
   expect(commits(git)).toEqual([`init: ${FILE}`, `reply: ${FILE}`])
 })
 
-test('paste with no text takes the clipboard; s moves it with its note into the prompt', async ($, on) => {
+test('paste with no text takes the clipboard; s sends it with its note', async ($, on) => {
   const fs: Fs = {}
-  const { ui } = engine(on, fs)
+  const sent = submitting(on)
+  engine(on, fs)
   engineDraws(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   clipboard.text = 'Deploy is red\n'
@@ -590,7 +588,7 @@ test('paste with no text takes the clipboard; s moves it with its note into the 
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
   await pane.input({ key: 'reply:0', text: 'which deploy?' })
   await pane.press({ key: 'send' })
-  expect(ui.fills.at(-1)).toEqual({ text: '[PASTED]\nDeploy is red\n[USER] which deploy?', mode: 'insert' })
+  expect(sent.map(prompt => prompt.text)).toEqual(['[PASTED]\nDeploy is red\n[USER] which deploy?'])
   await pane.unmount()
 })
 
@@ -976,7 +974,7 @@ function hostClose(ui: ReturnType<typeof engine>['ui'], id: string) {
   if (ui.shown === id) ui.shown = ui.panes.keys().next().value
 }
 
-test('a selection opens a focused pane: i keeps it, n opens a note, no key but Esc leaves it; each answered text stays down', async ($, on) => {
+test('a selection opens a focused pane: k keeps it, n opens a note, no key but Esc leaves it; each answered text stays down', async ($, on) => {
   const fs: Fs = { [BOUND]: '# Objectives\n\nPlan\n\n## Updates\n\n# Important\n\n# Chat\n' }
   let selection: string | undefined
   const { clock, ui, held } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => selection)
@@ -990,7 +988,7 @@ test('a selection opens a focused pane: i keeps it, n opens a note, no key but E
   await clock.advance(1200)
   expect(ui.opened).toEqual([{ id: 'notes-keeping-select', focus: true }])
   const first = await $.ui.mount({ ...SELECT_PANE, surface: 'terminal' })
-  expect((await first.find({ key: 'keep' }))?.props.hotkey).toBe('i')
+  expect((await first.find({ key: 'keep' }))?.props.hotkey).toBe('k')
   expect(await first.find({ key: 'dismiss' })).toBeUndefined()
   expect(await first.find({ type: 'Text', text: 'Esc Cancel' })).toBeDefined()
   expect(await first.find({ type: 'Text', text: '"Keep this fact"' })).toBeDefined()
@@ -1601,9 +1599,9 @@ test('h in the panel lists every key of its views and how to send the notes; b g
   const help = (await pane.findAll({ type: 'Text' })).map(found => found.text)
   expect([...drawn.keys()].sort()).toEqual(['b', 'h', 's', 'u'])
   for (const [hotkey, label] of drawn) expect([hotkey, help.includes(hotkey), help.some(text => text.startsWith(`${label}: `))]).toEqual([hotkey, true, true])
-  for (const name of ['Tab', 'Enter', 'Esc', 'ctrl+q', 'n', 'i']) expect([name, help.includes(name)]).toEqual([name, true])
+  for (const name of ['Tab', 'Enter', 'Esc', 'ctrl+q', 'n', 'k']) expect([name, help.includes(name)]).toEqual([name, true])
   expect(help.slice(0, 2)).toEqual(['Send notes to Claude', 'Your next message takes every waiting note along.'])
-  expect(help).toContain('Move to prompt: puts every waiting note in the prompt box, then Enter there sends them')
+  expect(help).toContain('Send: sends every waiting note now, as a message of its own')
 
   await pane.press({ key: 'help:back' })
   expect(await pane.find({ type: 'Text', text: 'Note waiting' })).toBeDefined()
@@ -1639,10 +1637,12 @@ test('the todo command lists the todos of the store and of the notes file, and s
   expect((await run($, 'todo')).text).toMatch(/^In the notes file:/)
 })
 
-test('the panel lists every waiting note in its own editable field, removes one, and s moves them all into the prompt', async ($, on) => {
+test('the panel lists every waiting note in its own editable field, removes one, and s sends them all', async ($, on) => {
   let selection = 'First question'
   const fs: Fs = { [BOUND]: NOTES }
   const { ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => selection)
+  let refusal: string | undefined = 'a Stop stands'
+  const sent = submitting(on, () => refusal)
   engineDraws(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await run($, 'reply one')
@@ -1670,44 +1670,30 @@ test('the panel lists every waiting note in its own editable field, removes one,
   expect(ui.status.at(-1)).toBe('1 note goes out with your next message')
   expect((await pane.find({ key: 'reply:0' }))?.props).toMatchObject({ value: 'two, reworded' })
   expect(await pane.find({ key: 'reply:1' })).toBeUndefined()
-  expect((await pane.find({ key: 'send' }))?.props).toMatchObject({ hotkey: 's', label: 'Move to prompt' })
-  ui.isFillable = false
+  expect((await pane.find({ key: 'send' }))?.props).toMatchObject({ hotkey: 's', label: 'Send' })
   await pane.press({ key: 'send' })
   expect(await pane.find({ key: 'reply:0' })).toBeDefined()
-  ui.isFillable = true
+  refusal = undefined
   await pane.press({ key: 'send' })
-  expect(ui.fills.at(-1)).toEqual({ text: '[AI_AGENT] Second question\n[USER] two, reworded', mode: 'insert' })
+  // It reads as the user's own words, and the prompt box is left alone.
+  expect(sent).toMatchObject([{ text: '[AI_AGENT] Second question\n[USER] two, reworded', origin: { kind: 'plugin', asUser: true } }])
   expect(fs[BOUND]).toContain(`[AI_AGENT] Second question${anchor('row-1', 2)}\n[USER] two, reworded`)
   expect(await pane.find({ type: 'Text', text: 'No note waits.' })).toBeDefined()
   await hint.unmount()
   await pane.unmount()
 })
 
-test('a queue moved into the prompt goes out once when Enter lands before the move finishes', async ($, on) => {
+test('notes sent with s go out once when a typed message or a second press lands at the same time', async ($, on) => {
   const fs: Fs = { [BOUND]: NOTES }
-  const { ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => 'Question one')
+  engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => 'Question one')
   const sent = submitting(on)
   engineDraws(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await run($, 'reply one')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  const pressed = pane.press({ key: 'send' })
-  for (let i = 0; i < 5000 && ui.fills.length === 0; i++) await Promise.resolve()
-  await submit($, `${ui.fills.at(-1)?.text}\n\nmine`)
-  await pressed
-  expect(sent.at(-1)?.text).toBe('[AI_AGENT] Question one\n[USER] one\n\nmine')
-  await pane.unmount()
-})
-
-test('two quick presses of send queue move the queue into the prompt once', async ($, on) => {
-  const fs: Fs = { [BOUND]: NOTES }
-  const { ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => 'Question one')
-  engineDraws(on)
-  await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
-  await run($, 'reply one')
-  const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  await Promise.all([pane.press({ key: 'send' }), pane.press({ key: 'send' })])
-  expect(ui.fills).toEqual([{ text: '[AI_AGENT] Question one\n[USER] one', mode: 'insert' }])
+  await Promise.all([pane.press({ key: 'send' }), pane.press({ key: 'send' }), submit($, 'mine')])
+  expect(sent.map(prompt => prompt.text).join('\n').split('[USER] one')).toHaveLength(2)
+  expect(sections(fs[BOUND] ?? '').chat.split('[USER] one')).toHaveLength(2)
   await pane.unmount()
 })
 
@@ -2768,9 +2754,10 @@ test('a resumed session marks the rows its notes file anchors as soon as it star
   await row.unmount()
 })
 
-test('a reply moved into the prompt with s keeps its anchor in # Chat', async ($, on) => {
+test('a note sent with s keeps its anchor in # Chat', async ($, on) => {
   const fs: Fs = { [BOUND]: '# Objectives\n\nPlan\n\n## Updates\n\n# Important\n\n# Chat\n' }
   engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => 'brown fox')
+  submitting(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await run($, 'reply Too slow')
   await run($, 'show')
@@ -2815,16 +2802,16 @@ test('history with no other notes says so; a pick that matches none says so and 
   expect(fs[BOUND]).toBe(before)
 })
 
-test('send with a prompt box that refuses the fill keeps every reply queued and says so', async ($, on) => {
+test('a send that Claude Code refuses keeps every note waiting and says so', async ($, on) => {
   const fs: Fs = { [BOUND]: NOTES }
   const { ui } = engine(on, fs, { [`session:${SESSION}`]: BOUND }, () => 'Question one')
+  submitting(on, () => 'a Stop stands')
   engineDraws(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await run($, 'reply one')
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
-  ui.isFillable = false
   await pane.press({ key: 'send' })
-  expect(ui.toasts).toContain('The prompt box cannot take the notes now; they still wait.')
+  expect(ui.toasts).toContain('Not sent, the notes still wait: a Stop stands')
   expect((await pane.find({ key: 'reply:0' }))?.props).toMatchObject({ value: 'one' })
   expect(await pane.find({ type: 'Text', text: 'Notes waiting (1)' })).toBeDefined()
   expect(sections(fs[BOUND] ?? '').chat).not.toContain('Question one')
@@ -3122,18 +3109,19 @@ test('a bullet of a reply can be noted and kept', async ($, on) => {
   expect(ui.toasts).toEqual([])
 })
 
-test('replies the prompt box refuses still go out with the next message when the store cannot take them back', async ($, on) => {
-  const sent = submitting(on)
-  const { previous, ui } = engine(on, { [BOUND]: NOTES }, { [`session:${SESSION}`]: BOUND }, () => 'Question one')
+test('notes whose sending is refused still go out with the next message when the store cannot take them back', async ($, on) => {
+  let refusal: string | undefined = 'a Stop stands'
+  const sent = submitting(on, () => refusal)
+  const { previous } = engine(on, { [BOUND]: NOTES }, { [`session:${SESSION}`]: BOUND }, () => 'Question one')
   engineDraws(on)
   await $.session.start({ cwd: ROOT, surface: 'terminal', isInteractive: false })
   await run($, 'reply one')
-  ui.isFillable = false
   previous.error = 'notes-keeping: database is locked'
   previous.refused = 'restore'
   const pane = await $.ui.mount({ ...NOTES_PANE, surface: 'terminal' })
   await pane.press({ key: 'send' })
   await pane.unmount()
+  refusal = undefined
   await submit($, 'go')
   expect(sent.at(-1)?.text).toBe('[AI_AGENT] Question one\n[USER] one\n\ngo')
 })
